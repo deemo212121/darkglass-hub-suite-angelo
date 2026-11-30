@@ -577,6 +577,8 @@ export async function incrementTruckStock(args: {
   branch: string;
   partNo: string;
   qty: number;
+  /** Give units back even when the row is gone (e.g. the branch's list was reset) — adds it as a new row. */
+  createIfMissing?: { storageLocation?: string };
 }): Promise<{ newQuantity: number }> {
   const qty = Math.max(1, Math.trunc(args.qty || 1));
   const { data: row, error: readErr } = await supabase
@@ -586,6 +588,17 @@ export async function incrementTruckStock(args: {
     .ilike("part_no", args.partNo.trim())
     .maybeSingle();
   if (readErr) throw new Error(readErr.message);
+  if (!row && args.createIfMissing) {
+    const { error: insErr } = await supabase.from("truck_stock").insert({
+      branch: args.branch.trim(),
+      part_no: args.partNo.trim(),
+      quantity: qty,
+      storage_location: args.createIfMissing.storageLocation?.trim() || null,
+      notes: "Added back when a request was rejected (the row was gone)",
+    });
+    if (insErr) throw new Error(insErr.message);
+    return { newQuantity: qty };
+  }
   if (!row) throw new Error(`No truck stock row for ${args.partNo} at ${args.branch}.`);
   const next = Number(row.quantity ?? 0) + qty;
   const { error: updErr } = await supabase

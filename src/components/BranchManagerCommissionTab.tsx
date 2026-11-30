@@ -27,6 +27,7 @@ import { useAuth } from "@/lib/auth";
 import { getMyProfileId } from "@/lib/supabase/users";
 import { isAdminOrAboveHolder } from "@/lib/roleLabels";
 import { BranchCommissionImportModal } from "@/components/BranchCommissionImportModal";
+import { getAutoBranchFacts, type AutoBranchFacts } from "@/lib/supabase/branchCommissionAuto";
 import {
   getBranchPeriods,
   upsertBranchPeriod,
@@ -494,6 +495,36 @@ export function BranchManagerCommissionTab() {
     const counts = rows.map((r) => r.damageCount).filter((n): n is number => n !== null);
     return { flashTech: yn("flashTech"), damages: yn("damages"), damageCount: counts.length ? counts.reduce((a, b) => a + b, 0) : null };
   };
+
+  // Flash tech / Damages / Total damage from the Flash Tech Calendar and Tech Damages —
+  // shown only where nothing was typed or imported for the branch.
+  const [autoFacts, setAutoFacts] = useState<Map<string, AutoBranchFacts> | null>(null);
+  const managedKeyList = useMemo(() => [...new Set([...branchesOfManager.values()].flat())].filter(Boolean).sort(), [branchesOfManager]);
+  useEffect(() => {
+    if (!periodStart || !periodEnd || periodStart > periodEnd || managedKeyList.length === 0) return;
+    let cancelled = false;
+    const weeks = combined ? tickedWeeks.map((w) => weekBounds(w)) : null;
+    const inPeriod = (d: string) => !weeks || weeks.some((w) => d >= w.start && d <= w.end);
+    getAutoBranchFacts(managedKeyList, periodStart, periodEnd, inPeriod)
+      .then((m) => { if (!cancelled) setAutoFacts(m); })
+      .catch((err) => { if (!cancelled) { console.warn("Flash tech / damages lookup failed:", err); setAutoFacts(null); } });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [periodStart, periodEnd, combined, tickedWeeks.join(","), managedKeyList.join(","), reloadTick]);
+  const autoOf = (key: string, field: "flashTech" | "damages" | "damageCount") => {
+    const f = autoFacts?.get(key);
+    if (!f) return null;
+    const list = field === "flashTech" ? f.flashTrips : f.damages;
+    const source = field === "flashTech" ? "Flash Tech Calendar" : "Tech Damages";
+    return {
+      yes: list.length > 0,
+      count: list.length,
+      title: list.length > 0 ? `From ${source}:\n${list.join("\n")}` : `Nothing in ${source} for this branch and period`,
+    };
+  };
+  const autoTag = (title: string) => (
+    <span className="block text-[9px] text-sky-300/80 mt-0.5" title={title}>auto</span>
+  );
   const techBranchKey = (t: ProfileRow) => techPicks.get(t.id)?.branchKey ?? normBranch(t.assigned_branch);
 
 
@@ -754,29 +785,46 @@ export function BranchManagerCommissionTab() {
         {v ? "Yes" : "No"}
       </span>
     );
+  const combinedYesNo = (key: string, field: "flashTech" | "damages", v: boolean | null) => {
+    if (v !== null) return yesNoText(v);
+    const auto = autoOf(key, field);
+    return auto ? <span title={auto.title}>{yesNoText(auto.yes)}{autoTag(auto.title)}</span> : yesNoText(null);
+  };
   const yesNoValue = (v: boolean | null | undefined) => (v === true ? "yes" : v === false ? "no" : "");
-  const yesNoSelect = (key: string, field: "flashTech" | "damages", value: boolean | null | undefined) => (
+  const yesNoSelect = (key: string, field: "flashTech" | "damages", typed: boolean | null | undefined) => {
+    const auto = typed === null || typed === undefined ? autoOf(key, field) : null;
+    const value = auto ? auto.yes : typed;
+    return (
+    <div className="inline-flex flex-col items-start">
     <select
-      value={yesNoValue(value)}
+      value={auto ? "" : yesNoValue(value)}
+      title={auto ? `${auto.title}\n\nPick Yes or No to set it yourself.` : undefined}
       onChange={(e) => void saveBranchField(key, { [field]: e.target.value === "" ? null : e.target.value === "yes" }, field)}
       disabled={branchPeriodMissing || isPaid(key) || savingBranch !== null}
       className={`glass-input !w-auto text-[11px] py-0.5 px-2 rounded-full font-semibold disabled:opacity-60 ${
         value === true ? "!bg-rose-500/20 !border-rose-400/50 text-rose-200" : value === false ? "!bg-emerald-500/15 !border-emerald-400/40 text-emerald-200" : "text-muted-foreground"
       }`}
     >
-      <option value="">—</option>
+      <option value="">{auto ? (auto.yes ? "Yes" : "No") : "—"}</option>
       <option value="no">No</option>
       <option value="yes">Yes</option>
     </select>
-  );
-  const branchNumberInput = (key: string, field: "damageCount" | "ticketsOverride", value: number | null | undefined, placeholder: string) => (
+    {auto && autoTag(auto.title)}
+    </div>
+    );
+  };
+  const branchNumberInput = (key: string, field: "damageCount" | "ticketsOverride", value: number | null | undefined, placeholder: string) => {
+    const auto = field === "damageCount" && (value === null || value === undefined) ? autoOf(key, "damageCount") : null;
+    return (
+    <div className="inline-flex flex-col items-end">
     <input
       key={`${key}:${field}:${value ?? ""}:${periodStart}:${periodEnd}`}
       type="number"
       min="0"
       step="1"
       defaultValue={value ?? ""}
-      placeholder={placeholder}
+      placeholder={auto ? String(auto.count) : placeholder}
+      title={auto ? `${auto.title}\n\nType a number to set it yourself.` : undefined}
       onBlur={(e) => {
         const rawValue = e.target.value.trim();
         const next = rawValue === "" ? null : Math.max(0, Math.round(Number(rawValue) || 0));
@@ -785,9 +833,12 @@ export function BranchManagerCommissionTab() {
       }}
       onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
       disabled={branchPeriodMissing || isPaid(key) || savingBranch !== null}
-      className="glass-input text-sm py-1 px-2 rounded-md text-right tabular-nums w-[4.5rem] disabled:opacity-50"
+      className={`glass-input text-sm py-1 px-2 rounded-md text-right tabular-nums w-[4.5rem] disabled:opacity-50 ${auto ? "placeholder:text-sky-200/80" : ""}`}
     />
-  );
+    {auto && autoTag(auto.title)}
+    </div>
+    );
+  };
 
   const handleNumberBlur = (tech: ProfileRow, field: NumberField, rawValue: string) => {
     const value = Math.max(0, field === "completedTickets" ? Math.round(Number(rawValue) || 0) : Number(rawValue) || 0);
@@ -1191,9 +1242,13 @@ export function BranchManagerCommissionTab() {
                               <td className="px-4 py-2.5 text-right font-mono text-muted-foreground/60">—</td>
                             </>
                           )}
-                          <td className="px-4 py-2.5">{cb ? yesNoText(cb.flashTech) : key ? yesNoSelect(key, "flashTech", bp?.flashTech) : null}</td>
-                          <td className="px-4 py-2.5">{cb ? yesNoText(cb.damages) : key ? yesNoSelect(key, "damages", bp?.damages) : null}</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums">{cb ? cb.damageCount ?? "—" : key ? branchNumberInput(key, "damageCount", bp?.damageCount, "—") : null}</td>
+                          <td className="px-4 py-2.5">{cb && key ? combinedYesNo(key, "flashTech", cb.flashTech) : key ? yesNoSelect(key, "flashTech", bp?.flashTech) : null}</td>
+                          <td className="px-4 py-2.5">{cb && key ? combinedYesNo(key, "damages", cb.damages) : key ? yesNoSelect(key, "damages", bp?.damages) : null}</td>
+                          <td className="px-4 py-2.5 text-right tabular-nums">
+                            {cb && key
+                              ? cb.damageCount ?? (autoOf(key, "damageCount") ? <span title={autoOf(key, "damageCount")!.title}>{autoOf(key, "damageCount")!.count}{autoTag(autoOf(key, "damageCount")!.title)}</span> : "—")
+                              : key ? branchNumberInput(key, "damageCount", bp?.damageCount, "—") : null}
+                          </td>
                           <td className="px-4 py-2.5 whitespace-nowrap">
                             {!key ? null : combined ? (
                               <span

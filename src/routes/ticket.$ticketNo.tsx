@@ -3252,6 +3252,19 @@ function TicketDetailsPage() {
             console.warn("cancellation reason update skipped:", e);
           }
         }
+        // Newly cancelled with Truck Stock pulls still open → the Parts Manager's bell.
+        if (newVisitRepairStatus === "CL-Cancelled" && ticket?.status !== "CL-Cancelled" && ticketDbId) {
+          void (async () => {
+            try {
+              const { getOpenPullsForTicket } = await import("@/lib/supabase/truckStockRequests");
+              const { notifyPartsManagerOfCancelledTicketPulls } = await import("@/lib/truckStockNotify");
+              const pulls = await getOpenPullsForTicket(ticketDbId);
+              if (pulls.length > 0) await notifyPartsManagerOfCancelledTicketPulls({ actorName: currentUserName || currentUserEmail || "Someone", ticketNo, pulls });
+            } catch (e) {
+              console.warn("cancelled-ticket Truck Stock bell skipped:", e);
+            }
+          })();
+        }
       }
     } catch (err) {
       console.error("Failed to save visit:", err);

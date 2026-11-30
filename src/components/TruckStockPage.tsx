@@ -67,6 +67,7 @@ import {
 } from "@/lib/truckStockFile";
 import { TruckStockImportModal, type ImportSave } from "@/components/TruckStockImportModal";
 import { PasswordGateModal } from "@/components/PasswordGateModal";
+import { TruckStockBranchDeleteModal } from "@/components/TruckStockBranchDeleteModal";
 import { needsPassword } from "@/lib/passwordChecks";
 
 const TRUCK_STOCK_IMPORT_CHECK = "truck-stock-import";
@@ -176,6 +177,8 @@ export function TruckStockPanel() {
   // Import asks for the importer's own login password first, every time. Once
   // it checks out, the next file picked (within 2 minutes) is let through.
   const [askingImportPassword, setAskingImportPassword] = useState(false);
+  // Delete a whole branch's list (Admin and above, password every time — migration 0484).
+  const [showBranchDelete, setShowBranchDelete] = useState(false);
   const importUnlockedAt = useRef(0);
   const IMPORT_UNLOCK_MS = 2 * 60_000;
   const [usagePartNo, setUsagePartNo] = useState<string | null>(null);
@@ -777,6 +780,17 @@ export function TruckStockPanel() {
             <Lock className="h-4 w-4" /> Import
           </button>
         )}
+        {canImport && (
+          <button
+            type="button"
+            onClick={() => setShowBranchDelete(true)}
+            disabled={busy || loading}
+            title="Delete one branch's whole Truck Stock list for a clean reset — preview, backup, password, and Revert from History"
+            className="inline-flex items-center gap-1 rounded-md border border-rose-400/40 bg-rose-500/10 px-3 py-2 text-sm font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+          >
+            <Trash2 className="h-4 w-4" /> Delete branch stock
+          </button>
+        )}
         <input
           ref={fileInputRef}
           type="file"
@@ -1067,6 +1081,27 @@ export function TruckStockPanel() {
             busy={busy}
             onSubmit={handleRequestTransfer}
             onClose={() => setShowTransferForm(false)}
+          />
+        ) : null}
+
+        {showBranchDelete && canImport ? (
+          <TruckStockBranchDeleteModal
+            branchOptions={branchOptions}
+            actorName={displayName || "Admin"}
+            downloadBackup={async (branches) => {
+              const keys = new Set(branches.map((b) => normBranch(b)));
+              const label = branches.length === 1 ? branches[0] : `${branches.length}_branches`;
+              await downloadTruckStockXlsx(
+                `truck_stock_${label.replace(/[^A-Za-z0-9]+/g, "_")}_before_delete`,
+                exportData(rows.filter((r) => keys.has(normBranch(r.branch)))),
+              );
+            }}
+            onChanged={async () => {
+              setRows(await getTruckStock());
+              getTruckStockUsed().then(setUsedRows).catch(() => {});
+              getTruckStockMissing().then(setMissingRows).catch(() => {});
+            }}
+            onClose={() => setShowBranchDelete(false)}
           />
         ) : null}
 

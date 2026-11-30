@@ -38,7 +38,7 @@ import { CheckCircle, XCircle, Clock, Package, Truck, PackageCheck } from "lucid
 import { useAuth } from "@/lib/auth";
 import { getMyFullProfile } from "@/lib/supabase/users";
 import { getPartById, updateTicketPart, logTicketAuditEntry } from "@/lib/supabase/tickets";
-import { getTruckStock, incrementTruckStock, type TruckStockRow } from "@/lib/supabase/truckStock";
+import { getTruckStock, incrementTruckStock, bulkUpsertTruckStockUsed, type TruckStockRow } from "@/lib/supabase/truckStock";
 import {
   notifyRequesterOfPullDecision,
   notifyRequesterOfPullReceived,
@@ -53,7 +53,9 @@ import { logModuleActivity } from "@/lib/supabase/moduleActivityLog";
 import {
   getTruckStockPullRequests,
   approveTruckStockPullRequest,
-  rejectTruckStockPullRequest,
+  rejectPendingTruckStockPullRequest,
+  getPartStatuses,
+  isCancelledStatus,
   markTruckStockPullRequestReceived,
   type TruckStockPullRequestRow,
 } from "@/lib/supabase/truckStockRequests";
@@ -147,6 +149,8 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
   const [subTab, setSubTab] = useState<Bucket>("pending");
   const [rowsAll, setRowsAll] = useState<UnifiedRow[]>([]);
   const [stock, setStock] = useState<TruckStockRow[]>([]);
+  // Part Transaction line status for open pulls — flags ones whose part / ticket got cancelled.
+  const [partStatus, setPartStatus] = useState<Map<string, string>>(new Map());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -249,6 +253,9 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
         ...tp.map(fromTransfer), ...ta.map(fromTransfer), ...tr.map(fromTransfer), ...tRec.map(fromTransfer),
       ]);
       setStock(s);
+      getPartStatuses([...pp, ...pa].map((r) => r.partId))
+        .then(setPartStatus)
+        .catch((err) => console.warn("Part statuses unavailable:", err));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -285,6 +292,14 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
     const inUse = stock.filter((s) => s.status === "in_use").reduce((sum, s) => sum + s.quantity, 0);
     return { available, inUse };
   }, [stock]);
+
+  // "Ticket cancelled" / "Part cancelled" for an open pull whose ticket or part line no longer needs it.
+  const cancelNote = (r: UnifiedRow): string | null => {
+    if (r.kind !== "pull" || !r.pull || (r.bucket !== "pending" && r.bucket !== "in_transit")) return null;
+    if (isCancelledStatus(r.pull.ticketStatus)) return `Ticket cancelled (${r.pull.ticketStatus})`;
+    if (isCancelledStatus(partStatus.get(r.pull.partId))) return "Part cancelled on the ticket";
+    return null;
+  };
 
   const handleApprove = async (row: UnifiedRow) => {
     setBusyId(row.id);
@@ -360,9 +375,12 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
     try {
       if (rejectTarget.kind === "pull" && rejectTarget.pull) {
         const req = rejectTarget.pull;
-        await incrementTruckStock({ branch: req.branch, partNo: req.partNo, qty: req.quantity });
+        // Mark it rejected first, and only while still pending — two people can't both give the units back.
+        const changed = await rejectPendingTruckStockPullRequest(req.id, myProfileId, rejectReason);
+        if (!changed) throw new Error("Someone already acted on this request — refresh to see where it stands.");
+        await incrementTruckStock({ branch: req.branch, partNo: req.partNo, qty: req.quantity, createIfMissing: { storageLocation: req.storageLocation } });
         const part = await getPartById(req.partId);
-        if (part) {
+        if (part && !isCancelledStatus(part.status)) {
           const noteAdd = `Truck Stock pull rejected by Parts Manager${rejectReason ? `: ${rejectReason}` : "."}`;
           await updateTicketPart(req.partId, {
             ...part,
@@ -370,7 +388,6 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
             note: part.note ? `${part.note}\n${noteAdd}` : noteAdd,
           });
         }
-        await rejectTruckStockPullRequest(req.id, myProfileId, rejectReason);
         void notifyRequesterOfPullDecision({
           requesterId: req.requestedBy,
           approved: false,
@@ -385,7 +402,7 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
         const req = rejectTarget.transfer;
         // Give the reserved quantity back to the source branch — it was
         // decremented immediately at request time.
-        await incrementTruckStock({ branch: req.fromBranch, partNo: req.partNo, qty: req.quantity });
+        await incrementTruckStock({ branch: req.fromBranch, partNo: req.partNo, qty: req.quantity, createIfMissing: {} });
         await rejectTruckStockTransferRequest(req.id, myProfileId, rejectReason);
         void notifyRequesterOfTransferDecision({
           requesterId: req.requestedBy,
@@ -439,6 +456,23 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
           });
         }
         await markTruckStockPullRequestReceived(req.id, myProfileId);
+        // It's been used on this ticket — list it under Truck Stock → Used.
+        if (req.ticketNo) {
+          const { errors } = await bulkUpsertTruckStockUsed([
+            {
+              branch: req.branch,
+              partNo: req.partNo,
+              ticketNo: req.ticketNo,
+              quantity: req.quantity,
+              usedDate: todayISO(),
+              tech: req.ticketTechnician || "",
+              storageLocation: req.storageLocation || "",
+              description: "",
+              notes: `Truck Stock pull received at ${req.ticketBranch || "the ticket's branch"}`,
+            },
+          ]).catch((e) => ({ errors: [e instanceof Error ? e.message : String(e)] }));
+          if (errors.length) console.warn("Adding to the Used list failed:", errors);
+        }
         void notifyRequesterOfPullReceived({
           requesterId: req.requestedBy,
           partNo: req.partNo,
@@ -567,7 +601,12 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
                     <td className="px-3 py-2">
                       {r.kind === "pull" ? (
                         r.ticketNo ? (
-                          <Link to="/ticket/$ticketNo" params={{ ticketNo: r.ticketNo }} target="_blank" className="text-blue-400 hover:text-blue-300 hover:underline font-mono">{r.ticketNo}</Link>
+                          <>
+                            <Link to="/ticket/$ticketNo" params={{ ticketNo: r.ticketNo }} target="_blank" className="text-blue-400 hover:text-blue-300 hover:underline font-mono">{r.ticketNo}</Link>
+                            {cancelNote(r) && (
+                              <span className="block mt-0.5 w-fit rounded-full border border-rose-400/50 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">{cancelNote(r)}</span>
+                            )}
+                          </>
                         ) : (
                           <span className="text-slate-500">—</span>
                         )
@@ -603,8 +642,8 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
                               <button type="button" onClick={() => handleApprove(r)} disabled={busyId === r.id} className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 disabled:opacity-40">
                                 <CheckCircle className="h-3 w-3" /> Approve
                               </button>
-                              <button type="button" onClick={() => { setRejectTarget(r); setRejectReason(""); }} disabled={busyId === r.id} className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:bg-rose-500/25 disabled:opacity-40">
-                                <XCircle className="h-3 w-3" /> Reject
+                              <button type="button" onClick={() => { setRejectTarget(r); setRejectReason(cancelNote(r) ?? ""); }} disabled={busyId === r.id} className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:bg-rose-500/25 disabled:opacity-40">
+                                <XCircle className="h-3 w-3" /> {cancelNote(r) ? "Cancel & put back in stock" : "Reject"}
                               </button>
                             </div>
                           ) : (

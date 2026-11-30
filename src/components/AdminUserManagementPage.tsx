@@ -1,4 +1,5 @@
 import { useMemo, useState, useEffect, useRef } from "react";
+import { getUserLinkedItems, type LinkedItem } from "@/lib/supabase/userLinkedItems";
 import { resolveManager, type ManagerResolution } from "@/components/ManagerName";
 import { createPortal } from "react-dom";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
@@ -843,6 +844,17 @@ export function AdminUserManagementPage({ mod, sub }: { mod: ModuleDef; sub: Sub
   };
   const [creatingUser, setCreatingUser] = useState(false);
   const [deactivateTarget, setDeactivateTarget] = useState<UserRow | null>(null);
+  // What's still attached to the person being deactivated (null = still loading).
+  const [linkedItems, setLinkedItems] = useState<LinkedItem[] | null>(null);
+  useEffect(() => {
+    setLinkedItems(null);
+    if (!deactivateTarget || deactivateTarget.isActive === false) return;
+    let cancelled = false;
+    getUserLinkedItems(deactivateTarget.profileId, deactivateTarget.userName)
+      .then((items) => { if (!cancelled) setLinkedItems(items); })
+      .catch(() => { if (!cancelled) setLinkedItems([]); });
+    return () => { cancelled = true; };
+  }, [deactivateTarget]);
   // Reactivate dialog: why the account is coming back, and from which day.
   const [reactivateReason, setReactivateReason] = useState("");
   const [reactivateDate, setReactivateDate] = useState(() => todayISO());
@@ -2252,6 +2264,27 @@ export function AdminUserManagementPage({ mod, sub }: { mod: ModuleDef; sub: Sub
                 ? `Reactivate ${deactivateTarget.userName} (${deactivateTarget.email})? They'll be able to log in again.`
                 : `Deactivate ${deactivateTarget.userName} (${deactivateTarget.email})? They won't be able to log in, but their records stay intact.`}
             </p>
+            {deactivateTarget.isActive !== false && (
+              <div className="mt-3 rounded-md border border-white/10 bg-white/[0.03] px-3 py-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Still attached to them</p>
+                {linkedItems === null ? (
+                  <p className="mt-1 text-xs text-slate-500">Checking…</p>
+                ) : linkedItems.length === 0 ? (
+                  <p className="mt-1 text-xs text-emerald-300">Nothing open — safe to deactivate.</p>
+                ) : (
+                  <>
+                    <ul className="mt-1 space-y-1">
+                      {linkedItems.map((it) => (
+                        <li key={it.where} className="text-xs text-amber-200">
+                          <span className="font-semibold">{it.where}:</span> {it.what}
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="mt-1.5 text-[10px] text-slate-500">Nothing here is changed by deactivating — hand these to someone else first if needed.</p>
+                  </>
+                )}
+              </div>
+            )}
             {deactivateTarget.isActive === false && (
               <div className="mt-4 space-y-3">
                 <div>

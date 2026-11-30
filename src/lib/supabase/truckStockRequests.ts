@@ -27,6 +27,8 @@ export interface TruckStockPullRequestRow {
   ticketBranch: string;
   /** The technician assigned to the ticket (tickets.technician) — who this part is actually for. */
   ticketTechnician: string;
+  /** The ticket's current status (tickets.status) — flags a pull whose ticket got cancelled. */
+  ticketStatus: string;
   partId: string;
   partNo: string;
   branch: string;
@@ -47,7 +49,7 @@ export interface TruckStockPullRequestRow {
 
 const SELECT =
   "id, ticket_id, part_id, part_no, branch, storage_location, quantity, status, requested_by, requested_at, reviewed_by, reviewed_at, rejection_reason, received_by, received_at, " +
-  "tickets!truck_stock_pull_requests_ticket_same_company(ticket_no, location, technician), " +
+  "tickets!truck_stock_pull_requests_ticket_same_company(ticket_no, location, technician, status), " +
   "requester:requested_by(display_name, username), reviewer:reviewed_by(display_name, username), receiver:received_by(display_name, username)";
 
 function fromRow(r: any): TruckStockPullRequestRow {
@@ -57,6 +59,7 @@ function fromRow(r: any): TruckStockPullRequestRow {
     ticketNo: r.tickets?.ticket_no ?? "",
     ticketBranch: r.tickets?.location ?? "",
     ticketTechnician: r.tickets?.technician ?? "",
+    ticketStatus: r.tickets?.status ?? "",
     partId: r.part_id,
     partNo: r.part_no ?? "",
     branch: r.branch ?? "",
@@ -137,6 +140,49 @@ export async function approveTruckStockPullRequest(id: string, reviewerId: strin
 }
 
 /** Reject a pending request — caller is responsible for restoring Truck Stock quantity and reverting the part row. */
+/** Part Transaction line status per part id (for flagging pulls whose part line was cancelled). */
+export async function getPartStatuses(partIds: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const ids = [...new Set(partIds.filter(Boolean))];
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await supabase.from("parts").select("id, status").in("id", ids.slice(i, i + 200));
+    if (error) throw new Error(error.message);
+    for (const r of data ?? []) out.set(r.id, r.status ?? "");
+  }
+  return out;
+}
+
+/** A ticket / part status that means the pulled part is no longer needed. */
+export function isCancelledStatus(status: string | null | undefined): boolean {
+  return /cancel/i.test(status ?? "");
+}
+
+/**
+ * Reject only while still pending — returns false when someone else already
+ * acted on it, so the caller never gives the reserved units back twice.
+ */
+export async function rejectPendingTruckStockPullRequest(id: string, reviewerId: string | null, reason?: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from("truck_stock_pull_requests")
+    .update({ status: "rejected", reviewed_by: reviewerId, reviewed_at: new Date().toISOString(), rejection_reason: reason?.trim() || null })
+    .eq("id", id)
+    .eq("status", "pending")
+    .select("id");
+  if (error) throw new Error(error.message);
+  return (data ?? []).length > 0;
+}
+
+/** Open (pending / in-transit) pulls for one ticket — for the cancelled-ticket bell. */
+export async function getOpenPullsForTicket(ticketId: string): Promise<Array<{ id: string; partNo: string; branch: string; quantity: number; status: string }>> {
+  const { data, error } = await supabase
+    .from("truck_stock_pull_requests")
+    .select("id, part_no, branch, quantity, status")
+    .eq("ticket_id", ticketId)
+    .in("status", ["pending", "approved"]);
+  if (error) throw new Error(error.message);
+  return (data ?? []).map((r: any) => ({ id: r.id, partNo: r.part_no ?? "", branch: r.branch ?? "", quantity: Number(r.quantity ?? 0), status: r.status }));
+}
+
 export async function rejectTruckStockPullRequest(id: string, reviewerId: string | null, reason?: string): Promise<void> {
   const { error } = await supabase
     .from("truck_stock_pull_requests")
