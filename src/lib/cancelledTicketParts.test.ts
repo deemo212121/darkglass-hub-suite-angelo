@@ -25,10 +25,10 @@ describe("defaults", () => {
     expect(defaultCancelledPartAction({ status: "Used" })).toBe("leave");
   });
 
-  it("a Need PO part with a pending Truck Stock pull is left alone (its stock is reserved until the pull is rejected)", () => {
+  it("a Need PO part with a pending Truck Stock pull is left alone (its stock is reserved until the pull is cancelled)", () => {
     const part = { status: "Need PO", pendingTruckStockPull: true };
     expect(cancelledPartChoices(part)).toEqual(["leave"]);
-    expect(cancelledPartHint(part)).toMatch(/Reject it on Truck Stock Requests/);
+    expect(cancelledPartHint(part)).toMatch(/Cancel & put back in stock/);
   });
 
   it("names the distributor when an order can't be cancelled from AHS", () => {

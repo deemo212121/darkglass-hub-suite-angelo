@@ -10,9 +10,11 @@
  *
  *   not ordered (Need PO, blank, Hold for Estimation) → Cancelled
  *       — off the Part Order queue. Not when a Truck Stock pull is still
- *       pending: that stock is reserved, and only rejecting the pull on
- *       Truck Stock Requests gives it back (approving it would also stamp
- *       the part PO Made again), so that part is left for the Parts Manager.
+ *       pending: that stock is reserved, and only "Cancel & put back in
+ *       stock" (the Reject button on Truck Stock → Requests, relabelled for
+ *       a cancelled ticket) gives it back and sets the part to Need PO again
+ *       (approving it would stamp it PO Made), so that part is left for the
+ *       Parts Manager, who also gets a bell when the ticket is cancelled.
  *   ordered, not here yet (PO Made, Back Order) → stays as is, with a note
  *       to return it when it arrives (AHS can't cancel a distributor
  *       order). Once Part Receive marks it here it's "in hand" and comes up
@@ -104,7 +106,7 @@ export function cancelledPartHint(part: CancelledPartInput & { partDist?: string
   switch (cancelledPartGroup(part.status)) {
     case "not-ordered":
       return part.pendingTruckStockPull
-        ? "A Truck Stock pull for this part is waiting for approval. Reject it on Truck Stock Requests so the stock goes back."
+        ? "A Truck Stock pull for this part is waiting for approval. On Truck Stock → Requests it's marked Ticket cancelled: press Cancel & put back in stock there, then set this part to Cancelled here."
         : "Not ordered yet. Cancelled takes it off the Part Order queue.";
     case "ordered": {
       const dist = String(part.partDist ?? "").trim() || "the distributor";

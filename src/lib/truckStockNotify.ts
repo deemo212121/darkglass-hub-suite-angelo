@@ -421,3 +421,56 @@ export async function remindTruckStockApprovers(payload: {
   );
   return recipientIds.length;
 }
+
+/**
+ * A ticket was set to CL-Cancelled while it still has Truck Stock pulls open —
+ * tell each source branch's Parts Manager so the part goes back on the shelf
+ * (pending: Cancel & put back in stock on Truck Stock → Requests; in transit:
+ * send it back). Fire-and-forget.
+ */
+export async function notifyPartsManagerOfCancelledTicketPulls(payload: {
+  actorName: string;
+  ticketNo: string;
+  pulls: Array<{ id: string; partNo: string; branch: string; quantity: number; status: string }>;
+}): Promise<void> {
+  for (const p of payload.pulls) {
+    try {
+      const recipientIds = await findApproverProfileIdsForBranch(p.branch);
+      const body =
+        `Ticket ${payload.ticketNo} was cancelled by ${payload.actorName}, but ${p.quantity} × ${p.partNo} from ${p.branch} Truck Stock is still ` +
+        (p.status === "pending" ? "reserved for it (pending) — cancel the pull to put it back in stock." : "in transit for it — the part should come back to the shelf.");
+      await Promise.all(
+        recipientIds.map((id) =>
+          createNotification({
+            recipientId: id,
+            senderId: null,
+            senderName: payload.actorName,
+            body,
+            linkTo: `/m/parts/part-inventory?tab=truck-stock-requests&requestId=${encodeURIComponent(p.id)}`,
+          }).catch((e) => console.warn("[truckStockNotify] cancelled-ticket notify failed:", e)),
+        ),
+      );
+    } catch (err) {
+      console.warn("[truckStockNotify] notifyPartsManagerOfCancelledTicketPulls skipped:", err);
+    }
+  }
+}
+
+/** A whole branch's Truck Stock list was deleted (or put back) — tell that branch's Parts Manager(s). Fire-and-forget. */
+export async function notifyBranchStockReset(payload: { actorName: string; branch: string; parts: number; reverted?: boolean }): Promise<void> {
+  try {
+    const recipientIds = await findApproverProfileIdsForBranch(payload.branch);
+    const body = payload.reverted
+      ? `${payload.actorName} put ${payload.branch}'s Truck Stock list back (Revert of a branch delete).`
+      : `${payload.actorName} deleted ${payload.branch}'s whole Truck Stock list (${payload.parts} part${payload.parts === 1 ? "" : "s"}) for a clean reset. It can be reverted from Truck Stock → Delete branch stock → History.`;
+    await Promise.all(
+      recipientIds.map((id) =>
+        createNotification({ recipientId: id, senderId: null, senderName: payload.actorName, body, linkTo: "/m/parts/part-inventory?tab=truck-stock" }).catch((e) =>
+          console.warn("[truckStockNotify] branch reset notify failed:", e),
+        ),
+      ),
+    );
+  } catch (err) {
+    console.warn("[truckStockNotify] notifyBranchStockReset skipped:", err);
+  }
+}

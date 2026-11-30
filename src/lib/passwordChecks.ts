@@ -39,6 +39,12 @@ export interface BuiltInPasswordCheck {
 export const BUILT_IN_PASSWORD_CHECKS: BuiltInPasswordCheck[] = [
   { key: "truck-stock-import", label: "Truck Stock → Import", where: "The Import button on Logistics → Part Inventory → Truck Stock.", defaultFrequency: "every_time" },
   {
+    key: "truck-stock-branch-delete",
+    label: "Truck Stock → Delete branch stock",
+    where: "Delete branch stock and its Revert on Logistics → Part Inventory → Truck Stock (Admin and above).",
+    defaultFrequency: "every_time",
+  },
+  {
     key: "employee-monitoring-attendance-status",
     label: "Employee Monitoring → Attendance Status",
     where: "The Attendance Status view on Employee Monitoring (HR and Accounting).",
