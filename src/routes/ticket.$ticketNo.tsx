@@ -22,6 +22,8 @@ import { useIsPhone } from "@/lib/device";
 import { TicketPhotos } from "@/components/TicketPhotos";
 import { MarconePartsOrderModal, type AddressBookEntry, type MarconePartLine } from "@/components/MarconePartsOrderModal";
 import { TruckStockBatchModal, type TruckStockBatchSelection } from "@/components/TruckStockBatchModal";
+import { CancelledTicketPartsModal, type CancelledPartRow } from "@/components/CancelledTicketPartsModal";
+import { cancelledPartChange, cancelledPartGroup, needsCancelledPartReview, type CancelledPartAction } from "@/lib/cancelledTicketParts";
 import { TicketSidebar } from "@/components/TicketSidebar";
 import { TechTipsPanel } from "@/components/TechTipsPanel";
 import { TIME_FRAMES } from "@/lib/timeframes";
@@ -63,6 +65,7 @@ import {
   getTicketParts as sbGetTicketParts,
   addTicketPart as sbAddTicketPart,
   updateTicketPart as sbUpdateTicketPart,
+  setPartStatusWithNote as sbSetPartStatusWithNote,
   deleteTicketPart as sbDeleteTicketPart,
   getPartSuggestions,
   partMarkupTotal,
@@ -1458,6 +1461,10 @@ function TicketDetailsPage() {
   // to Submit POs. Lets the user fulfill Need PO parts from an in-house
   // branch with one confirmation, instead of placing distributor POs.
   const [truckStockModal, setTruckStockModal] = useState<{ open: boolean; parts: PartTransactionRow[] }>({ open: false, parts: [] });
+  // "Parts on a cancelled ticket" window — a snapshot of the parts taken when it opens.
+  const [cancelPartsReview, setCancelPartsReview] = useState<{ open: boolean; parts: CancelledPartRow[]; settledCount: number; justCancelled: boolean }>(
+    { open: false, parts: [], settledCount: 0, justCancelled: false },
+  );
   const [partAddressBook, setPartAddressBook] = useState<AddressBookEntry[]>([]);
   const [defaultShipTo, setDefaultShipTo] = useState<ShipToAddress>({
     name: "", street1: "", street2: "", city: "", state: "", zip: "", phone: "", email: "",
@@ -3204,6 +3211,8 @@ function TicketDetailsPage() {
       ? { ...previousLatestVisit, repairStatus: "OP-Reschedule Follow up", locked: true }
       : null;
 
+    // Set once the ticket's status really changed to CL-Cancelled below.
+    let cancelledNow = false;
     // Persist the visit to Supabase
     try {
       if (editingVisitId) {
@@ -3237,8 +3246,9 @@ function TicketDetailsPage() {
         }).catch((e) => console.warn("assignment sync skipped:", e));
         // Set the ticket's status from the visit's REPAIR STATUS (not the visit status).
         if (newVisitRepairStatus) {
-          await sbUpdateTicketStatus(ticketNo, newVisitRepairStatus).catch((e) =>
-            console.warn("status update skipped:", e)
+          await sbUpdateTicketStatus(ticketNo, newVisitRepairStatus).then(
+            () => { if (newVisitRepairStatus === "CL-Cancelled") cancelledNow = true; },
+            (e) => console.warn("status update skipped:", e),
           );
         }
         // A CL-Cancelled status requires a reason — recorded in its own
@@ -3290,6 +3300,11 @@ function TicketDetailsPage() {
 
     clearVisitForm();
     setIsVisitModalOpen(false);
+    // Just cancelled here (not an edit of an already-cancelled ticket's
+    // visit) → what happens to its parts. Opens only if some need a decision.
+    if (cancelledNow && String(ticket?.status ?? "").trim().toLowerCase() !== "cl-cancelled") {
+      void openCancelledPartsReview(true);
+    }
   };
 
   const clearVisitForm = () => {
@@ -4876,6 +4891,92 @@ function TicketDetailsPage() {
     () => canSetCancelledStatus(currentUserRole, currentUserExtraRoles, currentUserIsTrainee, onClCancelList),
     [currentUserRole, currentUserExtraRoles, currentUserIsTrainee, onClCancelList],
   );
+
+  // ── Parts on a cancelled ticket (src/lib/cancelledTicketParts.ts) ──
+  // Cancelling doesn't touch the parts, so a cancelled ticket's Need PO part
+  // stays on the Part Order queue and a part in hand never reaches Part
+  // Return. The window opens right after a cancel on this page; the banner
+  // over Part Transaction covers tickets cancelled anywhere else (bulk
+  // import, mobile app, Work Planner, No-Coverage Tickets).
+  const isCancelledTicket = String(ticket?.status ?? "").trim().toLowerCase() === "cl-cancelled";
+  const cancelReviewCount = useMemo(
+    () => (isCancelledTicket ? partRows.filter((p) => needsCancelledPartReview(p)).length : 0),
+    [isCancelledTicket, partRows],
+  );
+
+  // Opens the window with the parts that still need a decision (none → it
+  // doesn't open). Pending Truck Stock pulls are looked up so those parts
+  // aren't offered "Cancelled" while their stock is still reserved.
+  const openCancelledPartsReview = async (justCancelled: boolean) => {
+    if (!canEditParts) return;
+    const pendingPullPartIds = new Set<string>();
+    if (ticketDbId) {
+      try {
+        const { getTruckStockPullRequests } = await import("@/lib/supabase/truckStockRequests");
+        for (const r of await getTruckStockPullRequests("pending")) if (r.ticketId === ticketDbId) pendingPullPartIds.add(r.partId);
+      } catch (err) {
+        console.warn("pending Truck Stock pulls not checked:", err);
+      }
+    }
+    const rows: CancelledPartRow[] = partRows
+      .filter((p) => needsCancelledPartReview(p))
+      .map((p) => ({
+        id: p.id,
+        partNo: p.partNo,
+        partDesc: p.partDesc,
+        partDist: p.partDist,
+        status: p.status ?? "",
+        poNo: p.poNo,
+        note: p.note ?? "",
+        pendingTruckStockPull: pendingPullPartIds.has(p.id),
+      }));
+    if (rows.length === 0) return;
+    setCancelPartsReview({ open: true, parts: rows, settledCount: partRows.length - rows.length, justCancelled });
+  };
+
+  // Writes only status + a note line per part, and only while the part is
+  // still in the status the window showed (setPartStatusWithNote) — a part
+  // someone moved in the meantime is skipped and named, not overwritten.
+  const applyCancelledPartsReview = async (changes: Array<{ part: CancelledPartRow; action: CancelledPartAction }>) => {
+    const today = todayISO();
+    const done: string[] = [];
+    const skipped: string[] = [];
+    const failed: string[] = [];
+    for (const { part, action } of changes) {
+      const change = cancelledPartChange(action, part.status, today, currentUserName || currentEditor);
+      if (!change) continue;
+      try {
+        const outcome = await sbSetPartStatusWithNote(part.id, part.status, change.status, change.noteLine);
+        if (outcome !== "updated") {
+          skipped.push(part.partNo || "(no part #)");
+          continue;
+        }
+        done.push(part.partNo || "(no part #)");
+        appendAuditEntry({
+          by: currentEditor,
+          action: "Cancelled ticket - part reviewed",
+          field: PART_FIELD_LABELS.status,
+          before: `${part.partNo} - ${part.status || "(blank)"}`,
+          after: `${part.partNo} - ${change.status || "(blank)"}${cancelledPartGroup(part.status) === "ordered" && change.status === part.status ? " - return when it arrives" : ""}`,
+        });
+      } catch (err) {
+        failed.push(`${part.partNo || "(no part #)"} (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
+    try {
+      setPartRows((await sbGetTicketParts(ticketNo)) as any);
+    } catch (err) {
+      console.warn("Failed to refresh parts after the cancelled-ticket review:", err);
+    }
+    setCancelPartsReview((s) => ({ ...s, open: false }));
+    alert(
+      [
+        done.length > 0 ? `Updated ${done.length} part${done.length === 1 ? "" : "s"}: ${done.join(", ")}.` : "No parts were updated.",
+        skipped.length > 0 ? `Not changed, someone changed ${skipped.length === 1 ? "it" : "them"} in the meantime: ${skipped.join(", ")}. Check ${skipped.length === 1 ? "it" : "them"} on the ticket.` : null,
+        failed.length > 0 ? `Couldn't save: ${failed.join("; ")}.` : null,
+      ].filter(Boolean).join("\n"),
+    );
+  };
 
   const notifyUnauthorizedPartEdit = useCallback(async (attemptedRow: PartTransactionRow | null) => {
     if (!currentCompanyId) return;
@@ -7958,6 +8059,26 @@ function TicketDetailsPage() {
                   Only Parts / Claims / Admin / Manager / Branch Manager roles can edit them. Any attempt will alert Naveen, Ian, and Tina.
                 </div>
               ) : null}
+              {cancelReviewCount > 0 ? (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  <span>
+                    This ticket is <span className="font-semibold">cancelled</span>, but {cancelReviewCount} part
+                    {cancelReviewCount === 1 ? " still needs" : "s still need"} a decision. Until then, parts not ordered stay on the Part
+                    Order queue and parts in hand never reach Part Return.
+                  </span>
+                  {canEditParts ? (
+                    <button
+                      type="button"
+                      onClick={() => void openCancelledPartsReview(false)}
+                      className="rounded border border-amber-400/40 bg-amber-600/30 px-3 py-1 font-semibold text-amber-100 hover:bg-amber-600/50"
+                    >
+                      Review parts
+                    </button>
+                  ) : (
+                    <span className="text-amber-300/80">Parts, BizOps and Manager roles can sort these out.</span>
+                  )}
+                </div>
+              ) : null}
 
               <div className="overflow-x-auto border border-white/10 rounded-lg">
                 <table className="w-full text-xs pt-compact" style={{ minWidth: "1180px" }}>
@@ -10225,6 +10346,17 @@ function TicketDetailsPage() {
         addressBook={partAddressBook}
         onPlaceOrder={handleEncompassPlaceOrder}
         vendor="Encompass"
+      />
+
+      {/* Parts on a cancelled ticket — see openCancelledPartsReview. */}
+      <CancelledTicketPartsModal
+        open={cancelPartsReview.open}
+        ticketNo={ticketNo}
+        parts={cancelPartsReview.parts}
+        settledCount={cancelPartsReview.settledCount}
+        justCancelled={cancelPartsReview.justCancelled}
+        onClose={() => setCancelPartsReview((s) => ({ ...s, open: false }))}
+        onApply={applyCancelledPartsReview}
       />
 
       {/* Truck Stock batch modal — opens from the Truck Stock button next
