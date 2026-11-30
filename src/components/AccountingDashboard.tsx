@@ -104,7 +104,7 @@ import { ExpenseTrackingPage } from "@/components/ExpenseTrackingPage";
 import { TicketAttendanceTab } from "@/components/TicketAttendanceTab";
 import { TicketTimeDisputesTab } from "@/components/TicketTimeDisputesTab";
 import { BranchManagerCommissionTab } from "@/components/BranchManagerCommissionTab";
-import { getPayrollPeriodLocks, lockStateOf, formatCentral, timeLeft, type PayrollPeriodLock } from "@/lib/supabase/payrollPeriodLocks";
+import { getPayrollPeriodLocks, isLockedFor, isScopedReopen, lockStateOf, formatCentral, payrollLockAreaLabel, timeLeft, type PayrollPeriodLock } from "@/lib/supabase/payrollPeriodLocks";
 import { ReviewedPeriodsTab } from "@/components/ReviewedPeriodsTab";
 import { PayrollHistoryTab } from "@/components/PayrollHistoryTab";
 import { upsertPayrollReviewBreakdown, type PayrollReviewAmounts } from "@/lib/supabase/payrollReviewBreakdowns";
@@ -1830,7 +1830,9 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
     ?? payrollLocks.find((l) => genStart && genEnd && l.periodStart <= genEnd && l.periodEnd >= genStart && lockStateOf(l, lockClock).kind === "locked")
     ?? null;
   const genLockState = lockStateOf(genLock, lockClock);
-  const genLocked = genLockState.kind === "locked";
+  // Locked, or reopened only for other editors (migration 0484). Per-employee
+  // and per-area limits are left to the detail modal and the database.
+  const genLocked = isLockedFor(genLock, { editorId: myProfileId }, lockClock);
   const genLockedNotice = genLocked && genLock
     ? `Payroll for ${formatISODate(genLock.periodStart)} – ${formatISODate(genLock.periodEnd)} locked ${formatCentral(genLock.lockAt)}.`
     : null;
@@ -5187,7 +5189,11 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
                 {genLockState.kind === "locked" ? (
                   <>🔒 <b>Locked.</b> Payroll for {formatISODate(genLock.periodStart)} – {formatISODate(genLock.periodEnd)} closed {formatCentral(genLock.lockAt)}. Everything is view-only; Internal Notes stay open. An Admin can reopen it from Admin → Payroll Locks.</>
                 ) : genLockState.kind === "reopened" ? (
-                  <>🔓 <b>Reopened</b> until {formatCentral(genLockState.until)} ({timeLeft(genLockState.until, lockClock)} left){genLockState.reason ? `: ${genLockState.reason}` : ""}. It locks again by itself then.</>
+                  <>
+                    🔓 <b>{isScopedReopen(genLockState.scope) ? "Partly reopened" : "Reopened"}</b> until {formatCentral(genLockState.until)} ({timeLeft(genLockState.until, lockClock)} left){genLockState.reason ? `: ${genLockState.reason}` : ""}. It locks again by itself then.
+                    {genLockState.scope.areas.length > 0 && <> Only {genLockState.scope.areas.map(payrollLockAreaLabel).join(", ")} can be changed.</>}
+                    {genLocked && <> It isn't reopened for you, so this page stays view-only.</>}
+                  </>
                 ) : (
                   <>⏳ <b>Payroll cutoff:</b> {formatCentral(genLockState.lockAt)} ({timeLeft(genLockState.lockAt, lockClock)} left). After that, nothing in {formatISODate(genLock.periodStart)} – {formatISODate(genLock.periodEnd)} can be changed.</>
                 )}

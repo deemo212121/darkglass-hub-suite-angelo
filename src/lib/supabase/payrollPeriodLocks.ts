@@ -10,6 +10,41 @@ import { supabase } from "@/lib/supabase/client";
 
 export const PAYROLL_LOCK_TZ = "America/Chicago";
 
+/** What a reopen can be limited to (migration 0484). Order = the form's order. */
+export const PAYROLL_LOCK_AREAS = [
+  { key: "timecard", label: "Timecard & attendance", hint: "Hours, punches, time corrections, attendance notes" },
+  { key: "taxes", label: "Taxes", hint: "Tax lines" },
+  { key: "custom_lines", label: "Custom lines", hint: "Includables, reimbursements, deductions, manual pay, counts, Hourly + OT" },
+  { key: "adjustments", label: "Adjustments", hint: "PH / US Office reimbursements and deductions" },
+  { key: "review", label: "Review / Done", hint: "Done marks, breakdowns, notes to the employee" },
+  { key: "mileage", label: "Mileage", hint: "Daily mileage and mileage entries" },
+  { key: "pto", label: "PTO", hint: "PTO requests in the period" },
+  { key: "rates", label: "Pay rates", hint: "Rate changes dated in (or before) the period" },
+  { key: "paystubs", label: "Paystubs", hint: "Upload, confirm, withdraw, replace" },
+] as const;
+export type PayrollLockArea = (typeof PAYROLL_LOCK_AREAS)[number]["key"];
+export const payrollLockAreaLabel = (key: string) => PAYROLL_LOCK_AREAS.find((a) => a.key === key)?.label ?? key;
+
+/** Who / what a reopen covers. An empty list means "all". */
+export interface ReopenScope {
+  areas: PayrollLockArea[];
+  /** Staff who may make the changes (profile ids). */
+  editors: string[];
+  /** Employees whose payroll is reopened (profile ids). */
+  employees: string[];
+}
+export const EMPTY_REOPEN_SCOPE: ReopenScope = { areas: [], editors: [], employees: [] };
+const isScopeScoped = (s: ReopenScope) => s.areas.length > 0 || s.editors.length > 0 || s.employees.length > 0;
+/** Is the reopen limited at all (to some areas, editors or employees)? */
+export const isScopedReopen = (scope: ReopenScope) => isScopeScoped(scope);
+
+type ScopeColumns = { reopen_areas?: string[] | null; reopen_editors?: string[] | null; reopen_employees?: string[] | null };
+const scopeOf = (r: ScopeColumns): ReopenScope => ({
+  areas: (r.reopen_areas ?? []) as PayrollLockArea[],
+  editors: r.reopen_editors ?? [],
+  employees: r.reopen_employees ?? [],
+});
+
 export interface PayrollPeriodLock {
   id: string;
   periodStart: string;
@@ -18,6 +53,8 @@ export interface PayrollPeriodLock {
   lockAt: string;
   reopenedUntil: string | null;
   reopenReason: string | null;
+  /** What the current reopen is limited to (all lists empty = everything). */
+  reopenScope: ReopenScope;
   updatedByName: string | null;
   updatedAt: string;
 }
@@ -30,6 +67,7 @@ export interface PayrollPeriodLockHistory {
   lockAt: string | null;
   reopenedUntil: string | null;
   reason: string | null;
+  scope: ReopenScope;
   byName: string | null;
   at: string;
 }
@@ -43,7 +81,7 @@ type LockRow = {
   reopen_reason: string | null;
   updated_by_name: string | null;
   updated_at: string;
-};
+} & ScopeColumns;
 
 const fromRow = (r: LockRow): PayrollPeriodLock => ({
   id: r.id,
@@ -52,11 +90,13 @@ const fromRow = (r: LockRow): PayrollPeriodLock => ({
   lockAt: r.lock_at,
   reopenedUntil: r.reopened_until,
   reopenReason: r.reopen_reason,
+  reopenScope: scopeOf(r),
   updatedByName: r.updated_by_name,
   updatedAt: r.updated_at,
 });
 
-const COLUMNS = "id, period_start, period_end, lock_at, reopened_until, reopen_reason, updated_by_name, updated_at";
+// "*" so this still reads before migration 0484 adds the reopen_* columns.
+const COLUMNS = "*";
 
 /** Missing table (0469 not run yet) — callers treat it as "no locks". */
 const isMissingTable = (message: string) => /payroll_period_lock|relation .* does not exist|schema cache/i.test(message);
@@ -95,10 +135,30 @@ export async function setPayrollPeriodLock(companyId: string, periodStart: strin
   if (error) throw new Error(error.message);
 }
 
-/** Reopens a locked period until `until` (ISO); it locks again by itself then. */
-export async function reopenPayrollPeriod(id: string, until: string, reason: string): Promise<void> {
-  const { error } = await supabase.from("payroll_period_locks").update({ reopened_until: until, reopen_reason: reason.trim() }).eq("id", id);
-  if (error) throw new Error(error.message);
+/**
+ * Reopens a locked period until `until` (ISO); it locks again by itself then.
+ * `scope` limits it to some areas / editors / employees (empty = all).
+ */
+export async function reopenPayrollPeriod(id: string, until: string, reason: string, scope: ReopenScope = EMPTY_REOPEN_SCOPE): Promise<void> {
+  const base = { reopened_until: until, reopen_reason: reason.trim() };
+  const { error } = await supabase
+    .from("payroll_period_locks")
+    .update({
+      ...base,
+      reopen_areas: scope.areas.length ? scope.areas : null,
+      reopen_editors: scope.editors.length ? scope.editors : null,
+      reopen_employees: scope.employees.length ? scope.employees : null,
+    })
+    .eq("id", id);
+  if (!error) return;
+  if (/reopen_(areas|editors|employees)/.test(error.message)) {
+    // 0484 not run yet: a plain reopen still works, a limited one can't.
+    if (isScopeScoped(scope)) throw new Error("Choosing areas or people needs migration 0484 — run it in the Supabase SQL Editor first.");
+    const retry = await supabase.from("payroll_period_locks").update(base).eq("id", id);
+    if (retry.error) throw new Error(retry.error.message);
+    return;
+  }
+  throw new Error(error.message);
 }
 
 /** Ends a reopening early. */
@@ -115,14 +175,14 @@ export async function deletePayrollPeriodLock(id: string): Promise<void> {
 export async function getPayrollPeriodLockHistory(limit = 100): Promise<PayrollPeriodLockHistory[]> {
   const { data, error } = await supabase
     .from("payroll_period_lock_history")
-    .select("id, period_start, period_end, action, lock_at, reopened_until, reason, by_name, at")
+    .select("*")
     .order("at", { ascending: false })
     .limit(limit);
   if (error) {
     if (isMissingTable(error.message)) return [];
     throw new Error(error.message);
   }
-  return ((data ?? []) as { id: string; period_start: string; period_end: string; action: PayrollPeriodLockHistory["action"]; lock_at: string | null; reopened_until: string | null; reason: string | null; by_name: string | null; at: string }[]).map((r) => ({
+  return ((data ?? []) as ({ id: string; period_start: string; period_end: string; action: PayrollPeriodLockHistory["action"]; lock_at: string | null; reopened_until: string | null; reason: string | null; by_name: string | null; at: string } & ScopeColumns)[]).map((r) => ({
     id: r.id,
     periodStart: r.period_start,
     periodEnd: r.period_end,
@@ -130,6 +190,7 @@ export async function getPayrollPeriodLockHistory(limit = 100): Promise<PayrollP
     lockAt: r.lock_at,
     reopenedUntil: r.reopened_until,
     reason: r.reason,
+    scope: scopeOf(r),
     byName: r.by_name,
     at: r.at,
   }));
@@ -141,17 +202,33 @@ export type LockState =
   | { kind: "none" }
   | { kind: "scheduled"; lockAt: string }
   | { kind: "locked"; lockAt: string }
-  | { kind: "reopened"; lockAt: string; until: string; reason: string | null };
+  | { kind: "reopened"; lockAt: string; until: string; reason: string | null; scope: ReopenScope };
 
 export function lockStateOf(lock: PayrollPeriodLock | null | undefined, now: Date = new Date()): LockState {
   if (!lock) return { kind: "none" };
   const t = now.getTime();
   if (Date.parse(lock.lockAt) > t) return { kind: "scheduled", lockAt: lock.lockAt };
-  if (lock.reopenedUntil && Date.parse(lock.reopenedUntil) > t) return { kind: "reopened", lockAt: lock.lockAt, until: lock.reopenedUntil, reason: lock.reopenReason };
+  if (lock.reopenedUntil && Date.parse(lock.reopenedUntil) > t) return { kind: "reopened", lockAt: lock.lockAt, until: lock.reopenedUntil, reason: lock.reopenReason, scope: lock.reopenScope ?? EMPTY_REOPEN_SCOPE };
   return { kind: "locked", lockAt: lock.lockAt };
 }
 
 export const isLockedNow = (lock: PayrollPeriodLock | null | undefined, now?: Date) => lockStateOf(lock, now).kind === "locked";
+
+/**
+ * Locked for this editor (and employee, when given)? True past the cutoff
+ * unless reopened for them. An area-limited reopen counts as open here —
+ * the database refuses the areas that aren't reopened, with a message
+ * naming the ones that are.
+ */
+export function isLockedFor(lock: PayrollPeriodLock | null | undefined, who: { editorId: string | null; employeeId?: string | null }, now?: Date): boolean {
+  const st = lockStateOf(lock, now);
+  if (st.kind === "locked") return true;
+  if (st.kind !== "reopened") return false;
+  const { editors, employees } = st.scope;
+  if (editors.length && !(who.editorId && editors.includes(who.editorId))) return true;
+  if (who.employeeId !== undefined && employees.length && !(who.employeeId && employees.includes(who.employeeId))) return true;
+  return false;
+}
 
 /** The database's lock message (enforce_payroll_lock) — show it as is. */
 export const isPayrollLockedError = (message: string | null | undefined) => /is locked \(cutoff passed/i.test(message ?? "");

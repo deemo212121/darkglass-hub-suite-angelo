@@ -3,21 +3,24 @@
  * period in Central Time (no fixed "N days after" rule — holidays move it).
  * Once a period's cutoff passes, nothing in it can change anywhere —
  * hours, attendance, custom lines, taxes, Done marks, mileage, PTO, rates
- * dated in it (enforced by the database, migration 0469). Internal Notes
- * stay open.
+ * and paystubs dated in it (enforced by the database, migrations 0469 /
+ * 0484). Internal Notes stay open.
  *
  * Admin / SuperAdmin set, move and remove cutoffs, and can reopen a locked
- * period until a set time with a reason (it locks again by itself). Every
- * change is kept in the History below.
+ * period until a set time with a reason (it locks again by itself). A
+ * reopen can be limited to some areas (Taxes, Timecard, …), to the staff
+ * who may edit, and to the employees whose payroll is opened. Every change
+ * is kept in the History below.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronLeft, Clock, Loader2, Lock, LockOpen, RotateCcw, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronLeft, Clock, Loader2, Lock, LockOpen, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { useSmartBack } from "@/hooks/useSmartBack";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useAuth } from "@/lib/auth";
-import { getMyProfileAndCompanyIds } from "@/lib/supabase/users";
+import { getCompanyUsers, getMyProfileAndCompanyIds, type ProfileRow } from "@/lib/supabase/users";
 import { addDaysISO } from "@/lib/localDate";
+import { ROLE_LABELS } from "@/lib/roleLabels";
 import { listPayPeriods, payPeriodContaining, type PayPeriod } from "@/lib/payPeriods";
 import {
   centralLocalToISO,
@@ -26,13 +29,18 @@ import {
   getPayrollPeriodLockHistory,
   getPayrollPeriodLocks,
   isoToCentralLocal,
+  isScopedReopen,
   lockStateOf,
+  PAYROLL_LOCK_AREAS,
+  payrollLockAreaLabel,
   relockPayrollPeriod,
   reopenPayrollPeriod,
   setPayrollPeriodLock,
   timeLeft,
+  type PayrollLockArea,
   type PayrollPeriodLock,
   type PayrollPeriodLockHistory,
+  type ReopenScope,
 } from "@/lib/supabase/payrollPeriodLocks";
 
 const fmtDay = (iso: string) => `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(0, 4)}`;
@@ -44,6 +52,25 @@ const ACTION_LABEL: Record<PayrollPeriodLockHistory["action"], string> = {
   removed: "Cutoff removed",
 };
 
+type Person = { id: string; name: string; sub: string; active: boolean; role: string; canEditPayroll: boolean };
+const personName = (p: ProfileRow) => (p.display_name || "").trim() || p.email;
+
+/** Who can be appointed to edit during a reopen: HR and Accounting people — by role (main or extra) or department. */
+const PAYROLL_EDITOR_ROLES = new Set(["HR", "HR_MANAGER", "FINANCE", "ACCOUNTING_MANAGER"]);
+const PAYROLL_EDITOR_DEPT = /^(hr|human resources?|hr department|accounting|finance)\b/i;
+// The app's own role names (FINANCE shows as "Accounting"), else the code tidied up.
+const prettyRole = (r: string) => ROLE_LABELS[r] ?? r.toLowerCase().split("_").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+
+/** "Taxes, Paystubs · editors: Shin Seo · for: Zac Coisman" ("" when it covers everything). */
+function scopeSummary(scope: ReopenScope, nameOf: (id: string) => string): string {
+  if (!isScopedReopen(scope)) return "";
+  const parts: string[] = [];
+  parts.push(scope.areas.length ? scope.areas.map(payrollLockAreaLabel).join(", ") : "All areas");
+  if (scope.editors.length) parts.push(`editors: ${scope.editors.map(nameOf).join(", ")}`);
+  if (scope.employees.length) parts.push(`for: ${scope.employees.map(nameOf).join(", ")}`);
+  return parts.join(" · ");
+}
+
 export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
   const navigate = useNavigate();
   const goBack = useSmartBack(() => navigate({ to: "/m/$module", params: { module: mod.slug } }));
@@ -52,6 +79,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   const [companyId, setCompanyId] = useState<string | null>(null);
   const [locks, setLocks] = useState<PayrollPeriodLock[]>([]);
   const [history, setHistory] = useState<PayrollPeriodLockHistory[]>([]);
+  const [people, setPeople] = useState<Person[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => new Date());
@@ -63,6 +91,30 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   useEffect(() => {
     if (uid) void getMyProfileAndCompanyIds(uid).then((ids) => setCompanyId(ids?.companyId ?? null));
   }, [uid]);
+  // Everyone, deactivated included, so History can still name them; the
+  // pickers list active people only.
+  useEffect(() => {
+    getCompanyUsers()
+      .then((rows) =>
+        setPeople(
+          rows
+            .map((p) => ({
+              id: p.id,
+              name: personName(p),
+              sub: prettyRole(p.role),
+              active: !!p.is_active,
+              role: prettyRole(p.role),
+              canEditPayroll: [p.role, ...(p.extra_roles ?? [])].some((r) => PAYROLL_EDITOR_ROLES.has(r)) || PAYROLL_EDITOR_DEPT.test((p.department || "").trim()),
+            }))
+            .sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name))
+        )
+      )
+      .catch((err) => console.error("payroll locks: people", err));
+  }, []);
+  const nameOf = useMemo(() => {
+    const m = new Map(people.map((p) => [p.id, p.name]));
+    return (id: string) => m.get(id) ?? "Unknown";
+  }, [people]);
 
   const load = async () => {
     try {
@@ -109,7 +161,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
             <h1 className="text-2xl font-bold">{sub.title}</h1>
             <p className="text-xs text-muted-foreground mt-0.5">
               Declare each pay period's payroll cutoff (Central Time). After it passes, nothing in that period can be changed: hours, attendance, includables,
-              reimbursements, custom and tax lines, Done marks, mileage, PTO or rates dated in it. Internal Notes stay open.
+              reimbursements, custom and tax lines, Done marks, mileage, PTO, rates or paystubs dated in it. Internal Notes stay open.
               {!canManage && " Only Admin and SuperAdmin can change cutoffs."}
             </p>
           </div>
@@ -137,9 +189,11 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
                     period={p}
                     lock={lockFor(p)}
                     now={now}
+                    people={people}
+                    nameOf={nameOf}
                     canManage={canManage && !!companyId}
                     onSet={(iso) => run(() => setPayrollPeriodLock(companyId!, p.start, p.end, iso))}
-                    onReopen={(id, until, reason) => run(() => reopenPayrollPeriod(id, until, reason))}
+                    onReopen={(id, until, reason, scope) => run(() => reopenPayrollPeriod(id, until, reason, scope))}
                     onRelock={(id) => run(() => relockPayrollPeriod(id))}
                     onRemove={(id) => run(() => deletePayrollPeriodLock(id))}
                   />
@@ -155,20 +209,23 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
             <p className="text-xs text-muted-foreground">No cutoff changes yet.</p>
           ) : (
             <ul className="divide-y divide-white/5 text-xs">
-              {history.map((h) => (
-                <li key={h.id} className="py-2 flex flex-wrap gap-x-3 gap-y-0.5">
-                  <span className="font-semibold text-slate-200">{ACTION_LABEL[h.action]}</span>
-                  <span className="text-muted-foreground">{fmtDay(h.periodStart)} – {fmtDay(h.periodEnd)}</span>
-                  {h.action === "reopened" && h.reopenedUntil ? (
-                    <span>until {formatCentral(h.reopenedUntil)}{h.reason ? ` · “${h.reason}”` : ""}</span>
-                  ) : h.lockAt && h.action !== "removed" && h.action !== "relocked" ? (
-                    <span>cutoff {formatCentral(h.lockAt)}</span>
-                  ) : null}
-                  <span className="ml-auto text-muted-foreground">
-                    {h.byName || "Unknown"} · {new Date(h.at).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}
-                  </span>
-                </li>
-              ))}
+              {history.map((h) => {
+                const scope = h.action === "reopened" ? scopeSummary(h.scope, nameOf) : "";
+                return (
+                  <li key={h.id} className="py-2 flex flex-wrap gap-x-3 gap-y-0.5">
+                    <span className="font-semibold text-slate-200">{ACTION_LABEL[h.action]}</span>
+                    <span className="text-muted-foreground">{fmtDay(h.periodStart)} – {fmtDay(h.periodEnd)}</span>
+                    {h.action === "reopened" && h.reopenedUntil ? (
+                      <span>until {formatCentral(h.reopenedUntil)}{h.reason ? ` · “${h.reason}”` : ""}{scope ? <span className="text-amber-200/90"> · {scope}</span> : null}</span>
+                    ) : h.lockAt && h.action !== "removed" && h.action !== "relocked" ? (
+                      <span>cutoff {formatCentral(h.lockAt)}</span>
+                    ) : null}
+                    <span className="ml-auto text-muted-foreground">
+                      {h.byName || "Unknown"} · {new Date(h.at).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -177,13 +234,15 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   );
 }
 
-function PeriodRow({ period, lock, now, canManage, onSet, onReopen, onRelock, onRemove }: {
+function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReopen, onRelock, onRemove }: {
   period: PayPeriod;
   lock: PayrollPeriodLock | null;
   now: Date;
+  people: Person[];
+  nameOf: (id: string) => string;
   canManage: boolean;
   onSet: (iso: string) => Promise<void>;
-  onReopen: (id: string, until: string, reason: string) => Promise<void>;
+  onReopen: (id: string, until: string, reason: string, scope: ReopenScope) => Promise<void>;
   onRelock: (id: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
 }) {
@@ -192,6 +251,9 @@ function PeriodRow({ period, lock, now, canManage, onSet, onReopen, onRelock, on
   const [reopening, setReopening] = useState(false);
   const [until, setUntil] = useState("");
   const [reason, setReason] = useState("");
+  const [areas, setAreas] = useState<Set<PayrollLockArea>>(new Set());
+  const [editors, setEditors] = useState<string[]>([]);
+  const [employees, setEmployees] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   useEffect(() => { setCutoff(lock ? isoToCentralLocal(lock.lockAt) : ""); }, [lock?.lockAt]);
 
@@ -201,10 +263,18 @@ function PeriodRow({ period, lock, now, canManage, onSet, onReopen, onRelock, on
   };
   const cutoffChanged = !!cutoff && (!lock || isoToCentralLocal(lock.lockAt) !== cutoff);
   const lockingNow = cutoffChanged && Date.parse(centralLocalToISO(cutoff)) <= now.getTime();
+  const resetReopen = () => { setReopening(false); setUntil(""); setReason(""); setAreas(new Set()); setEditors([]); setEmployees([]); };
+  const toggleArea = (a: PayrollLockArea) => setAreas((prev) => {
+    const next = new Set(prev);
+    if (next.has(a)) next.delete(a); else next.add(a);
+    // Every area ticked = all areas.
+    return next.size === PAYROLL_LOCK_AREAS.length ? new Set() : next;
+  });
 
+  const scopeText = state.kind === "reopened" ? scopeSummary(state.scope, nameOf) : "";
   const badge =
     state.kind === "locked" ? <span className="inline-flex items-center gap-1 rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-semibold text-red-300"><Lock className="h-3 w-3" /> Locked</span>
-    : state.kind === "reopened" ? <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300" title={state.reason ?? undefined}><LockOpen className="h-3 w-3" /> Reopened · {timeLeft(state.until, now)} left</span>
+    : state.kind === "reopened" ? <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300" title={state.reason ?? undefined}><LockOpen className="h-3 w-3" /> {scopeText ? "Partly reopened" : "Reopened"} · {timeLeft(state.until, now)} left</span>
     : state.kind === "scheduled" ? <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-300"><Clock className="h-3 w-3" /> Locks in {timeLeft(state.lockAt, now)}</span>
     : <span className="text-[11px] text-muted-foreground">No cutoff declared</span>;
 
@@ -212,9 +282,14 @@ function PeriodRow({ period, lock, now, canManage, onSet, onReopen, onRelock, on
     <>
       <tr className="border-b border-white/5 align-middle">
         <td className="px-4 py-2.5 whitespace-nowrap font-medium">{fmtDay(period.start)} – {fmtDay(period.end)}</td>
-        <td className="px-4 py-2.5 whitespace-nowrap">
-          {badge}
-          {state.kind === "reopened" && <p className="mt-0.5 text-[10px] text-muted-foreground">until {formatCentral(state.until)}{state.reason ? ` · ${state.reason}` : ""}</p>}
+        <td className="px-4 py-2.5">
+          <span className="whitespace-nowrap">{badge}</span>
+          {state.kind === "reopened" && (
+            <>
+              <p className="mt-0.5 max-w-[28rem] break-words text-[10px] text-muted-foreground">until {formatCentral(state.until)}{state.reason ? ` · ${state.reason}` : ""}</p>
+              {scopeText && <p className="mt-0.5 max-w-[28rem] break-words text-[10px] text-amber-200/90">Only: {scopeText}</p>}
+            </>
+          )}
         </td>
         <td className="px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2">
@@ -270,7 +345,7 @@ function PeriodRow({ period, lock, now, canManage, onSet, onReopen, onRelock, on
       </tr>
       {reopening && lock && state.kind === "locked" && (
         <tr className="border-b border-white/5 bg-white/[0.02]">
-          <td colSpan={4} className="px-4 py-3">
+          <td colSpan={4} className="px-4 py-3 space-y-3">
             <div className="flex flex-wrap items-end gap-3">
               <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
                 Reopen until (CT)
@@ -280,19 +355,193 @@ function PeriodRow({ period, lock, now, canManage, onSet, onReopen, onRelock, on
                 Reason (required)
                 <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. late timecard correction for J. Smith" className="glass-input text-sm py-1 px-2 rounded-md" />
               </label>
+            </div>
+
+            <div>
+              <p className="text-[11px] text-muted-foreground mb-1.5">What to unlock <span className="opacity-70">— none ticked = everything</span></p>
+              <div className="flex flex-wrap gap-1.5">
+                <label className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs cursor-pointer ${areas.size === 0 ? "border-amber-400/50 bg-amber-500/10 text-amber-200" : "border-white/10 hover:bg-white/5"}`}>
+                  <input type="checkbox" checked={areas.size === 0} onChange={() => setAreas(new Set())} className="accent-amber-500" />
+                  All areas
+                </label>
+                {PAYROLL_LOCK_AREAS.map((a) => (
+                  <label key={a.key} title={a.hint} className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs cursor-pointer ${areas.has(a.key) ? "border-amber-400/50 bg-amber-500/10 text-amber-200" : "border-white/10 hover:bg-white/5"}`}>
+                    <input type="checkbox" checked={areas.has(a.key)} onChange={() => toggleArea(a.key)} className="accent-amber-500" />
+                    {a.label}
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <PeoplePicker
+                label="Who can edit"
+                emptyText="Everyone with normal access — or appoint HR / Accounting people"
+                people={people.filter((p) => p.active && p.canEditPayroll)}
+                selected={editors}
+                onChange={setEditors}
+                nameOf={nameOf}
+              />
+              <PeoplePicker
+                label="Whose payroll"
+                emptyText="All employees"
+                people={people.filter((p) => p.active)}
+                selected={employees}
+                onChange={setEmployees}
+                nameOf={nameOf}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={busy || !until || !reason.trim() || Date.parse(centralLocalToISO(until || "1970-01-01T00:00")) <= now.getTime()}
-                onClick={() => void act(async () => { await onReopen(lock.id, centralLocalToISO(until), reason); setReopening(false); setUntil(""); setReason(""); })}
+                onClick={() => void act(async () => {
+                  await onReopen(lock.id, centralLocalToISO(until), reason, { areas: [...areas], editors, employees });
+                  resetReopen();
+                })}
                 className="btn text-xs px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
               >
-                Reopen
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Reopen"}
               </button>
-              <button type="button" onClick={() => setReopening(false)} className="btn text-xs px-3 py-1.5">Cancel</button>
+              <button type="button" onClick={resetReopen} className="btn text-xs px-3 py-1.5">Cancel</button>
+              <span className="text-[11px] text-muted-foreground">
+                {scopeSummary({ areas: [...areas], editors, employees }, nameOf) || "Reopens everything, for everyone."}
+              </span>
             </div>
           </td>
         </tr>
       )}
     </>
+  );
+}
+
+/**
+ * Search + checkbox list, grouped by role (each group has its
+ * own tick-all), with Select all. Picked people show as chips (a count when
+ * many). Empty = everyone.
+ */
+function PeoplePicker({ label, emptyText, people, selected, onChange, nameOf }: {
+  label: string;
+  emptyText: string;
+  people: Person[];
+  selected: string[];
+  onChange: (ids: string[]) => void;
+  nameOf: (id: string) => string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
+  }, [open]);
+
+  const picked = useMemo(() => new Set(selected), [selected]);
+  const shown = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    return needle ? people.filter((p) => p.name.toLowerCase().includes(needle) || p.sub.toLowerCase().includes(needle)) : people;
+  }, [people, q]);
+  const groups = useMemo(() => {
+    const m = new Map<string, Person[]>();
+    for (const p of shown) {
+      const k = p.role || "Other";
+      (m.get(k) ?? m.set(k, []).get(k)!).push(p);
+    }
+    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b));
+  }, [shown]);
+
+  const setMany = (ids: string[], on: boolean) => {
+    const next = new Set(picked);
+    for (const id of ids) { if (on) next.add(id); else next.delete(id); }
+    onChange([...next]);
+  };
+  const toggle = (id: string) => setMany([id], !picked.has(id));
+  const allShownIds = shown.map((p) => p.id);
+  const allShownPicked = allShownIds.length > 0 && allShownIds.every((id) => picked.has(id));
+
+  return (
+    <div ref={ref}>
+      <p className="text-[11px] text-muted-foreground mb-1.5">{label}</p>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="glass-input w-full min-h-[2.1rem] rounded-md px-2 py-1 text-left text-xs flex flex-wrap items-center gap-1"
+      >
+        {selected.length === 0 ? (
+          <span className="text-muted-foreground">{emptyText}</span>
+        ) : selected.length > 4 ? (
+          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-200">{selected.length} people picked</span>
+        ) : (
+          selected.map((id) => (
+            <span key={id} className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-200">
+              {nameOf(id)}
+              <span
+                role="button"
+                tabIndex={0}
+                aria-label={`Remove ${nameOf(id)}`}
+                onClick={(e) => { e.stopPropagation(); toggle(id); }}
+                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); toggle(id); } }}
+                className="opacity-70 hover:opacity-100"
+              >
+                <X className="h-3 w-3" />
+              </span>
+            </span>
+          ))
+        )}
+        <ChevronDown className="ml-auto h-3.5 w-3.5 text-muted-foreground" />
+      </button>
+      {open && (
+        // In the flow, not absolute: the table's panel scrolls and would clip a popup.
+        <div className="mt-1 w-full rounded-md border border-white/10 bg-slate-900 shadow-xl">
+          <div className="flex items-center gap-1.5 border-b border-white/10 px-2 py-1.5">
+            <Search className="h-3.5 w-3.5 text-muted-foreground" />
+            <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name or role" className="w-full bg-transparent text-xs outline-none" />
+          </div>
+          <div className="flex flex-wrap items-center gap-2 border-b border-white/10 px-3 py-1.5 text-[11px]">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-slate-200">
+              <input type="checkbox" checked={allShownPicked} onChange={() => setMany(allShownIds, !allShownPicked)} className="accent-amber-500" />
+              Select all{q.trim() ? " shown" : ""} ({allShownIds.length})
+            </label>
+            {selected.length > 0 && (
+              <button type="button" onClick={() => onChange([])} className="text-muted-foreground hover:text-slate-200">Clear ({selected.length})</button>
+            )}
+          </div>
+          <div className="max-h-72 overflow-y-auto py-1 text-xs">
+            {groups.length === 0 && <p className="px-3 py-2 text-muted-foreground">No one matches.</p>}
+            {groups.map(([group, members]) => {
+              const ids = members.map((m) => m.id);
+              const n = ids.filter((id) => picked.has(id)).length;
+              return (
+                <div key={group}>
+                  {/* One group only: Select all above already does what its header would. */}
+                  {groups.length > 1 && <label className="sticky top-0 z-10 flex cursor-pointer items-center gap-2 bg-slate-800/95 px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={n === ids.length}
+                      ref={(el) => { if (el) el.indeterminate = n > 0 && n < ids.length; }}
+                      onChange={() => setMany(ids, n !== ids.length)}
+                      className="accent-amber-500"
+                    />
+                    {group}
+                    <span className="ml-auto font-normal normal-case text-muted-foreground">{n ? `${n} / ` : ""}{ids.length}</span>
+                  </label>}
+                  {members.map((p) => (
+                    <label key={p.id} className="flex cursor-pointer items-center gap-2 py-1.5 pl-7 pr-3 hover:bg-white/5">
+                      <input type="checkbox" checked={picked.has(p.id)} onChange={() => toggle(p.id)} className="accent-amber-500" />
+                      <span className="flex-1 min-w-0 truncate">{p.name}</span>
+                    </label>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
