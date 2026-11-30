@@ -551,16 +551,28 @@ export function PreClaimModal({ ticket, ticketNumbers, onSaved, onStatusChanged,
         return;
       }
 
-      const updated = await upsertTicketClaimDetails(ticket.ticketNo, {
-        spClaimBatchNumber: result.claimBatchNumber != null ? String(result.claimBatchNumber) : "",
-        spClaimSequenceNumber: result.claimSequenceNumber != null ? String(result.claimSequenceNumber) : "",
-        spClaimStatusCode: result.claimStatusCode || "",
-        spClaimStatusDescription: result.claimStatusDescription || "",
-        spSubmittedAt: new Date().toISOString(),
-        spLastResponse: response,
-      }, myProfileId);
-      setForm((prev) => ({ ...prev, ...updated }));
-      onSaved(ticket.ticketNo, updated);
+      // ServicePower has answered, so from here on a failure is ours, not a
+      // failed submission: saying "Failed to submit" would get the claim
+      // sent again. Keep going (status, pictures, message) and say what
+      // wasn't saved instead.
+      let resultNotSavedNote = "";
+      try {
+        const updated = await upsertTicketClaimDetails(ticket.ticketNo, {
+          spClaimBatchNumber: result.claimBatchNumber != null ? String(result.claimBatchNumber) : "",
+          spClaimSequenceNumber: result.claimSequenceNumber != null ? String(result.claimSequenceNumber) : "",
+          spClaimStatusCode: result.claimStatusCode || "",
+          spClaimStatusDescription: result.claimStatusDescription || "",
+          spSubmittedAt: new Date().toISOString(),
+          spLastResponse: response,
+        }, myProfileId);
+        setForm((prev) => ({ ...prev, ...updated }));
+        onSaved(ticket.ticketNo, updated);
+      } catch (saveErr) {
+        console.error("[PreClaim] ServicePower answered but saving its result failed:", saveErr);
+        resultNotSavedNote =
+          ` (AHS couldn't save ServicePower's reply — batch ${result.claimBatchNumber ?? "?"}, sequence ${result.claimSequenceNumber ?? "?"}: ` +
+          `${saveErr instanceof Error ? saveErr.message : String(saveErr)}. Check the claim on ServicePower before submitting again.)`;
+      }
 
       const errorTexts = [
         ...(result.errors?.map((e) => (e.partNumber ? `${e.errorDescription} (part ${e.partNumber})` : e.errorDescription)) ?? []),
@@ -593,16 +605,17 @@ export function PreClaimModal({ ticket, ticketNumbers, onSaved, onStatusChanged,
           claimNumber: result.claimNumber || claim.claimNumber,
         });
         setSpMessage({
-          type: errorTexts.length > 0 || /not sent|weren't sent/.test(photoNote) ? "error" : "success",
+          type: errorTexts.length > 0 || /not sent|weren't sent/.test(photoNote) || resultNotSavedNote ? "error" : "success",
           text:
             `Submitted — ServicePower status: ${result.claimStatusDescription || result.claimStatusCode || "OK"}` +
             (errorTexts.length > 0 ? `. Needs correction: ${errorTexts.join("; ")}.` : ".") +
             statusNote +
             photoNote +
+            resultNotSavedNote +
             warnText,
         });
       } else {
-        setSpMessage({ type: "error", text: errorTexts.join("; ") || "ServicePower rejected this claim." });
+        setSpMessage({ type: "error", text: (errorTexts.join("; ") || "ServicePower rejected this claim.") + resultNotSavedNote });
       }
     } catch (err) {
       setSpMessage({ type: "error", text: err instanceof Error ? err.message : "Failed to submit to ServicePower." });

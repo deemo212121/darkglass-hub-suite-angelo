@@ -257,6 +257,76 @@ export async function deletePartOrder(poNo: string): Promise<void> {
   }
 }
 
+/**
+ * Thrown once Marcone / Encompass has ACCEPTED an order but AHS couldn't
+ * fully record it. The order is real at the distributor, so the order
+ * window must not offer to place it again (that orders the parts twice):
+ * the ticket page closes it and shows this message instead. Any other
+ * error from placeMarconeOrder / placeEncompassOrder means nothing was
+ * ordered, and the user can fix the form and retry.
+ */
+export class OrderPlacedNotSavedError extends Error {
+  constructor(message: string, readonly poNo: string, readonly orderNo: string | undefined) {
+    super(message);
+    this.name = "OrderPlacedNotSavedError";
+  }
+}
+
+/**
+ * Records an order the distributor already accepted: the PO Management row,
+ * then PO Made + PO # on every ordered part. Nothing is rolled back (the
+ * order exists either way) and every part is tried even if one fails, so
+ * as much as possible is saved; anything that isn't is spelled out in an
+ * OrderPlacedNotSavedError for the user to fix by hand.
+ */
+async function recordPlacedOrder(
+  distributor: string,
+  order: StoredPartOrder,
+  payload: MarconeOrderPayload,
+  orderNoLabel: string,
+): Promise<string[]> {
+  const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+  const placed = `${distributor} order ${orderNoLabel || "(no order # returned yet)"} for PO ${order.poNo} WAS placed`;
+  const dontRetry = "Don't place it again (that would order the parts twice).";
+  try {
+    await savePartOrder(order);
+  } catch (err) {
+    throw new OrderPlacedNotSavedError(
+      `${placed}, but AHS couldn't save it: ${errText(err)}. ${dontRetry} Add PO ${order.poNo} in PO Management and set the parts to PO Made with that PO # by hand.`,
+      order.poNo,
+      order.orderNo,
+    );
+  }
+
+  const patch: Record<string, unknown> = {
+    status: "PO Made",
+    po_no: order.poNo,
+    po_date: order.poDate,
+    ship_method: payload.shipMethod || null,
+  };
+  if (order.orderNo) patch.order_no = order.orderNo;
+  const affected: string[] = [];
+  const failed: string[] = [];
+  for (const line of payload.lineItems) {
+    try {
+      const { error } = await supabase.from("parts").update(patch).eq("id", line.partId);
+      if (error) throw new Error(error.message);
+      affected.push(line.partId);
+    } catch (err) {
+      failed.push(`${line.partNumber} (${errText(err)})`);
+    }
+  }
+  if (failed.length > 0) {
+    const one = failed.length === 1;
+    throw new OrderPlacedNotSavedError(
+      `${placed} and is in PO Management, but ${one ? "this part" : "these parts"} didn't update: ${failed.join(", ")}. ${dontRetry} Set ${one ? "it" : "them"} to PO Made with PO ${order.poNo} on the ticket.`,
+      order.poNo,
+      order.orderNo,
+    );
+  }
+  return affected;
+}
+
 /** Get part orders with optional filters (client-side filtering after fetch). */
 export async function getFilteredPartOrders(filters: {
   ticketNo?: string;
@@ -297,9 +367,10 @@ export async function getFilteredPartOrders(filters: {
  * 4. Stamp every parts row referenced by `lineItems[].partId` with the
  *    PO no, ETA, in-tracking, order# and status='PO Made' so the
  *    ticket detail grid reflects the live order info.
- * 5. On any partial failure (a parts row update throws after step 3
- *    succeeded), best-effort delete the inserted summary so the user
- *    can retry without an orphan.
+ * 5. Once Marcone has accepted the order, nothing is rolled back: if
+ *    step 3 or 4 fails, an OrderPlacedNotSavedError says the order WAS
+ *    placed and what to fix by hand (see recordPlacedOrder). Deleting our
+ *    record and letting the user retry would order the parts twice.
  *
  * Returns the PO number plus Marcone's invoice / order# / ETA / tracking
  * so the modal can surface them in the success toast.
@@ -534,35 +605,9 @@ export async function placeMarconeOrder(payload: MarconeOrderPayload): Promise<M
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
-  await savePartOrder(order);
 
-  // ── 4. Stamp every selected parts row with the live values ─────────
-  const affectedPartIds: string[] = [];
-  try {
-    for (const line of payload.lineItems) {
-      const patch: Record<string, unknown> = {
-        status: "PO Made",
-        po_no: poNo,
-        po_date: today,
-        ship_method: payload.shipMethod || null,
-      };
-      if (marconeOrderNo) patch.order_no = marconeOrderNo;
-
-      const { error } = await supabase.from("parts").update(patch).eq("id", line.partId);
-      if (error) {
-        throw new Error(`Failed to update part ${line.partNumber}: ${error.message}`);
-      }
-      affectedPartIds.push(line.partId);
-    }
-  } catch (err) {
-    // Best-effort rollback of the PO row so we don't leave an orphan.
-    try {
-      await deletePartOrder(poNo);
-    } catch (rollbackErr) {
-      console.warn("placeMarconeOrder rollback failed:", rollbackErr);
-    }
-    throw err;
-  }
+  // ── 4. Save the PO + stamp every selected parts row (no rollback) ──
+  const affectedPartIds = await recordPlacedOrder("Marcone", order, payload, orderNumbersLabel);
 
   return {
     poNo,
@@ -592,11 +637,9 @@ export async function placeMarconeOrder(payload: MarconeOrderPayload): Promise<M
  *    number, ETA, and tracking.
  * 4. Insert a `part_orders` summary row.
  * 5. Stamp every referenced parts row PO Made with the PO no + order info.
- * 6. On any partial failure after the order is already placed, best-effort
- *    delete the inserted summary so the user can retry without an orphan —
- *    same as placeMarconeOrder. NOTE: unlike a failed step 2 (nothing sent
- *    yet), a failure here means the order already exists at Encompass; the
- *    rollback only cleans up OUR bookkeeping, not their order.
+ * 6. A failure in step 4 or 5 means the order already exists at Encompass,
+ *    so nothing is rolled back: an OrderPlacedNotSavedError says the order
+ *    WAS placed and what to fix by hand, same as placeMarconeOrder.
  */
 export interface EncompassOrderResult {
   poNo: string;
@@ -696,34 +739,9 @@ export async function placeEncompassOrder(payload: MarconeOrderPayload): Promise
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
-  await savePartOrder(order);
 
-  // ── 5. Stamp every selected parts row with the live values ─────────
-  const affectedPartIds: string[] = [];
-  try {
-    for (const line of payload.lineItems) {
-      const patch: Record<string, unknown> = {
-        status: "PO Made",
-        po_no: poNo,
-        po_date: today,
-        ship_method: payload.shipMethod || null,
-      };
-      if (encompassOrderNo) patch.order_no = encompassOrderNo;
-
-      const { error } = await supabase.from("parts").update(patch).eq("id", line.partId);
-      if (error) {
-        throw new Error(`Failed to update part ${line.partNumber}: ${error.message}`);
-      }
-      affectedPartIds.push(line.partId);
-    }
-  } catch (err) {
-    try {
-      await deletePartOrder(poNo);
-    } catch (rollbackErr) {
-      console.warn("placeEncompassOrder rollback failed:", rollbackErr);
-    }
-    throw err;
-  }
+  // ── 5. Save the PO + stamp every selected parts row (no rollback) ──
+  const affectedPartIds = await recordPlacedOrder("Encompass", order, payload, encompassOrderNo ?? "");
 
   return { poNo, affectedPartIds, encompassOrderNo, invoiceNo: undefined, eta, tracking, raw };
 }

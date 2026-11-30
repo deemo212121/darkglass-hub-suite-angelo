@@ -9,7 +9,7 @@ import { PartInfoModal, type PartInfoVendor } from "@/components/PartInfoModal";
 import { DistBrandSelect } from "@/components/DistBrandSelect";
 import type { MarconePartInfo } from "@/lib/marconeApi";
 import type { EncompassPartInfo } from "@/lib/encompassApi";
-import { savePartOrder, createPartOrderFromTicket, placeMarconeOrder, isMarconeDist, placeEncompassOrder, isEncompassDist, type MarconeOrderPayload, type ShipToAddress } from "@/lib/supabase/partOrders";
+import { savePartOrder, createPartOrderFromTicket, placeMarconeOrder, isMarconeDist, placeEncompassOrder, isEncompassDist, OrderPlacedNotSavedError, type MarconeOrderPayload, type ShipToAddress } from "@/lib/supabase/partOrders";
 import { getPartAddresses, getLocations } from "@/lib/supabase/locationManagement";
 import { PART_STATUS_OPTIONS } from "@/lib/partStatuses";
 import { Copy, Compass, Map as MapIcon, CalendarDays, Send, ExternalLink, Pencil, Lock, Smartphone, ClipboardCheck, RotateCcw, ChevronDown, X, Search, Settings } from "lucide-react";
@@ -3846,11 +3846,42 @@ function TicketDetailsPage() {
     }
   };
 
+  // The distributor took the order but AHS couldn't fully record it
+  // (OrderPlacedNotSavedError). Close the order window instead of leaving
+  // Place Order clickable (a retry would order the parts twice), reload
+  // the parts so the grid shows what did save, and say what to fix by hand.
+  const handleOrderPlacedNotSaved = async (err: OrderPlacedNotSavedError, distributor: string, close: () => void) => {
+    appendAuditEntry({
+      by: currentEditor,
+      action: `Submitted PO (${distributor} Modal) - not fully saved`,
+      field: "Part Transaction",
+      before: `PO #: ${err.poNo}`,
+      after: err.message,
+    });
+    try {
+      const parts = await sbGetTicketParts(ticketNo);
+      setPartRows(parts as any);
+    } catch (refreshErr) {
+      console.warn(`Failed to refresh parts after ${distributor} order:`, refreshErr);
+    }
+    close();
+    alert(err.message);
+  };
+
   // Handler the Marcone Parts Order modal calls when the user clicks Place
   // Order. Routes to placeMarconeOrder, reloads parts from Supabase so the
   // grid reflects the canonical state, then closes the modal.
   const handleMarconePlaceOrder = async (payload: MarconeOrderPayload) => {
-    const result = await placeMarconeOrder(payload);
+    let result: Awaited<ReturnType<typeof placeMarconeOrder>>;
+    try {
+      result = await placeMarconeOrder(payload);
+    } catch (err) {
+      if (err instanceof OrderPlacedNotSavedError) {
+        await handleOrderPlacedNotSaved(err, "Marcone", () => setMarconeModal({ open: false, parts: [] }));
+        return;
+      }
+      throw err; // nothing was ordered — the modal shows it and the user can retry
+    }
     const { poNo, marconeOrderNo } = result;
     // Audit log every line so reviewers can see who did what.
     for (const line of payload.lineItems) {
@@ -3891,7 +3922,16 @@ function TicketDetailsPage() {
   // Place Order. Mirrors handleMarconePlaceOrder exactly — same modal
   // component, different vendor call underneath.
   const handleEncompassPlaceOrder = async (payload: MarconeOrderPayload) => {
-    const result = await placeEncompassOrder(payload);
+    let result: Awaited<ReturnType<typeof placeEncompassOrder>>;
+    try {
+      result = await placeEncompassOrder(payload);
+    } catch (err) {
+      if (err instanceof OrderPlacedNotSavedError) {
+        await handleOrderPlacedNotSaved(err, "Encompass", () => setEncompassModal({ open: false, parts: [] }));
+        return;
+      }
+      throw err; // nothing was ordered — the modal shows it and the user can retry
+    }
     const { poNo, encompassOrderNo } = result;
     for (const line of payload.lineItems) {
       const after = [
