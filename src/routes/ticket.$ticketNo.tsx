@@ -22,8 +22,10 @@ import { useIsPhone } from "@/lib/device";
 import { TicketPhotos } from "@/components/TicketPhotos";
 import { MarconePartsOrderModal, type AddressBookEntry, type MarconePartLine } from "@/components/MarconePartsOrderModal";
 import { TruckStockBatchModal, type TruckStockBatchSelection } from "@/components/TruckStockBatchModal";
-import { CancelledTicketPartsModal, type CancelledPartRow } from "@/components/CancelledTicketPartsModal";
-import { cancelledPartChange, cancelledPartGroup, needsCancelledPartReview, type CancelledPartAction } from "@/lib/cancelledTicketParts";
+import { CancelledTicketPartsModal, type CancelledPartChoice, type CancelledPartRow } from "@/components/CancelledTicketPartsModal";
+import { cancelledPartChange, cancelledPartGroup, needsCancelledPartReview } from "@/lib/cancelledTicketParts";
+import { ACTIVE_LOCATIONS, normalizeLocationName } from "@/lib/locations";
+import { truckStockStatusOption } from "@/lib/truckStockOptions";
 import { TicketSidebar } from "@/components/TicketSidebar";
 import { TechTipsPanel } from "@/components/TechTipsPanel";
 import { TIME_FRAMES } from "@/lib/timeframes";
@@ -805,6 +807,9 @@ function createAuditEntry(params: Omit<AuditLogEntry, "id" | "timestamp">): Audi
     ...params,
   };
 }
+
+// Branches a cancelled ticket's part can be moved to on Truck Stock (CancelledTicketPartsModal).
+const TRUCK_STOCK_TARGET_BRANCHES: string[] = ACTIVE_LOCATIONS.filter((l) => l !== "Philippines");
 
 const PART_FIELD_LABELS: Record<keyof Omit<PartTransactionRow, "id" | "createdBy" | "lastModifiedBy" | "creditedAt" | "creditSource" | "returnRejectReason" | "creditQty" | "creditAmount">, string> = {
   partNo: "Part No",
@@ -4928,6 +4933,7 @@ function TicketDetailsPage() {
         status: p.status ?? "",
         poNo: p.poNo,
         note: p.note ?? "",
+        quantity: Number(p.quantity) || 1,
         pendingTruckStockPull: pendingPullPartIds.has(p.id),
       }));
     if (rows.length === 0) return;
@@ -4937,30 +4943,64 @@ function TicketDetailsPage() {
   // Writes only status + a note line per part, and only while the part is
   // still in the status the window showed (setPartStatusWithNote) — a part
   // someone moved in the meantime is skipped and named, not overwritten.
-  const applyCancelledPartsReview = async (changes: Array<{ part: CancelledPartRow; action: CancelledPartAction }>) => {
+  // Move to Truck Stock: the branch's row for that part # is checked first
+  // (a SOLD / EBAY / USED … row is refused before the part is touched —
+  // addPartToTruckStock), then the part, then the stock is added.
+  const applyCancelledPartsReview = async (changes: CancelledPartChoice[]) => {
     const today = todayISO();
     const done: string[] = [];
     const skipped: string[] = [];
     const failed: string[] = [];
-    for (const { part, action } of changes) {
-      const change = cancelledPartChange(action, part.status, today, currentUserName || currentEditor);
+    for (const { part, action, branch, storageLocation } of changes) {
+      const label = part.partNo || "(no part #)";
+      const change = cancelledPartChange(action, part.status, today, currentUserName || currentEditor, { branch, storageLocation });
       if (!change) continue;
+      const toTruckStock = action === "truck-stock" && !!branch;
       try {
+        if (toTruckStock) {
+          const { truckStockRowFor } = await import("@/lib/supabase/truckStock");
+          const row = await truckStockRowFor(branch!, part.partNo);
+          if (row && row.status !== "in_stock") {
+            failed.push(`${label}: its Truck Stock row at ${branch} is ${truckStockStatusOption(row.status).label}, so it wasn't moved. Change that row on the Truck Stock page, then try again`);
+            continue;
+          }
+        }
         const outcome = await sbSetPartStatusWithNote(part.id, part.status, change.status, change.noteLine);
         if (outcome !== "updated") {
-          skipped.push(part.partNo || "(no part #)");
+          skipped.push(label);
           continue;
         }
-        done.push(part.partNo || "(no part #)");
+        let stockNote = "";
+        if (toTruckStock) {
+          try {
+            const { addPartToTruckStock } = await import("@/lib/supabase/truckStock");
+            const r = await addPartToTruckStock({
+              branch: branch!,
+              partNo: part.partNo,
+              qty: part.quantity,
+              description: part.partDesc,
+              storageLocation,
+              notes: `From cancelled ticket ${ticketNo}`,
+            });
+            if (r.outcome === "blocked") {
+              failed.push(`${label} is Not Used & Stocked, but its Truck Stock row at ${branch} just became ${truckStockStatusOption(r.status).label}, so it wasn't added. Add ${part.quantity} on the Truck Stock page`);
+            } else {
+              stockNote = ` - Truck Stock ${branch}: ${r.outcome === "created" ? "new row" : "now"} ${r.quantity}`;
+            }
+          } catch (err) {
+            failed.push(`${label} is Not Used & Stocked, but adding it to Truck Stock at ${branch} failed (${err instanceof Error ? err.message : String(err)}). Add ${part.quantity} on the Truck Stock page`);
+          }
+        }
+        done.push(toTruckStock && stockNote ? `${label} → Truck Stock ${branch}` : label);
         appendAuditEntry({
           by: currentEditor,
           action: "Cancelled ticket - part reviewed",
           field: PART_FIELD_LABELS.status,
           before: `${part.partNo} - ${part.status || "(blank)"}`,
-          after: `${part.partNo} - ${change.status || "(blank)"}${cancelledPartGroup(part.status) === "ordered" && change.status === part.status ? " - return when it arrives" : ""}`,
+          after: `${part.partNo} - ${change.status || "(blank)"}${cancelledPartGroup(part.status) === "ordered" && change.status === part.status ? " - return when it arrives" : ""}${stockNote}`,
         });
       } catch (err) {
-        failed.push(`${part.partNo || "(no part #)"} (${err instanceof Error ? err.message : String(err)})`);
+        failed.push(`${label} (${err instanceof Error ? err.message : String(err)})`);
       }
     }
     try {
@@ -4973,7 +5013,7 @@ function TicketDetailsPage() {
       [
         done.length > 0 ? `Updated ${done.length} part${done.length === 1 ? "" : "s"}: ${done.join(", ")}.` : "No parts were updated.",
         skipped.length > 0 ? `Not changed, someone changed ${skipped.length === 1 ? "it" : "them"} in the meantime: ${skipped.join(", ")}. Check ${skipped.length === 1 ? "it" : "them"} on the ticket.` : null,
-        failed.length > 0 ? `Couldn't save: ${failed.join("; ")}.` : null,
+        failed.length > 0 ? `Not done:\n- ${failed.join(".\n- ")}.` : null,
       ].filter(Boolean).join("\n"),
     );
   };
@@ -10355,6 +10395,10 @@ function TicketDetailsPage() {
         parts={cancelPartsReview.parts}
         settledCount={cancelPartsReview.settledCount}
         justCancelled={cancelPartsReview.justCancelled}
+        truckStockBranches={TRUCK_STOCK_TARGET_BRANCHES}
+        defaultBranch={
+          TRUCK_STOCK_TARGET_BRANCHES.find((b) => b.toLowerCase() === normalizeLocationName(ticket?.location ?? "").toLowerCase()) ?? ""
+        }
         onClose={() => setCancelPartsReview((s) => ({ ...s, open: false }))}
         onApply={applyCancelledPartsReview}
       />

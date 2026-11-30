@@ -24,7 +24,16 @@ export interface CancelledPartRow {
   status: string;
   poNo: string;
   note: string;
+  quantity: number;
   pendingTruckStockPull: boolean;
+}
+
+export interface CancelledPartChoice {
+  part: CancelledPartRow;
+  action: CancelledPartAction;
+  /** "truck-stock" only: the branch it goes to and, optionally, where on the shelf. */
+  branch?: string;
+  storageLocation?: string;
 }
 
 interface Props {
@@ -35,30 +44,42 @@ interface Props {
   settledCount: number;
   /** Opened straight after cancelling (wording only). */
   justCancelled: boolean;
+  /** Branches offered for Move to Truck Stock, and the one picked to start with ("" = none). */
+  truckStockBranches: string[];
+  defaultBranch: string;
   onClose: () => void;
   /** Throws to keep the window open with the message. */
-  onApply: (changes: Array<{ part: CancelledPartRow; action: CancelledPartAction }>) => Promise<void>;
+  onApply: (changes: CancelledPartChoice[]) => Promise<void>;
 }
 
-export function CancelledTicketPartsModal({ open, ticketNo, parts, settledCount, justCancelled, onClose, onApply }: Props) {
+export function CancelledTicketPartsModal({ open, ticketNo, parts, settledCount, justCancelled, truckStockBranches, defaultBranch, onClose, onApply }: Props) {
   const [actions, setActions] = useState<Record<string, CancelledPartAction>>({});
+  const [targets, setTargets] = useState<Record<string, { branch: string; storageLocation: string }>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setActions(Object.fromEntries(parts.map((p) => [p.id, defaultCancelledPartAction(p)])));
+    setTargets(Object.fromEntries(parts.map((p) => [p.id, { branch: defaultBranch, storageLocation: "" }])));
     setError(null);
-  }, [open, parts]);
+  }, [open, parts, defaultBranch]);
 
   if (!open || typeof document === "undefined") return null;
 
-  const changes = parts
-    .map((part) => ({ part, action: actions[part.id] ?? defaultCancelledPartAction(part) }))
+  const changes: CancelledPartChoice[] = parts
+    .map((part) => {
+      const action = actions[part.id] ?? defaultCancelledPartAction(part);
+      const t = targets[part.id] ?? { branch: defaultBranch, storageLocation: "" };
+      return action === "truck-stock" ? { part, action, branch: t.branch, storageLocation: t.storageLocation } : { part, action };
+    })
     .filter((c) => c.action !== "leave");
+  const missingBranch = changes.filter((c) => c.action === "truck-stock" && !c.branch?.trim()).map((c) => c.part.partNo);
+  const setTarget = (id: string, patch: Partial<{ branch: string; storageLocation: string }>) =>
+    setTargets((prev) => ({ ...prev, [id]: { ...(prev[id] ?? { branch: defaultBranch, storageLocation: "" }), ...patch } }));
 
   const apply = async () => {
-    if (changes.length === 0) return;
+    if (changes.length === 0 || missingBranch.length > 0) return;
     setBusy(true);
     setError(null);
     try {
@@ -119,6 +140,32 @@ export function CancelledTicketPartsModal({ open, ticketNo, parts, settledCount,
                           <option key={c} value={c}>{CANCELLED_PART_ACTION_LABELS[c]}</option>
                         ))}
                       </select>
+                      {(actions[part.id] ?? choices[0]) === "truck-stock" && (
+                        <div className="mt-1 flex gap-1">
+                          <select
+                            value={targets[part.id]?.branch ?? defaultBranch}
+                            onChange={(e) => setTarget(part.id, { branch: e.target.value })}
+                            disabled={busy}
+                            aria-label="Truck Stock branch"
+                            className={`w-1/2 rounded border bg-slate-900 px-2 py-1 text-xs text-slate-100 ${
+                              targets[part.id]?.branch ?? defaultBranch ? "border-white/15" : "border-rose-500/60"
+                            }`}
+                          >
+                            <option value="">Branch…</option>
+                            {truckStockBranches.map((b) => (
+                              <option key={b} value={b}>{b}</option>
+                            ))}
+                          </select>
+                          <input
+                            value={targets[part.id]?.storageLocation ?? ""}
+                            onChange={(e) => setTarget(part.id, { storageLocation: e.target.value })}
+                            disabled={busy}
+                            placeholder="Storage location (optional)"
+                            aria-label="Storage location"
+                            className="w-1/2 rounded border border-white/15 bg-slate-900 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500"
+                          />
+                        </div>
+                      )}
                       {hint && <div className="mt-1 text-[11px] leading-snug text-slate-400">{hint}</div>}
                     </td>
                   </tr>
@@ -140,6 +187,9 @@ export function CancelledTicketPartsModal({ open, ticketNo, parts, settledCount,
         <div className="px-4 py-3 border-t border-white/10 flex items-center justify-between gap-2">
           <span className="text-xs text-slate-400">
             {changes.length} of {parts.length} part{parts.length === 1 ? "" : "s"} will change
+            {missingBranch.length > 0 && (
+              <span className="ml-2 text-rose-300">· Pick a Truck Stock branch for {missingBranch.join(", ")}</span>
+            )}
           </span>
           <div className="flex gap-2">
             <button
@@ -153,9 +203,9 @@ export function CancelledTicketPartsModal({ open, ticketNo, parts, settledCount,
             <button
               type="button"
               onClick={() => void apply()}
-              disabled={busy || changes.length === 0}
+              disabled={busy || changes.length === 0 || missingBranch.length > 0}
               className={`rounded border px-4 py-1.5 text-sm font-semibold transition ${
-                !busy && changes.length > 0
+                !busy && changes.length > 0 && missingBranch.length === 0
                   ? "border-amber-400/40 bg-amber-600/30 text-amber-100 hover:bg-amber-600/50"
                   : "border-white/10 bg-slate-800 text-slate-500 cursor-not-allowed"
               }`}

@@ -61,7 +61,23 @@ describe("cancelledPartChange", () => {
       noteLine: "Ticket cancelled 11/30/2026: part not needed, set to Cancelled (Ana Cruz).",
     });
     expect(cancelledPartChange("pnn", "Part Ready", "2026-11-30", "")?.status).toBe("PNN");
-    expect(cancelledPartChange("stock", "Tech Pickup", "2026-11-30", "")?.status).toBe("Not Used & Stocked");
     expect(cancelledPartChange("leave", "Need PO", "2026-11-30", "Ana")).toBeNull();
+  });
+
+  it("Move to Truck Stock → Not Used & Stocked, naming the branch (and shelf); no branch → nothing", () => {
+    expect(cancelledPartChange("truck-stock", "Part Ready", "2026-11-30", "Ana", { branch: "Atlanta", storageLocation: "B3" })).toEqual({
+      status: "Not Used & Stocked",
+      noteLine: "Ticket cancelled 11/30/2026: part not needed, moved to Truck Stock at Atlanta @ B3 (Ana).",
+    });
+    expect(cancelledPartChange("truck-stock", "Part Ready", "2026-11-30", "Ana", { branch: " " })).toBeNull();
+  });
+});
+
+describe("Move to Truck Stock is offered", () => {
+  it("only for parts in hand that have a part #", () => {
+    expect(cancelledPartChoices({ status: "Part Ready", partNo: "WD21X32938" })).toEqual(["pnn", "truck-stock", "leave"]);
+    expect(cancelledPartChoices({ status: "Tech Pickup", partNo: "" })).toEqual(["pnn", "leave"]);
+    expect(cancelledPartChoices({ status: "PO Made", partNo: "WD21X32938" })).not.toContain("truck-stock");
+    expect(cancelledPartChoices({ status: "Need PO", partNo: "WD21X32938" })).not.toContain("truck-stock");
   });
 });

@@ -19,7 +19,9 @@
  *       again. "Cancelled" is there for an order cancelled with the
  *       distributor.
  *   in hand (Part Ready, Tech Pickup, Hold for next visit) → PNN (Part Not
- *       Needed), which puts it on Part Return; or Not Used & Stocked to keep it.
+ *       Needed), which puts it on Part Return; or Move to Truck Stock: Not
+ *       Used & Stocked AND added to a branch's Truck Stock (that status alone
+ *       never adds anything to stock — addPartToTruckStock, truckStock.ts).
  *   anything else (Used, CX Home, RA - …, Cancelled, PNN, …) is already
  *       settled and isn't touched.
  *
@@ -27,11 +29,13 @@
  */
 
 export type CancelledPartGroup = "not-ordered" | "ordered" | "in-hand" | "settled";
-export type CancelledPartAction = "cancel" | "return-on-arrival" | "pnn" | "stock" | "leave";
+export type CancelledPartAction = "cancel" | "return-on-arrival" | "pnn" | "truck-stock" | "leave";
 
 export interface CancelledPartInput {
   status: string | null | undefined;
   note?: string | null;
+  /** Truck Stock is kept per part #, so a part without one can't be moved there. */
+  partNo?: string | null;
   /** A Truck Stock pull for this part is still waiting for the Parts Manager. */
   pendingTruckStockPull?: boolean;
 }
@@ -74,7 +78,7 @@ export const CANCELLED_PART_ACTION_LABELS: Record<CancelledPartAction, string> =
   cancel: "Cancelled — not needed",
   "return-on-arrival": "Return it when it arrives",
   pnn: "PNN — return to the distributor",
-  stock: "Not Used & Stocked — keep in stock",
+  "truck-stock": "Move to Truck Stock",
   leave: "Leave as is",
 };
 
@@ -85,7 +89,7 @@ export function cancelledPartChoices(part: CancelledPartInput): CancelledPartAct
     case "ordered":
       return ["return-on-arrival", "cancel", "leave"];
     case "in-hand":
-      return ["pnn", "stock", "leave"];
+      return String(part.partNo ?? "").trim() ? ["pnn", "truck-stock", "leave"] : ["pnn", "leave"];
     default:
       return ["leave"];
   }
@@ -107,7 +111,7 @@ export function cancelledPartHint(part: CancelledPartInput & { partDist?: string
       return `Already ordered. AHS can't cancel the order. Cancel it with ${dist} if it hasn't shipped, otherwise return it when it arrives.`;
     }
     case "in-hand":
-      return "In hand. PNN puts it on Part Return.";
+      return "In hand. PNN puts it on Part Return. Move to Truck Stock sets it to Not Used & Stocked and adds it to that branch's stock.";
     default:
       return "";
   }
@@ -121,13 +125,15 @@ function usDate(iso: string): string {
 
 /**
  * The part's new status and the note line to add, or null for "leave".
- * "return-on-arrival" keeps the status and only adds the note.
+ * "return-on-arrival" keeps the status and only adds the note;
+ * "truck-stock" needs the branch (and optional storage location) it goes to.
  */
 export function cancelledPartChange(
   action: CancelledPartAction,
   currentStatus: string | null | undefined,
   todayIso: string,
   byName: string,
+  target: { branch?: string; storageLocation?: string } = {},
 ): { status: string; noteLine: string } | null {
   const by = byName.trim() ? ` (${byName.trim()})` : "";
   const head = `${CANCELLED_TICKET_NOTE_PREFIX} ${usDate(todayIso)}:`;
@@ -141,8 +147,15 @@ export function cancelledPartChange(
       };
     case "pnn":
       return { status: "PNN", noteLine: `${head} part not needed, set to PNN to return to the distributor${by}.` };
-    case "stock":
-      return { status: "Not Used & Stocked", noteLine: `${head} part not needed, kept in our stock${by}.` };
+    case "truck-stock": {
+      const branch = String(target.branch ?? "").trim();
+      if (!branch) return null;
+      const storage = String(target.storageLocation ?? "").trim();
+      return {
+        status: "Not Used & Stocked",
+        noteLine: `${head} part not needed, moved to Truck Stock at ${branch}${storage ? ` @ ${storage}` : ""}${by}.`,
+      };
+    }
     default:
       return null;
   }
