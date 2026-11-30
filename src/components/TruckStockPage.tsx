@@ -1088,14 +1088,6 @@ export function TruckStockPanel() {
           <TruckStockBranchDeleteModal
             branchOptions={branchOptions}
             actorName={displayName || "Admin"}
-            downloadBackup={async (branches) => {
-              const keys = new Set(branches.map((b) => normBranch(b)));
-              const label = branches.length === 1 ? branches[0] : `${branches.length}_branches`;
-              await downloadTruckStockXlsx(
-                `truck_stock_${label.replace(/[^A-Za-z0-9]+/g, "_")}_before_delete`,
-                exportData(rows.filter((r) => keys.has(normBranch(r.branch)))),
-              );
-            }}
             onChanged={async () => {
               setRows(await getTruckStock());
               getTruckStockUsed().then(setUsedRows).catch(() => {});

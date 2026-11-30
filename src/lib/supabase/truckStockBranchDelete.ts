@@ -61,6 +61,20 @@ async function readAll(table: string, filter?: (q: any) => any): Promise<any[]> 
 }
 
 const sameBranch = (key: string) => (r: any) => branchMatchKey(r.branch) === key;
+
+/**
+ * Every Truck Stock, Used and Missing row of these branches (matched like
+ * the delete), or of every branch when none are given — read fresh, for a
+ * backup download. A table that can't be read fails the whole read, so a
+ * backup is never silently missing a part of it.
+ */
+export async function readTruckStockForBackup(branches?: string[]): Promise<{ stock: any[]; used: any[]; missing: any[] }> {
+  const [stock, used, missing] = await Promise.all([readAll("truck_stock"), readAll("truck_stock_used"), readAll("truck_stock_missing")]);
+  if (!branches) return { stock, used, missing };
+  const keys = new Set(branches.map((b) => branchMatchKey(b)));
+  const inBranches = (r: any) => keys.has(branchMatchKey(r.branch));
+  return { stock: stock.filter(inBranches), used: used.filter(inBranches), missing: missing.filter(inBranches) };
+}
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** Everything one branch holds, and what's still connected to it. */
