@@ -5,8 +5,8 @@
  * Account; Import Excel reads Finance's "AHS Expenses" workbook (one sheet
  * per bank account). The page's date range drives everything here.
  */
-import { useMemo, useState } from "react";
-import { AlertTriangle, Building2, DollarSign, Download, FileSpreadsheet, FileText, Loader2, Paperclip, Pencil, Receipt, Trash2, TrendingUp, X } from "lucide-react";
+import { Fragment, useMemo, useState } from "react";
+import { AlertTriangle, Building2, ChevronDown, ChevronRight, Plus, DollarSign, Download, FileSpreadsheet, FileText, Loader2, Paperclip, Pencil, Receipt, Trash2, TrendingUp, X } from "lucide-react";
 import { toast } from "sonner";
 import {
   COMPANY_BRANCH,
@@ -18,10 +18,11 @@ import {
   normalizeCategory,
   parseExpenseSheet,
   type CompanyExpense,
+  type CompanyExpenseBreakdown,
   type CompanyExpenseFile,
   type ImportRow,
 } from "@/lib/companyExpenses";
-import { addCompanyExpense, deleteCompanyExpense, importCompanyExpenses, setCompanyExpenseReceipts, updateCompanyExpense } from "@/lib/supabase/companyExpenses";
+import { addCompanyExpense, deleteCompanyExpense, importCompanyExpenses, setCompanyExpenseBreakdown, setCompanyExpenseReceipts, updateCompanyExpense } from "@/lib/supabase/companyExpenses";
 import { deleteExpenseReceiptFile, uploadExpenseReceipt } from "@/lib/firebase/storage";
 import { ReceiptLightbox, isPdfReceipt } from "@/components/ReceiptLightbox";
 import { useAuth } from "@/lib/auth";
@@ -74,6 +75,9 @@ export function CompanyExpensesPanel({
   const [importing, setImporting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ url: string; urls: string[] } | null>(null);
+  // Rows opened to show their breakdown.
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  const toggle = (id: string) => setOpen((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
 
   const inRange = useMemo(
     () => rows.filter((r) => (!dateFrom || r.expenseDate >= dateFrom) && (!dateTo || r.expenseDate <= dateTo)),
@@ -247,6 +251,7 @@ export function CompanyExpensesPanel({
         <table className="w-full min-w-max text-xs">
           <thead>
             <tr className="border-b border-white/10 text-left uppercase text-slate-400">
+              <th className="w-6 px-1 py-2" />
               <th className="px-2 py-2">Date</th>
               <th className="px-2 py-2 text-right">Amount</th>
               <th className="px-2 py-2">Category</th>
@@ -260,12 +265,19 @@ export function CompanyExpensesPanel({
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={9} className="px-2 py-8 text-center text-slate-400"><Loader2 className="inline h-4 w-4 animate-spin" /></td></tr>
+              <tr><td colSpan={10} className="px-2 py-8 text-center text-slate-400"><Loader2 className="inline h-4 w-4 animate-spin" /></td></tr>
             ) : shown.length === 0 ? (
-              <tr><td colSpan={9} className="px-2 py-8 text-center text-slate-400">{rows.length === 0 ? "No other expenses yet — use + Add Expense or Import Excel." : "No expenses match these filters."}</td></tr>
+              <tr><td colSpan={10} className="px-2 py-8 text-center text-slate-400">{rows.length === 0 ? "No other expenses yet — use + Add Expense or Import Excel." : "No expenses match these filters."}</td></tr>
             ) : (
               shown.map((r) => (
-                <tr key={r.id} className="border-b border-white/5 hover:bg-white/5">
+                <Fragment key={r.id}>
+                <tr className={`border-b border-white/5 hover:bg-white/5 ${open.has(r.id) ? "bg-white/[0.04]" : ""}`}>
+                  <td className="px-1 py-1.5">
+                    <button type="button" onClick={() => toggle(r.id)} className="flex items-center gap-0.5 rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white" title={open.has(r.id) ? "Hide breakdown" : "Show breakdown"}>
+                      {open.has(r.id) ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                      {r.breakdown.lines.length > 0 && <span className="text-[10px] tabular-nums text-sky-300">{r.breakdown.lines.length}</span>}
+                    </button>
+                  </td>
                   <td className="whitespace-nowrap px-2 py-1.5 text-slate-300">{fmtDay(r.expenseDate)}</td>
                   <td className={`whitespace-nowrap px-2 py-1.5 text-right font-semibold tabular-nums ${r.amount < 0 ? "text-emerald-300" : "text-white"}`} title={r.amount < 0 ? "Credit / refund — taken off the total" : undefined}>{fmtMoney(r.amount)}</td>
                   <td className="whitespace-nowrap px-2 py-1.5 text-slate-200">{r.category}</td>
@@ -300,12 +312,22 @@ export function CompanyExpensesPanel({
                     </td>
                   )}
                 </tr>
+                {open.has(r.id) && (
+                  <tr className="border-b border-white/10 bg-slate-950/40">
+                    <td />
+                    <td colSpan={canEdit ? 9 : 8} className="px-2 py-3">
+                      <ExpenseBreakdown expense={r} canEdit={canEdit} onSaved={reload} />
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))
             )}
           </tbody>
           {!loading && shown.length > 0 && (
             <tfoot>
               <tr className="border-t border-white/10 font-semibold text-white">
+                <td />
                 <td className="px-2 py-2">Total · {shown.length}</td>
                 <td className="px-2 py-2 text-right tabular-nums">{fmtMoney(total)}</td>
                 <td colSpan={7} />
@@ -326,6 +348,153 @@ export function CompanyExpensesPanel({
       )}
       {preview && <ReceiptLightbox url={preview.url} urls={preview.urls} onClose={() => setPreview(null)} />}
       {importing && <CompanyExpenseImport saved={rows} onClose={() => setImporting(false)} onSaved={async () => { setImporting(false); await reload(); }} />}
+    </div>
+  );
+}
+
+const cellInput = "w-full rounded border border-white/10 bg-slate-800 px-2 py-1 text-xs text-white focus:border-blue-500 focus:outline-none";
+const headInput = "w-full rounded border border-transparent bg-transparent px-1 py-0.5 text-[10px] font-semibold uppercase text-slate-400 hover:border-white/15 focus:border-blue-500 focus:bg-slate-800 focus:text-white focus:outline-none";
+type EditState = { columns: string[]; amountLabel: string; lines: Array<{ cells: string[]; amountText: string }> };
+const toEdit = (b: CompanyExpenseBreakdown): EditState => ({
+  columns: [...b.columns],
+  amountLabel: b.amountLabel,
+  lines: b.lines.map((l) => ({ cells: [...l.cells], amountText: l.amount ? l.amount.toFixed(2) : "" })),
+});
+const usDate = (iso: string) => { const [y, m, d] = iso.split("-"); return y && m && d ? `${m}/${d}/${y}` : iso; };
+
+/**
+ * The table under one expense. Headings start as Date · Name · Service · Location · Amount;
+ * click a heading to rename it, + Add column / x to add or drop one, + Add row for lines.
+ */
+function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpense; canEdit: boolean; onSaved: () => Promise<void> | void }) {
+  const [st, setSt] = useState<EditState>(() => toEdit(expense.breakdown));
+  const [saving, setSaving] = useState(false);
+  const toSaved = (): CompanyExpenseBreakdown => ({
+    columns: st.columns,
+    amountLabel: st.amountLabel,
+    lines: st.lines.map((l) => ({ cells: l.cells, amount: Math.round((Number(l.amountText.replace(/[$,\s]/g, "")) || 0) * 100) / 100 })),
+  });
+  const dirty = JSON.stringify(toSaved()) !== JSON.stringify(expense.breakdown);
+  const total = toSaved().lines.reduce((s, l) => s + l.amount, 0);
+  const left = Math.round((Math.abs(expense.amount) - total) * 100) / 100;
+  const setCell = (r: number, c: number, v: string) => setSt((s) => ({ ...s, lines: s.lines.map((l, i) => (i === r ? { ...l, cells: l.cells.map((x, j) => (j === c ? v : x)) } : l)) }));
+  const addRow = () => setSt((s) => ({
+    ...s,
+    lines: [...s.lines, { cells: s.columns.map((c) => (c.trim().toLowerCase() === "date" ? usDate(expense.expenseDate) : "")), amountText: "" }],
+  }));
+  const addColumn = () => setSt((s) => ({ ...s, columns: [...s.columns, `Column ${s.columns.length + 1}`], lines: s.lines.map((l) => ({ ...l, cells: [...l.cells, ""] })) }));
+  const dropColumn = (c: number) => {
+    if (st.lines.some((l) => (l.cells[c] ?? "").trim()) && !confirm(`Remove the "${st.columns[c] || "untitled"}" column and what's typed in it?`)) return;
+    setSt((s) => ({ ...s, columns: s.columns.filter((_, j) => j !== c), lines: s.lines.map((l) => ({ ...l, cells: l.cells.filter((_, j) => j !== c) })) }));
+  };
+  const save = async () => {
+    setSaving(true);
+    try {
+      const b = toSaved();
+      await setCompanyExpenseBreakdown(expense.id, { ...b, lines: b.lines.filter((l) => l.amount || l.cells.some((x) => x.trim())) });
+      toast.success("Breakdown saved");
+      await onSaved();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+  if (!canEdit && st.lines.length === 0) return <p className="text-xs text-slate-500">No breakdown for this expense.</p>;
+  return (
+    <div className="max-w-5xl space-y-2">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+          Breakdown{canEdit && <span className="ml-2 font-normal normal-case tracking-normal text-slate-500">click a heading to rename it</span>}
+        </span>
+        {st.lines.length > 0 && (
+          <span className={`text-[11px] tabular-nums ${Math.abs(left) < 0.005 ? "text-emerald-300" : "text-amber-300"}`}>
+            {fmtMoney(total)} of {fmtMoney(Math.abs(expense.amount))}
+            {Math.abs(left) < 0.005 ? " · matches" : left > 0 ? ` · ${fmtMoney(left)} not broken down` : ` · ${fmtMoney(-left)} over`}
+          </span>
+        )}
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="text-left text-[10px] uppercase text-slate-500">
+              {st.columns.map((c, j) => (
+                <th key={j} className="min-w-[8rem] px-1 py-1">
+                  {canEdit ? (
+                    <div className="flex items-center gap-0.5">
+                      <input value={c} onChange={(e) => setSt((s) => ({ ...s, columns: s.columns.map((x, k) => (k === j ? e.target.value : x)) }))} placeholder="Heading" className={headInput} />
+                      <button type="button" onClick={() => dropColumn(j)} className="rounded p-0.5 text-slate-600 hover:text-red-300" title="Remove this column"><X className="h-3 w-3" /></button>
+                    </div>
+                  ) : (
+                    c || "—"
+                  )}
+                </th>
+              ))}
+              <th className="w-28 px-1 py-1 text-right">
+                {canEdit ? (
+                  <input value={st.amountLabel} onChange={(e) => setSt((s) => ({ ...s, amountLabel: e.target.value }))} placeholder="Amount" className={`${headInput} text-right`} title="The money column — added up against the expense" />
+                ) : (
+                  st.amountLabel
+                )}
+              </th>
+              {canEdit && (
+                <th className="w-24 px-1 py-1 text-left">
+                  <button type="button" onClick={addColumn} className="inline-flex items-center gap-0.5 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-semibold normal-case text-sky-300 hover:bg-white/5">
+                    <Plus className="h-3 w-3" /> Add column
+                  </button>
+                </th>
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {st.lines.length === 0 ? (
+              <tr><td colSpan={st.columns.length + 2} className="px-1 py-2 text-slate-500">No rows yet — + Add row.</td></tr>
+            ) : canEdit ? (
+              st.lines.map((l, i) => (
+                <tr key={i}>
+                  {st.columns.map((c, j) => (
+                    <td key={j} className="px-1 py-0.5"><input value={l.cells[j] ?? ""} onChange={(e) => setCell(i, j, e.target.value)} placeholder={c} className={cellInput} /></td>
+                  ))}
+                  <td className="px-1 py-0.5">
+                    <input
+                      value={l.amountText}
+                      onChange={(e) => setSt((s) => ({ ...s, lines: s.lines.map((x, k) => (k === i ? { ...x, amountText: e.target.value } : x)) }))}
+                      placeholder="0.00"
+                      inputMode="decimal"
+                      className={`${cellInput} text-right tabular-nums`}
+                    />
+                  </td>
+                  <td className="px-1 py-0.5">
+                    <button type="button" onClick={() => setSt((s) => ({ ...s, lines: s.lines.filter((_, k) => k !== i) }))} className="rounded p-1 text-slate-400 hover:bg-red-500/15 hover:text-red-300" title="Remove row"><Trash2 className="h-3.5 w-3.5" /></button>
+                  </td>
+                </tr>
+              ))
+            ) : (
+              st.lines.map((l, i) => (
+                <tr key={i} className="border-t border-white/5">
+                  {st.columns.map((_, j) => <td key={j} className="px-1 py-1 text-slate-200">{l.cells[j] || "—"}</td>)}
+                  <td className="px-1 py-1 text-right tabular-nums text-white">{fmtMoney(Number(l.amountText) || 0)}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+      {canEdit && (
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={addRow} className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-[11px] text-slate-300 hover:border-blue-400 hover:text-blue-300">
+            <Plus className="h-3 w-3" /> Add row
+          </button>
+          {dirty && (
+            <>
+              <button type="button" onClick={() => void save()} disabled={saving} className="inline-flex items-center gap-1 rounded bg-blue-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50">
+                {saving && <Loader2 className="h-3 w-3 animate-spin" />} Save breakdown
+              </button>
+              <button type="button" onClick={() => setSt(toEdit(expense.breakdown))} disabled={saving} className="text-[11px] text-slate-400 hover:text-white">Cancel</button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

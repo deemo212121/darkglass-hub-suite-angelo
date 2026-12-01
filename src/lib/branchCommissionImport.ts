@@ -33,6 +33,9 @@ export interface ImportLine {
   state: ImportLineState;
   messages: string[];
   bmName: string;
+  /** Set when the sheet's BM differs from the app's for that week — Import makes them the branch's BM for that week. */
+  bmProfileId: string | null;
+  bmProfileName: string;
   branchKey: string;
   branchLabel: string;
   week: string;
@@ -57,6 +60,11 @@ export interface ImportContext {
   technicians: Array<{ id: string; name: string; branchKey: string }>;
   /** Branch key → the BM name(s) the tab shows for it. */
   managersOf: (branchKey: string) => string[];
+  /** Everyone the sheet's BM name can match (BM / SBM / Technical Director / Assistant Director, deactivated included). */
+  bmPeople: Array<{ id: string; name: string }>;
+  /** The app's BM id(s) for a branch in the week starting weekStart. */
+  managerIdsAt: (branchKey: string, weekStart: string) => string[];
+  nameOfId: (id: string) => string;
   /** "branchKey|start|end" for every branch-period already marked Paid in the app. */
   paidKeys: Set<string>;
 }
@@ -225,6 +233,8 @@ export function planImport(sheets: Array<{ name: string; rows: unknown[][] }>, c
         state: "ready",
         messages: [],
         bmName: text(cell(r, "bm")),
+        bmProfileId: null,
+        bmProfileName: "",
         branchKey: "",
         branchLabel: text(cell(r, "branch")),
         week: text(cell(r, "week")),
@@ -299,6 +309,7 @@ export function planImport(sheets: Array<{ name: string; rows: unknown[][] }>, c
 
   // Pass 3: one line per branch per week.
   const seen = new Map<string, ImportLine>();
+  const paidLines = new Set<ImportLine>();
   for (const x of live) {
     const l = x.line;
     if (l.state === "error") continue;
@@ -313,13 +324,33 @@ export function planImport(sheets: Array<{ name: string; rows: unknown[][] }>, c
     if (ctx.paidKeys.has(k)) {
       l.state = "error";
       l.messages.push(`${l.branchLabel} is already marked Paid for this week in the app — undo Paid there first to change it.`);
+      paidLines.add(l);
     }
   }
+
+  const setBm = (l: ImportLine, warn: (m: string) => void) => {
+  // The sheet's BM becomes the branch's BM for that week (deactivated accounts too).
+  if (l.bmName) {
+    const now = ctx.managerIdsAt(l.branchKey, l.periodStart);
+    const nowNames = now.map(ctx.nameOfId).join(", ");
+    const m = matchTech(l.bmName, "", ctx.bmPeople.map((p) => ({ ...p, branchKey: "" })));
+    if (!m) {
+      warn(`BM "${l.bmName}" isn't a BM / SBM / Director in the app — ${now.length ? `${l.branchLabel} stays with ${nowNames}` : `${l.branchLabel} has no BM that week and won't count toward anyone's commission`}.`);
+    } else if (!now.includes(m.tech.id)) {
+      l.bmProfileId = m.tech.id;
+      l.bmProfileName = m.tech.name;
+      warn(`BM for ${l.branchLabel} this week will be set to ${m.tech.name}${m.near ? ` (read from "${l.bmName}")` : ""} — the app has ${nowNames || "no BM"}.`);
+    } else if (m.near) {
+      warn(`BM "${l.bmName}" read as ${m.tech.name}.`);
+    }
+  }
+  };
 
   // Pass 4: techs, tickets, the $ check.
   for (const x of live) {
     const l = x.line;
-    if (l.state === "error") continue;
+    // Already Paid: the numbers stay, but the sheet's BM for that week is still set.
+    if (l.state === "error") { if (paidLines.has(l)) setBm(l, (m) => l.messages.push(m)); continue; }
     const warn = (m: string) => { l.messages.push(m); if (l.state === "ready") l.state = "warning"; };
 
     const used = new Set<string>();
@@ -349,19 +380,27 @@ export function planImport(sheets: Array<{ name: string; rows: unknown[][] }>, c
       warn("Couldn't read the ticket count from Original Calculation — tickets left blank.");
     }
 
-    const bms = ctx.managersOf(l.branchKey).map(keyOf);
-    if (l.bmName && bms.length > 0 && !bms.includes(keyOf(l.bmName))) {
-      warn(`Sheet says BM ${l.bmName}; the app has ${ctx.managersOf(l.branchKey).join(", ")} for ${l.branchLabel}.`);
-    } else if (l.bmName && bms.length === 0) {
-      warn(`${l.branchLabel} has no BM in the app — it won't count toward anyone's commission until one is picked.`);
-    }
+    setBm(l, warn);
 
     if (l.tickets !== null && l.techs.length > 0) {
       l.appAmount = tier.ratePerTicket * l.tickets;
       if (l.sheetAmount !== null && Math.abs(l.appAmount - l.sheetAmount) > 0.009) {
-        warn(`The app works this out as $${l.appAmount.toFixed(2)} (Condition ${tier.tier}); the sheet says $${l.sheetAmount.toFixed(2)}.`);
+        warn(`The app works this out as ${l.appAmount.toFixed(2)} (Condition ${tier.tier}); the sheet says ${l.sheetAmount.toFixed(2)}.`);
       }
     }
+  }
+
+  // Lines with no numbers still say who ran the branch that week — their BM is still set.
+  for (const x of raws) {
+    const l = x.line;
+    if (l.state !== "skipped" || !l.bmName || x.candidates.length !== 1) continue;
+    if (!l.periodStart || !l.periodEnd || l.periodStart > l.periodEnd) continue;
+    const key = x.candidates[0];
+    if (seen.has(`${key}|${l.periodStart}|${l.periodEnd}`)) continue;
+    seen.set(`${key}|${l.periodStart}|${l.periodEnd}`, l);
+    l.branchKey = key;
+    l.branchLabel = ctx.branches.get(key) ?? l.branchLabel;
+    setBm(l, (m) => l.messages.push(m));
   }
   return lines;
 }

@@ -11,6 +11,8 @@ import { createPortal } from "react-dom";
 import { FileSpreadsheet, Loader2, Upload, CheckCircle2, X, Undo2 } from "lucide-react";
 import { readWorkbook, planImport, type ImportContext, type ImportLine, type ImportLineState } from "@/lib/branchCommissionImport";
 import { upsertTechCommissionTally } from "@/lib/supabase/branchCommissionTech";
+import { setBranchManagerWeek } from "@/lib/supabase/branchCommissionAssignments";
+import { addDaysISO } from "@/lib/localDate";
 import { upsertBranchPeriod, getBranchPeriodsInRange } from "@/lib/supabase/branchCommissionBranchPeriod";
 import { upsertCommissionPeriodLabel, type CommissionPeriod } from "@/lib/supabase/branchManagerCommissionPeriods";
 import { logActivity } from "@/lib/supabase/hrActivityLog";
@@ -34,6 +36,9 @@ export function BranchCommissionImportModal(props: {
   onClose: () => void;
   /** Built fresh when a file is picked, so it reflects the tab right now (minus paidKeys, fetched here). */
   context: () => Omit<ImportContext, "paidKeys">;
+  /** A branch's own weekly BM row for exactly that week (undefined = none), and the pick in force that week. */
+  bmRowAt: (branchKey: string, weekStart: string) => { profileId: string | null } | undefined;
+  bmPickAt: (branchKey: string, weekStart: string) => { v: string | null } | undefined;
   periods: CommissionPeriod[];
   importerName: string;
   /** Set when saving can't work yet (a migration not run) — the preview still shows. */
@@ -41,7 +46,7 @@ export function BranchCommissionImportModal(props: {
   /** Called after an import, so the tab reloads. */
   onImported: (firstWeek: { start: string; end: string } | null) => void;
 }) {
-  const { onClose, context, periods, importerName, onImported, saveBlocked } = props;
+  const { onClose, context, periods, importerName, onImported, saveBlocked, bmRowAt, bmPickAt } = props;
   const [lines, setLines] = useState<ImportLine[] | null>(null);
   const [fileName, setFileName] = useState("");
   const [reading, setReading] = useState(false);
@@ -122,10 +127,11 @@ export function BranchCommissionImportModal(props: {
   };
 
   const toImport = (lines ?? []).filter((l) => importable(l.state));
+  const bmOnly = (lines ?? []).filter((l) => (l.state === "error" || l.state === "skipped") && l.bmProfileId).length;
   const counts = (lines ?? []).reduce((acc, l) => ({ ...acc, [l.state]: (acc[l.state] ?? 0) + 1 }), {} as Partial<Record<ImportLineState, number>>);
 
   const runImport = async () => {
-    if (toImport.length === 0) return;
+    if (toImport.length === 0 && bmOnly === 0) return;
     setBusy(true);
     setError(null);
     const failed: string[] = [];
@@ -169,6 +175,32 @@ export function BranchCommissionImportModal(props: {
         setProgress({ done: ++done, total });
       } catch (err) {
         failed.push(`${where}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    // The sheet's BM for each branch-week; the week after a branch's last one keeps what it had.
+    // Includes Paid weeks (their numbers don't import, but the BM still does).
+    const bmLines = (lines ?? []).filter((l) => l.bmProfileId);
+    const bmSet = new Set(bmLines.map((l) => `${l.branchKey}|${l.periodStart}`));
+    const after = new Map<string, { label: string; next: string; v: string | null }>();
+    for (const l of bmLines) {
+      try {
+        const next = addDaysISO(l.periodStart, 7);
+        const prevNext = bmPickAt(l.branchKey, next);
+        const cur = after.get(l.branchKey);
+        if (!cur || next > cur.next) after.set(l.branchKey, { label: l.branchLabel, next, v: prevNext ? prevNext.v : null });
+        recorder.bm(l.branchLabel, l.periodStart, bmRowAt(l.branchKey, l.periodStart) ?? null);
+        await setBranchManagerWeek(l.branchLabel, l.periodStart, l.bmProfileId, `Imported by ${importerName || "someone"}`);
+      } catch (err) {
+        failed.push(`BM for ${l.branchLabel} ${l.week || shortDate(l.periodStart)}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    for (const [key, a] of after) {
+      if (bmSet.has(`${key}|${a.next}`) || bmRowAt(key, a.next)) continue;
+      try {
+        recorder.bm(a.label, a.next, null);
+        await setBranchManagerWeek(a.label, a.next, a.v, `Imported by ${importerName || "someone"}`);
+      } catch (err) {
+        failed.push(`BM for ${a.label} from ${shortDate(a.next)}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     try {
@@ -238,8 +270,8 @@ export function BranchCommissionImportModal(props: {
 
         <div className="px-5 pt-3 text-[11px] text-muted-foreground">
           Imports each listed technician's Completion % and the line's LTP % for that week, and the branch's Tickets (from Original
-          Calculation), Flash tech, Damages, Total damage, Review status (as a note) and Status ✔ (as Paid). The BM isn't changed —
-          a different BM is only flagged. Monitoring only; nothing goes to payroll.
+          Calculation), Flash tech, Damages, Total damage, Review status (as a note) and Status ✔ (as Paid). The sheet's BM becomes
+          the branch's BM for that week (deactivated accounts too); later weeks keep theirs. Monitoring only; nothing goes to payroll.
         </div>
         {saveBlocked && <p className="mx-5 mt-3 text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-2">{saveBlocked}</p>}
         {error && <p className="mx-5 mt-3 text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-md px-3 py-2">{error}</p>}
@@ -351,10 +383,10 @@ export function BranchCommissionImportModal(props: {
           <button
             type="button"
             onClick={() => void runImport()}
-            disabled={busy || toImport.length === 0 || !!result || !!saveBlocked}
+            disabled={busy || (toImport.length === 0 && bmOnly === 0) || !!result || !!saveBlocked}
             className="btn text-xs px-3 py-1.5 !border-emerald-400/60 !bg-emerald-500/20 text-emerald-100 disabled:opacity-40"
           >
-            Import {toImport.length} line{toImport.length === 1 ? "" : "s"}
+            Import {toImport.length} line{toImport.length === 1 ? "" : "s"}{bmOnly > 0 ? ` + ${bmOnly} BM` : ""}
           </button>
         </div>
       </div>

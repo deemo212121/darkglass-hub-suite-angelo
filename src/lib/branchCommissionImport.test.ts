@@ -20,6 +20,9 @@ const ctx: ImportContext = {
     { id: "rs", name: "Rico Shaw", branchKey: "memphis" },
   ],
   managersOf: (k) => ({ norfolk: ["Chris Simpson"], huntsville: ["Jordan Stanley"], atlanta: ["Kevin Khaiphan"], memphis: ["Sean Smith"] } as Record<string, string[]>)[k] ?? [],
+  bmPeople: [],
+  managerIdsAt: () => [],
+  nameOfId: (id) => id,
   paidKeys: new Set(),
 };
 const HEAD = ["Technician", "Home Location", "Role", "Week Start", "Week End", "Week", "Commission Branch", "LTP %", "Completion %", "Commission $", "Original Calculation", "Flash tech", "Damages", "total damage count on area", "review status", "Status"];

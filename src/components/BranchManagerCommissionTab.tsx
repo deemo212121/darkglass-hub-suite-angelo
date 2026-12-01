@@ -38,6 +38,7 @@ import {
 } from "@/lib/supabase/branchCommissionBranchPeriod";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
 import { getCompanyUsers, getSeparations, type ProfileRow } from "@/lib/supabase/users";
+import { getAttendanceStartByProfile } from "@/lib/supabase/attendanceStart";
 import { normalizeRole, ROLE_LABELS, TECHNICIAN_PAY_ROLES } from "@/lib/roleLabels";
 import { resolveCommissionTier, type CommissionTier } from "@/lib/supabase/branchManagerCommission";
 import {
@@ -61,6 +62,12 @@ import {
   isAssignmentsMissingError,
   getTechBranchWeeks,
   setTechBranchWeek,
+  getBranchManagerWeeks,
+  setBranchManagerWeek,
+  deleteBranchManagerWeek,
+  isBranchManagerWeeksMissing,
+  BM_WEEKS_EARLIEST,
+  type BranchManagerWeek,
   isTechBranchWeeksMissing,
   type TechBranchWeek,
 } from "@/lib/supabase/branchCommissionAssignments";
@@ -75,6 +82,9 @@ import { logActivity, getActivityLog, activityActionLabel, type HrActivityLogEnt
 // Who earns branch commission and shows as a branch's "BM": Branch Managers and Senior Branch Managers only.
 const COMMISSION_MANAGER_ROLES = new Set(["BRANCH_MANAGER", "SENIOR_BRANCH_MANAGER"]);
 // Who "Add technician" offers (main or extra role).
+// Who can be picked as a branch's BM for a week (main or extra role) — a Senior Branch Manager who later
+// became Technical Director still has to be pickable for the weeks before the change.
+const BM_PICK_ROLES = new Set(["BRANCH_MANAGER", "SENIOR_BRANCH_MANAGER", "TECHNICAL_DIRECTOR", "TECHNICAL_ASSISTANT_DIRECTOR"]);
 const ADDABLE_ROLES = new Set(["TECHNICIAN", "BRANCH_MANAGER", "SENIOR_BRANCH_MANAGER", "TECHNICAL_DIRECTOR", "TECHNICAL_ASSISTANT_DIRECTOR"]);
 
 // Static literal-string lookup — Tailwind's JIT scanner can't see classes
@@ -182,12 +192,15 @@ export function BranchManagerCommissionTab() {
     setPeriodStart(sorted[0]);
     setPeriodEnd(weekBounds(sorted[sorted.length - 1]).end);
   };
-  const [managers, setManagers] = useState<ProfileRow[]>([]);
+  /** Every BM / SBM, deactivated ones included — narrowed to the period below (managers). */
+  const [allManagers, setManagers] = useState<ProfileRow[]>([]);
   // Everyone (deactivated too — they still show for weeks before their last day); the list shows
   // Technician-role people plus anyone added by hand (a branch pick).
   const [people, setPeople] = useState<ProfileRow[]>([]);
   /** Deactivated people → their last day ("YYYY-MM-DD"; null = unknown, then they're not shown). */
   const [separations, setSeparations] = useState<Map<string, string | null>>(new Map());
+  /** BMs' first day (Hire Date / HR Hiring start; else when their account was made) — they aren't a branch's BM before it. */
+  const [startDates, setStartDates] = useState<Map<string, string>>(new Map());
   // Per-week branch picks (0487): person → rows oldest first.
   const [weekPicks, setWeekPicks] = useState<Map<string, TechBranchWeek[]>>(new Map());
   const [weekPicksMissing, setWeekPicksMissing] = useState(false);
@@ -205,6 +218,19 @@ export function BranchManagerCommissionTab() {
   const [migrationMissing, setMigrationMissing] = useState(false);
   // Branch Commission-only picks (0476): branch key → manager id, and technician id → branch.
   const [managerPicks, setManagerPicks] = useState<Map<string, { profileId: string; branch: string }>>(new Map());
+  // Per-week BM picks (0489): branch key → rows by week, oldest first.
+  const [bmWeeks, setBmWeeks] = useState<Map<string, BranchManagerWeek[]>>(new Map());
+  const [bmWeeksMissing, setBmWeeksMissing] = useState(false);
+  const [bmModal, setBmModal] = useState<{ key: string; to: string } | null>(null);
+  const [bmScope, setBmScope] = useState<"on" | "week" | "before">("on");
+  // BM table order: grouped by BM (A–Z) or one line per branch (A–Z).
+  const [bmSort, setBmSort] = useState<"bm" | "branch">(() => {
+    try { return localStorage.getItem("branch-commission:bm-sort") === "branch" ? "branch" : "bm"; } catch { return "bm"; }
+  });
+  const pickBmSort = (v: "bm" | "branch") => {
+    setBmSort(v);
+    try { localStorage.setItem("branch-commission:bm-sort", v); } catch { /* ignore */ }
+  };
   const [techPicks, setTechPicks] = useState<Map<string, { branchKey: string; branch: string }>>(new Map());
   // Listed automatically: anyone holding Technician, Tech Manager, Branch Manager, Senior Branch Manager,
   // Technical Director or Technical Assistant Director — main or extra role.
@@ -214,6 +240,12 @@ export function BranchManagerCommissionTab() {
     if (p.is_active) return true;
     const last = separations.get(p.id);
     return !!last && last >= start;
+  };
+  /** A BM counts for a week (from profiles / Approval Chain) only once they'd started, and up to their last day. */
+  const bmInWeek = (p: ProfileRow, start: string) => {
+    if (!inWeek(p, start)) return false;
+    const first = startDates.get(p.id) ?? (p.created_at ? p.created_at.slice(0, 10) : "");
+    return !first || first <= addDaysISO(start, 6);
   };
   /** The pick in force for a week: the newest per-week row on or before it, else the old one-for-all pick. undefined = none. */
   const rawPickAt = (id: string, start: string): { v: string | null } | undefined => {
@@ -233,6 +265,35 @@ export function BranchManagerCommissionTab() {
   };
   // The weeks on screen (one, or the ticked weeks when combined).
   const viewStarts = useMemo(() => (tickedWeeks.length > 1 ? [...tickedWeeks].sort() : [periodStart]), [tickedWeeks, periodStart]);
+  // BMs / SBMs for the period on screen: active ones, plus deactivated ones whose last day is on or after its first week.
+  const lastViewStart = viewStarts[viewStarts.length - 1];
+  /** A branch's BM pick for the week starting `start`: newest per-week row on or before it, else the old one-for-all pick. undefined = none; v null = Assigned Branch + Approval Chain. */
+  const bmPickAt = (key: string, start: string): { v: string | null } | undefined => {
+    const list = bmWeeks.get(key);
+    if (list) for (let i = list.length - 1; i >= 0; i--) if (list[i].weekStart <= start) return { v: list[i].profileId };
+    const legacy = managerPicks.get(key);
+    return legacy ? { v: legacy.profileId } : undefined;
+  };
+  const canBeBm = (p: ProfileRow) => [p.role, ...(p.extra_roles ?? [])].some((r) => BM_PICK_ROLES.has(normalizeRole(r ?? "")));
+  // Plus anyone picked as a branch's BM for the week on screen (e.g. a former SBM now Technical Director).
+  const managers = useMemo(() => {
+    const list = allManagers.filter((m) => bmInWeek(m, lastViewStart));
+    const ids = new Set(list.map((m) => m.id));
+    for (const key of new Set([...bmWeeks.keys(), ...managerPicks.keys()])) {
+      const v = bmPickAt(key, lastViewStart)?.v;
+      if (!v || ids.has(v)) continue;
+      const person = people.find((x) => x.id === v);
+      if (person && inWeek(person, lastViewStart)) { list.push(person); ids.add(v); }
+    }
+    return list.sort(byName);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allManagers, separations, startDates, viewStarts, bmWeeks, managerPicks, people]);
+  // Who the BM pickers offer for the week on screen.
+  const bmCandidates = useMemo(
+    () => people.filter((p) => canBeBm(p) && inWeek(p, lastViewStart)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [people, separations, lastViewStart]
+  );
   /** Branch shown for a person: the latest week on screen they're listed in. */
   const shownKey = (t: ProfileRow) => {
     for (let i = viewStarts.length - 1; i >= 0; i--) {
@@ -328,12 +389,14 @@ export function BranchManagerCommissionTab() {
     getCompanyUsers()
       .then((all) => {
         if (cancelled) return;
-        const active = all.filter((p) => p.is_active);
-        setManagers(active.filter((p) => COMMISSION_MANAGER_ROLES.has(normalizeRole(p.role))).sort(byName));
+        setManagers(all.filter((p) => COMMISSION_MANAGER_ROLES.has(normalizeRole(p.role))).sort(byName));
         setPeople([...all].sort(byName));
         getSeparations(all)
           .then((m) => { if (!cancelled) setSeparations(new Map([...m].map(([id, sep]) => [id, sep.date]))); })
           .catch((err) => console.error("Failed to load deactivation dates:", err));
+        getAttendanceStartByProfile(all.filter((p) => COMMISSION_MANAGER_ROLES.has(normalizeRole(p.role))).map((p) => ({ id: p.id, email: p.email, phone_number: (p as any).phone_number ?? null })))
+          .then((m) => { if (!cancelled) setStartDates(m); })
+          .catch((err) => console.error("Failed to load BM start dates:", err));
       })
       .catch((err) => console.error("Failed to load commission rosters:", err));
     getSeniorBranchManagerAssignments()
@@ -351,6 +414,19 @@ export function BranchManagerCommissionTab() {
         const message = err instanceof Error ? err.message : String(err);
         if (isTechBranchWeeksMissing(message)) setWeekPicksMissing(true);
         else console.error("Failed to load weekly branch picks:", err);
+      });
+    getBranchManagerWeeks()
+      .then((rows) => {
+        if (cancelled) return;
+        const map = new Map<string, BranchManagerWeek[]>();
+        for (const r of rows) map.set(r.branchKey, [...(map.get(r.branchKey) ?? []), r]);
+        setBmWeeks(map);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const message = err instanceof Error ? err.message : String(err);
+        if (isBranchManagerWeeksMissing(message)) setBmWeeksMissing(true);
+        else console.error("Failed to load weekly BM picks:", err);
       });
     Promise.all([getBranchManagerPicks(), getTechBranchPicks()])
       .then(([mgr, tech]) => {
@@ -474,8 +550,9 @@ export function BranchManagerCommissionTab() {
     for (const [key, p] of managerPicks) if (!seen.has(key)) seen.set(key, p.branch);
     for (const p of techPicks.values()) if (!seen.has(p.branchKey)) seen.set(p.branchKey, p.branch);
     for (const list of weekPicks.values()) for (const w of list) if (w.branchKey && w.branch && !seen.has(w.branchKey)) seen.set(w.branchKey, w.branch);
+    for (const list of bmWeeks.values()) for (const w of list) if (w.branch && !seen.has(w.branchKey)) seen.set(w.branchKey, w.branch);
     return seen;
-  }, [sbmRows, managers, technicians, managerPicks, techPicks, weekPicks]);
+  }, [sbmRows, managers, technicians, managerPicks, techPicks, weekPicks, bmWeeks]);
   const labelOf = (key: string) => branchLabel.get(key) || "No branch";
   const byBranchLabel = (a: string, b: string) => labelOf(a).localeCompare(labelOf(b));
 
@@ -513,16 +590,21 @@ export function BranchManagerCommissionTab() {
   // A branch picked on this tab counts only toward the picked manager (ignored if they're no longer an active BM / SBM).
   const branchesOfManager = useMemo(() => {
     const activeIds = new Set(managers.map((m) => m.id));
-    const picked = new Map([...managerPicks].filter(([, p]) => activeIds.has(p.profileId)));
+    // Picked for the (latest) week on screen; a pick back to "Auto" (null) lets profiles / Approval Chain decide.
+    const picked = new Map<string, string>();
+    for (const key of new Set([...bmWeeks.keys(), ...managerPicks.keys()])) {
+      const v = bmPickAt(key, lastViewStart)?.v;
+      if (v && activeIds.has(v)) picked.set(key, v);
+    }
     const map = new Map<string, string[]>();
     for (const m of managers) {
       const keys = new Set((autoBranchesOfManager.get(m.id) ?? []).filter((k) => !picked.has(k)));
-      for (const [k, p] of picked) if (p.profileId === m.id) keys.add(k);
+      for (const [k, id] of picked) if (id === m.id) keys.add(k);
       map.set(m.id, [...keys].sort(byBranchLabel));
     }
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [managers, autoBranchesOfManager, managerPicks, branchLabel]);
+  }, [managers, autoBranchesOfManager, managerPicks, bmWeeks, lastViewStart, branchLabel]);
 
 
 
@@ -787,6 +869,37 @@ export function BranchManagerCommissionTab() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [managers, branchesOfManager, techsByBranch, branchLabel]);
 
+  // Branches no Branch Manager / Senior Branch Manager has — still listed in the BM table, never paid.
+  const unmanagedKeys = useMemo(() => techGroups.filter((g) => g.managerNames.length === 0).map((g) => g.key), [techGroups]);
+  // BM table lines: by BM = each manager with all their branches, then branches with no BM;
+  // by branch = one line per branch A–Z (managers with no branch last).
+  const bmUnits = useMemo(() => {
+    const units: { m: ProfileRow | null; keys: (string | null)[] }[] = [];
+    if (bmSort === "bm") {
+      for (const m of managers) {
+        const keys = branchesOfManager.get(m.id) ?? [];
+        if (keys.length > 0) units.push({ m, keys });
+      }
+      for (const key of unmanagedKeys) units.push({ m: null, keys: [key] });
+      return units;
+    }
+    const lines: { m: ProfileRow | null; key: string }[] = [];
+    const noBranch: ProfileRow[] = [];
+    for (const m of managers) {
+      const keys = branchesOfManager.get(m.id) ?? [];
+      if (keys.length === 0) noBranch.push(m);
+      for (const key of keys) lines.push({ m, key });
+    }
+    for (const key of unmanagedKeys) lines.push({ m: null, key });
+    lines.sort((a, b) => labelOf(a.key).localeCompare(labelOf(b.key)) || (a.m ? nameOf(a.m) : "").localeCompare(b.m ? nameOf(b.m) : ""));
+    for (const l of lines) units.push({ m: l.m, keys: [l.key] });
+    void noBranch;
+    return units;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bmSort, managers, branchesOfManager, unmanagedKeys, branchLabel]);
+  // BMs / SBMs with no branch in the week on screen — not listed as lines, only named under the table.
+  const idleManagers = useMemo(() => managers.filter((m) => (branchesOfManager.get(m.id) ?? []).length === 0), [managers, branchesOfManager]);
+
   // ---- Trend ----
   const trendSpan = useMemo(() => {
     if (periods.length === 0) return null;
@@ -928,6 +1041,63 @@ export function BranchManagerCommissionTab() {
       setSavingAssign(null);
     }
   };
+  /**
+   * A branch's BM for the week on screen. scope "on" = from this week on, "week" = only this week,
+   * "before" = this week and every week before it. A change on a past week (or only this week)
+   * also pins the next week to what it had, so later weeks don't move.
+   */
+  const saveManagerWeek = async (key: string, to: string | null, scope: "on" | "week" | "before") => {
+    const branch = labelOf(key);
+    const start = periodStart;
+    const next = addDaysISO(start, 7);
+    const list = bmWeeks.get(key) ?? [];
+    const hasNext = list.some((w) => w.weekStart === next);
+    const prevNext = bmPickAt(key, next);
+    const nextV = prevNext ? prevNext.v : null;
+    const prev = bmPickAt(key, start)?.v ?? null;
+    const who = (id: string | null) => (id ? nameOf(people.find((x) => x.id === id) ?? ({ display_name: id } as ProfileRow)) : "Auto (profiles / Approval Chain)");
+    const by = displayName || "someone";
+    setSavingAssign(`branch:${key}`);
+    setError(null);
+    try {
+      const removed: string[] = [];
+      const saved: BranchManagerWeek[] = [];
+      if (scope === "before") {
+        for (const w of list) if (w.weekStart <= start && w.weekStart !== BM_WEEKS_EARLIEST) { await deleteBranchManagerWeek(key, w.weekStart); removed.push(w.weekStart); }
+        saved.push(await setBranchManagerWeek(branch, BM_WEEKS_EARLIEST, to, by));
+      } else {
+        saved.push(await setBranchManagerWeek(branch, start, to, by));
+      }
+      if ((scope !== "on" || start < weekBounds().start) && !hasNext) saved.push(await setBranchManagerWeek(branch, next, nextV, by));
+      setBmWeeks((m) => {
+        const out = new Map(m);
+        const kept = (out.get(key) ?? []).filter((w) => !removed.includes(w.weekStart) && !saved.some((x) => x.weekStart === w.weekStart));
+        out.set(key, [...kept, ...saved].sort((a, b) => a.weekStart.localeCompare(b.weekStart)));
+        return out;
+      });
+      void logActivity({
+        action: "branch_commission_manager_picked",
+        targetType: "branch_commission_branch_managers",
+        targetId: key,
+        targetLabel: branch,
+        details: { week: start, scope: scope === "on" ? "from this week on" : scope === "week" ? "only this week" : "this week and every week before", from: who(prev), to: who(to) },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (isBranchManagerWeeksMissing(message)) {
+        setBmWeeksMissing(true);
+        setError("Run migration 0489_branch_commission_branch_manager_weeks.sql in Supabase so a branch's BM can be picked per week.");
+      } else assignmentsError(err);
+    } finally {
+      setSavingAssign(null);
+    }
+  };
+  const openBmModal = (key: string, to?: string) => {
+    const cur = bmPickAt(key, periodStart)?.v ?? "";
+    setBmScope("on");
+    setBmModal({ key, to: to ?? cur });
+  };
+
   // From the week on screen on: a move made on a past week also pins the week after it to the
   // old branch (unless that week has its own pick), so only that week changes.
   const saveTechBranch = async (tech: ProfileRow, key: string, opts: { onlyThisWeek?: boolean } = {}) => {
@@ -1241,6 +1411,54 @@ export function BranchManagerCommissionTab() {
     </span>
   );
 
+  // "Change BM" under a branch in the BM table (one week at a time).
+  const changeBmLink = (key: string) =>
+    !combined && !bmWeeksMissing && !assignmentsMissing && !isPaid(key) ? (
+      <button type="button" onClick={() => openBmModal(key)} className="block text-[10px] text-sky-300 hover:text-sky-200 mt-0.5">Change BM</button>
+    ) : null;
+  const noBmRow = (key: string, ui: number) => {
+                  const r = branchResult.get(key);
+                  const bp = !combined ? branchPeriods.get(key) : undefined;
+                  const cb = combined ? combinedBranch(key) : null;
+                  return (
+                    <tr key={`nobm:${key}`} className={`border-b border-white/10 ${ui % 2 === 1 ? "bg-white/[0.02]" : ""}`}>
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <div className="text-xs italic text-amber-300/80">No branch manager</div>
+                      </td>
+                      <td className="px-4 py-2.5 text-xs whitespace-nowrap">
+                        {labelOf(key)}
+                        {changeBmLink(key)}
+                        {bp?.note && <div className="text-[10px] text-amber-200/80 mt-0.5 max-w-[14rem] whitespace-normal">{bp.note}</div>}
+                      </td>
+                      {hasNumbers(r) && r ? (
+                        <>
+                          <td className="px-4 py-2.5 text-right tabular-nums">{r.completionPct}%</td>
+                          <td className="px-4 py-2.5 text-right tabular-nums">{r.ltpPct}%</td>
+                          <td className="px-4 py-2.5 text-right tabular-nums">{r.completedTickets}</td>
+                          <td className="px-4 py-2.5">{combined ? null : tierBadge(r.tier, r.label)}</td>
+                        </>
+                      ) : (
+                        <>
+                          <td colSpan={2} className="px-4 py-2.5 text-xs text-muted-foreground/70">
+                            {(branchResult.get(key)?.counted ?? 0) === 0 ? "No counted technicians at this branch" : "Waiting for numbers"}
+                          </td>
+                          <td className="px-4 py-2.5" />
+                          <td className="px-4 py-2.5" />
+                        </>
+                      )}
+                      <td className="px-4 py-2.5 text-right text-[11px] text-muted-foreground whitespace-nowrap" title="No BM / SBM has this branch, so no commission is paid for it">No BM — not paid</td>
+                      <td className="px-4 py-2.5">{cb ? combinedYesNo(key, "flashTech", cb.flashTech) : yesNoSelect(key, "flashTech", bp?.flashTech)}</td>
+                      <td className="px-4 py-2.5">{cb ? combinedYesNo(key, "damages", cb.damages) : yesNoSelect(key, "damages", bp?.damages)}</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums">
+                        {cb
+                          ? cb.damageCount ?? (autoOf(key, "damageCount") ? <span title={autoOf(key, "damageCount")!.title}>{autoOf(key, "damageCount")!.count}{autoTag(autoOf(key, "damageCount")!.title)}</span> : "—")
+                          : branchNumberInput(key, "damageCount", bp?.damageCount, "—")}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-muted-foreground/60">—</td>
+                    </tr>
+                  );
+};
+
   return (
     <>
     {importOpen && (
@@ -1253,11 +1471,27 @@ export function BranchManagerCommissionTab() {
           branches: new Map([...branchLabel].filter(([k]) => !!k)),
           technicians: technicians.map((t) => ({ id: t.id, name: nameOf(t), branchKey: techBranchKey(t) })),
           managersOf: (key) => managers.filter((m) => (branchesOfManager.get(m.id) ?? []).includes(key)).map(nameOf),
+          bmPeople: people.filter(canBeBm).map((p) => ({ id: p.id, name: nameOf(p) })),
+          managerIdsAt: (key, start) => {
+            const v = bmPickAt(key, start)?.v;
+            if (v) return [v];
+            return allManagers.filter((m) => bmInWeek(m, start) && (autoBranchesOfManager.get(m.id) ?? []).includes(key)).map((m) => m.id);
+          },
+          nameOfId: (id) => { const x = people.find((q) => q.id === id); return x ? nameOf(x) : "someone"; },
         })}
+        bmRowAt={(key, week) => { const w = (bmWeeks.get(key) ?? []).find((x) => x.weekStart === week); return w ? { profileId: w.profileId } : undefined; }}
+        bmPickAt={bmPickAt}
         onImported={(first) => {
           refreshPeriods();
           if (first) showWeek(first.start, first.end);
           setReloadTick((n) => n + 1);
+          getBranchManagerWeeks()
+            .then((rows) => {
+              const map = new Map<string, BranchManagerWeek[]>();
+              for (const r of rows) map.set(r.branchKey, [...(map.get(r.branchKey) ?? []), r]);
+              setBmWeeks(map);
+            })
+            .catch(() => {});
         }}
       />
     )}
@@ -1453,7 +1687,7 @@ export function BranchManagerCommissionTab() {
         </div>
         <div className="rounded-lg border border-white/10 bg-white/[0.03] px-4 py-3">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Managers</div>
-          <div className="mt-1 text-2xl font-bold tabular-nums">{managers.length}</div>
+          <div className="mt-1 text-2xl font-bold tabular-nums">{managers.length - idleManagers.length}</div>
         </div>
         <div className="rounded-lg border border-white/10 bg-white/[0.03] px-4 py-3">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Technicians counted</div>
@@ -1465,7 +1699,7 @@ export function BranchManagerCommissionTab() {
       </div>
 
       {/* Condition legend */}
-      <div className="px-5 pb-4 flex flex-wrap gap-2">
+      <div className="px-5 pb-4 flex flex-wrap items-center gap-2">
         {TIER_RULES.map((r) => (
           <div key={r.tier} className="inline-flex items-center gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11px]">
             <span className={`h-2 w-2 rounded-full ${TIER_DOT_CLASSES[r.tier]}`} />
@@ -1474,6 +1708,21 @@ export function BranchManagerCommissionTab() {
             <span className="font-semibold text-foreground">{r.rate}</span>
           </div>
         ))}
+        <div className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          Sort
+          <div className="inline-flex rounded-md border border-white/10 bg-white/5 p-0.5">
+            {([["bm", "By BM"], ["branch", "By branch"]] as const).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => pickBmSort(k)}
+                className={`px-2.5 py-1 rounded ${bmSort === k ? "bg-sky-600 text-white font-semibold" : "hover:text-foreground"}`}
+              >
+                {label} A–Z
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       {/* Summary — one line per manager per branch */}
@@ -1495,15 +1744,16 @@ export function BranchManagerCommissionTab() {
             </tr>
           </thead>
           <tbody>
-            {managers.length === 0 ? (
+            {managers.length === 0 && unmanagedKeys.length === 0 ? (
               <tr><td colSpan={11} className="px-4 py-10 text-center text-muted-foreground text-sm">No one currently holds a Branch Manager-tier role.</td></tr>
             ) : (
-              managers.map((m, mi) => {
-                const keys = branchesOfManager.get(m.id) ?? [];
-                const lines = keys.length > 0 ? keys : [null];
+              bmUnits.map((u, mi) => {
+                if (!u.m) return noBmRow(u.keys[0]!, mi);
+                const m = u.m;
+                const lines = u.keys;
                 const band = mi % 2 === 1 ? "bg-white/[0.02]" : "";
                 return (
-                  <Fragment key={m.id}>
+                  <Fragment key={`${m.id}:${lines[0] ?? ""}`}>
                     {lines.map((key, i) => {
                       const r = key ? branchResult.get(key) : undefined;
                       const bp = key && !combined ? branchPeriods.get(key) : undefined;
@@ -1514,11 +1764,12 @@ export function BranchManagerCommissionTab() {
                           {i === 0 && (
                             <td className="px-4 py-2.5 align-top whitespace-nowrap" rowSpan={lines.length}>
                               <div className="font-semibold">{nameOf(m)}</div>
-                              <div className="text-[10px] text-muted-foreground mt-0.5">{roleOf(m)}</div>
+                              <div className="text-[10px] text-muted-foreground mt-0.5 flex items-center gap-1.5">{roleOf(m)}{deactivatedNote(m)}</div>
                             </td>
                           )}
                           <td className="px-4 py-2.5 text-xs whitespace-nowrap">
                             {key ? labelOf(key) : <span className="text-muted-foreground italic">No branch assigned</span>}
+                            {key && changeBmLink(key)}
                             {key && bp?.note && <div className="text-[10px] text-amber-200/80 mt-0.5 max-w-[14rem] whitespace-normal">{bp.note}</div>}
                           </td>
                           {key && hasNumbers(r) && r ? (
@@ -1619,8 +1870,15 @@ export function BranchManagerCommissionTab() {
                 );
               })
             )}
+            {idleManagers.length > 0 && (
+              <tr className="border-b border-white/10">
+                <td colSpan={11} className="px-4 py-2 text-[11px] text-muted-foreground">
+                  No branch this week (not listed): {idleManagers.map((m) => `${nameOf(m)}${m.is_active ? "" : " (deactivated)"}`).join(", ")}
+                </td>
+              </tr>
+            )}
           </tbody>
-          {managers.length > 0 && (
+          {(managers.length > 0 || unmanagedKeys.length > 0) && (
             <tfoot className="sticky bottom-0">
               <tr className="border-t border-white/10 bg-slate-900">
                 <td className="px-4 py-3 font-semibold" colSpan={6}>{combined ? `Total commission for ${tickedWeeks.length} weeks` : "Total commission for period"}</td>
@@ -1679,17 +1937,17 @@ export function BranchManagerCommissionTab() {
                           <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                             BM:
                             <select
-                              value={managers.some((m) => m.id === managerPicks.get(g.key)?.profileId) ? managerPicks.get(g.key)!.profileId : ""}
-                              onChange={(e) => void saveManagerPick(g.key, e.target.value)}
-                              disabled={!g.key || assignmentsMissing || savingAssign !== null || isPaid(g.key)}
+                              value={(() => { const v = bmPickAt(g.key, lastViewStart)?.v; return v && managers.some((m) => m.id === v) ? v : ""; })()}
+                              onChange={(e) => (bmWeeksMissing ? void saveManagerPick(g.key, e.target.value) : openBmModal(g.key, e.target.value))}
+                              disabled={!g.key || assignmentsMissing || savingAssign !== null || isPaid(g.key) || (combined && !bmWeeksMissing)}
                               title={g.key ? "Whose commission this branch counts toward (Branch Commission only — profiles and Approval Chain don't change)" : "Technicians with no branch can't be given a manager"}
                               className={`glass-input !w-auto text-[11px] py-0.5 px-1.5 rounded-md disabled:opacity-50 ${unmanaged ? "text-amber-300 border-amber-500/40" : "text-slate-200"}`}
                             >
                               <option value="">
                                 {autoManagerNamesOf(g.key).length > 0 ? `${autoManagerNamesOf(g.key).join(", ")} (from profiles / Approval Chain)` : "No manager — not counted in any commission"}
                               </option>
-                              {managers.map((m) => (
-                                <option key={m.id} value={m.id}>{nameOf(m)} — {roleOf(m)}</option>
+                              {(bmWeeksMissing ? managers : bmCandidates).map((m) => (
+                                <option key={m.id} value={m.id}>{nameOf(m)} — {roleOf(m)}{m.is_active ? "" : " (deactivated)"}</option>
                               ))}
                             </select>
                             {savingAssign === `branch:${g.key}` && <Loader2 className="h-3 w-3 animate-spin text-slate-400" />}
@@ -1800,6 +2058,62 @@ export function BranchManagerCommissionTab() {
         </table>
       </div>
     </div>
+
+    {bmModal && (() => {
+      const close = () => setBmModal(null);
+      const cur = bmPickAt(bmModal.key, periodStart)?.v ?? "";
+      const auto = autoManagerNamesOf(bmModal.key);
+      const same = (bmModal.to || "") === cur && bmScope !== "before";
+      const save = async () => {
+        await saveManagerWeek(bmModal.key, bmModal.to || null, bmScope);
+        close();
+      };
+      return createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={close}>
+          <div className="w-full max-w-md space-y-3 rounded-xl border border-white/10 bg-slate-900 p-4 shadow-2xl" onClick={(ev) => ev.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">BM for {labelOf(bmModal.key)}</h3>
+              <button type="button" onClick={close} className="text-slate-400 hover:text-white"><X className="h-4 w-4" /></button>
+            </div>
+            <p className="text-[11px] text-muted-foreground">Week of {periodStart}. Branch Commission only — profiles and Approval Chain don't change.</p>
+            <label className="block text-xs text-slate-300">
+              Branch manager
+              <select value={bmModal.to} onChange={(ev) => setBmModal({ ...bmModal, to: ev.target.value })} className="glass-input mt-1 w-full rounded-md px-2 py-1.5 text-sm">
+                <option value="">{auto.length > 0 ? `Auto — ${auto.join(", ")} (from profiles / Approval Chain)` : "Auto — no manager (not counted)"}</option>
+                {bmCandidates.map((m) => (
+                  <option key={m.id} value={m.id}>{nameOf(m)} — {roleOf(m)}{m.is_active ? "" : " (deactivated)"}</option>
+                ))}
+              </select>
+            </label>
+            <div className="space-y-1.5 text-xs">
+              <label className="flex items-start gap-2">
+                <input type="radio" checked={bmScope === "on"} onChange={() => setBmScope("on")} className="mt-0.5" />
+                <span className="font-semibold text-white">From this week on</span>
+              </label>
+              <label className="flex items-start gap-2">
+                <input type="radio" checked={bmScope === "week"} onChange={() => setBmScope("week")} className="mt-0.5" />
+                <span className="font-semibold text-white">Only this week</span>
+              </label>
+              <label className="flex items-start gap-2">
+                <input type="radio" checked={bmScope === "before"} onChange={() => setBmScope("before")} className="mt-0.5" />
+                <span>
+                  <span className="font-semibold text-white">This week and every week before it</span>
+                  <span className="text-muted-foreground"> — later weeks keep what they have</span>
+                </span>
+              </label>
+            </div>
+            {same && <p className="text-[11px] text-amber-300">That's already the BM this week.</p>}
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={close} className="btn text-sm px-3 py-1.5">Cancel</button>
+              <button type="button" disabled={same || savingAssign !== null} onClick={() => void save()} className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-40">
+                {savingAssign !== null && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Save
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      );
+    })()}
 
     {personModal && (() => {
       const isMove = personModal.mode === "move";
