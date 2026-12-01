@@ -1326,6 +1326,14 @@ const claimsMod: ModuleDef = {
       seed: () => ({}),
     },
     {
+      slug: "oow-monthly-report",
+      title: "OOW Monthly Report",
+      description: "Out-of-warranty payments by month — DX, labor, parts, mileage and tax — with each month's income by state, branch and payment method.",
+      custom: "oow-monthly-report" as any,
+      fields: [],
+      seed: () => ({}),
+    },
+    {
       slug: "pre-auth",
       title: "Pre-Auth",
       description: "ServicePower Call Auth (Request for Authorization) — fill in, save and track pre-auths for tickets in PT-Need PreAuthorization.",
