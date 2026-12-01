@@ -14,7 +14,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronDown, ChevronLeft, Clock, Loader2, Lock, LockOpen, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, Clock, Loader2, Lock, LockOpen, Pencil, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { useSmartBack } from "@/hooks/useSmartBack";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useAuth } from "@/lib/auth";
@@ -74,6 +74,14 @@ function scopeSummary(scope: ReopenScope, nameOf: (id: string) => string): strin
   return parts.join(" · ");
 }
 
+/**
+ * A history entry made while reopened. Includes "moved" with an end time:
+ * the database logs an edit that changes only the reason as "moved"
+ * (setting a cutoff clears the reopen, so a real move never has one).
+ */
+const isReopenEntry = (h: PayrollPeriodLockHistory) =>
+  h.action === "reopened" || h.action === "extended" || (h.action === "moved" && !!h.reopenedUntil);
+
 const sameScope = (a: ReopenScope, b: ReopenScope) => {
   const key = (s: ReopenScope) => JSON.stringify([[...s.areas].sort(), [...s.editors].sort(), [...s.employees].sort()]);
   return key(a) === key(b);
@@ -89,12 +97,42 @@ const sameScope = (a: ReopenScope, b: ReopenScope) => {
 function extensionMinutes(history: PayrollPeriodLockHistory[]): Map<string, number> {
   const out = new Map<string, number>();
   history.forEach((h, i) => {
-    if ((h.action !== "reopened" && h.action !== "extended") || !h.reopenedUntil) return;
+    if (!isReopenEntry(h) || !h.reopenedUntil) return;
     const prev = history.slice(i + 1).find((p) => p.periodStart === h.periodStart && p.periodEnd === h.periodEnd);
-    if (!prev || (prev.action !== "reopened" && prev.action !== "extended") || !prev.reopenedUntil) return;
+    if (!prev || !isReopenEntry(prev) || !prev.reopenedUntil) return;
     const added = Math.round((Date.parse(h.reopenedUntil) - Date.parse(prev.reopenedUntil)) / 60_000);
     if (added <= 0) return;
     if (h.action === "extended" || ((h.reason ?? "") === (prev.reason ?? "") && sameScope(h.scope, prev.scope))) out.set(h.id, added);
+  });
+  return out;
+}
+
+/**
+ * History entry id → what an edit of a running reopen changed, e.g.
+ * "Areas: Paystubs → Paystubs, Taxes · Editors: Luida → Luida, Shin Seo".
+ * An edit is a reopen of the same period made while the one before it was
+ * still running (a new reopen can only be made once it's locked again).
+ * Extensions are left to extensionMinutes. `history` is newest first.
+ */
+function reopenEdits(history: PayrollPeriodLockHistory[], nameOf: (id: string) => string, extensions: Map<string, number>): Map<string, string> {
+  const out = new Map<string, string>();
+  const list = (ids: string[], all: string, label: (id: string) => string) => (ids.length ? ids.map(label).join(", ") : all);
+  history.forEach((h, i) => {
+    if (!isReopenEntry(h) || !h.reopenedUntil || extensions.has(h.id)) return;
+    const prev = history.slice(i + 1).find((p) => p.periodStart === h.periodStart && p.periodEnd === h.periodEnd);
+    if (!prev || !isReopenEntry(prev) || !prev.reopenedUntil) return;
+    if (Date.parse(prev.reopenedUntil) <= Date.parse(h.at)) return;
+    const parts: string[] = [];
+    const diff = (label: string, a: string[], b: string[], all: string, name: (id: string) => string) => {
+      const before = list(a, all, name), after = list(b, all, name);
+      if (JSON.stringify([...a].sort()) !== JSON.stringify([...b].sort())) parts.push(`${label}: ${before} → ${after}`);
+    };
+    diff("Areas", prev.scope.areas, h.scope.areas, "All areas", payrollLockAreaLabel);
+    diff("Editors", prev.scope.editors, h.scope.editors, "anyone", nameOf);
+    diff("For", prev.scope.employees, h.scope.employees, "all employees", nameOf);
+    if ((prev.reason ?? "") !== (h.reason ?? "")) parts.push("reason changed");
+    if (prev.reopenedUntil !== h.reopenedUntil) parts.push(`end moved from ${formatCentral(prev.reopenedUntil)}`);
+    if (parts.length) out.set(h.id, parts.join(" · "));
   });
   return out;
 }
@@ -176,6 +214,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
     return all.sort((a, b) => b.start.localeCompare(a.start));
   }, [locks]);
   const extensions = useMemo(() => extensionMinutes(history), [history]);
+  const edits = useMemo(() => reopenEdits(history, nameOf, extensions), [history, nameOf, extensions]);
   const lockFor = (p: PayPeriod) => locks.find((l) => l.periodStart === p.start && l.periodEnd === p.end) ?? null;
 
   const run = async (fn: () => Promise<void>) => {
@@ -246,13 +285,16 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
           ) : (
             <ul className="divide-y divide-white/5 text-xs">
               {history.map((h) => {
-                const isReopen = h.action === "reopened" || h.action === "extended";
+                const isReopen = isReopenEntry(h);
                 const scope = isReopen ? scopeSummary(h.scope, nameOf) : "";
                 const added = extensions.get(h.id);
+                const edit = edits.get(h.id);
                 return (
                   <li key={h.id} className="py-2 flex flex-wrap gap-x-3 gap-y-0.5">
                     {added ? (
                       <span className="font-semibold text-sky-300">Extended +{fmtMinutes(added)}</span>
+                    ) : edit ? (
+                      <span className="font-semibold text-violet-300" title={edit}>Reopen changed</span>
                     ) : (
                       <span className="font-semibold text-slate-200">{ACTION_LABEL[h.action]}</span>
                     )}
@@ -265,6 +307,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
                     <span className="ml-auto text-muted-foreground">
                       {h.byName || "Unknown"} · {new Date(h.at).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}
                     </span>
+                    {edit && <span className="basis-full text-violet-200/90">Changed — {edit}</span>}
                   </li>
                 );
               })}
@@ -311,6 +354,29 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
   const [busy, setBusy] = useState(false);
   useEffect(() => { setCutoff(lock ? isoToCentralLocal(lock.lockAt) : ""); }, [lock?.lockAt]);
   const resetExtend = () => { setExtending(false); setExtHours(""); setExtMins(""); };
+  // Edit = the Reopen form, filled with the running reopen, saved over it.
+  const editingRunning = reopening && state.kind === "reopened";
+  const startEdit = () => {
+    if (state.kind !== "reopened") return;
+    resetExtend();
+    setUntil(isoToCentralLocal(state.until));
+    setReason(state.reason ?? "");
+    setAreas(new Set(state.scope.areas));
+    setEditors([...state.scope.editors]);
+    setEmployees([...state.scope.employees]);
+    setReopening(true);
+  };
+  const sortedKey = (xs: readonly string[]) => JSON.stringify([...xs].sort());
+  // The time box shows minutes only — an untouched end time keeps its exact stored value.
+  const untilKept = editingRunning && until === isoToCentralLocal(state.until);
+  const untilToSave = () => (untilKept && state.kind === "reopened" ? state.until : centralLocalToISO(until));
+  const editUnchanged =
+    untilKept &&
+    state.kind === "reopened" &&
+    reason.trim() === (state.reason ?? "").trim() &&
+    sortedKey([...areas]) === sortedKey(state.scope.areas) &&
+    sortedKey(editors) === sortedKey(state.scope.editors) &&
+    sortedKey(employees) === sortedKey(state.scope.employees);
   // Whole hours / minutes only; blank = 0.
   const toInt = (v: string) => (/^\d+$/.test(v.trim()) ? Number(v.trim()) : v.trim() === "" ? 0 : NaN);
   const extMinutes = toInt(extHours) * 60 + toInt(extMins);
@@ -386,7 +452,16 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
               )}
               {state.kind === "reopened" && (
                 <>
-                  <button type="button" disabled={busy} onClick={() => setExtending((v) => !v)} title="Add time to this reopen — same reason, areas and people" className="btn text-xs px-2.5 py-1 flex items-center gap-1 disabled:opacity-50">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => (editingRunning ? resetReopen() : startEdit())}
+                    title="Change who can edit, whose payroll, the areas, reason or end time — without locking it in between"
+                    className="btn text-xs px-2.5 py-1 flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Pencil className="h-3.5 w-3.5" /> Edit
+                  </button>
+                  <button type="button" disabled={busy} onClick={() => { resetReopen(); setExtending((v) => !v); }} title="Add time to this reopen — same reason, areas and people" className="btn text-xs px-2.5 py-1 flex items-center gap-1 disabled:opacity-50">
                     <Clock className="h-3.5 w-3.5" /> Extend
                   </button>
                   <button type="button" disabled={busy} onClick={() => void act(() => onRelock(lock.id))} className="btn text-xs px-2.5 py-1 flex items-center gap-1 disabled:opacity-50">
@@ -480,9 +555,12 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
           </td>
         </tr>
       )}
-      {reopening && lock && state.kind === "locked" && (
+      {reopening && lock && (state.kind === "locked" || state.kind === "reopened") && (
         <tr className="border-b border-white/5 bg-white/[0.02]">
           <td colSpan={4} className="px-4 py-3 space-y-3">
+            {editingRunning && (
+              <p className="text-[11px] text-violet-200/90">Editing the running reopen — it stays open while you change it. Saving replaces its end time, reason, areas and people.</p>
+            )}
             <div className="flex flex-wrap items-end gap-3">
               <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
                 Reopen until (CT)
@@ -532,14 +610,14 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={busy || !until || !reason.trim() || Date.parse(centralLocalToISO(until || "1970-01-01T00:00")) <= now.getTime()}
+                disabled={busy || !until || !reason.trim() || editUnchanged || Date.parse(centralLocalToISO(until || "1970-01-01T00:00")) <= now.getTime()}
                 onClick={() => void act(async () => {
-                  await onReopen(lock.id, centralLocalToISO(until), reason, { areas: [...areas], editors, employees });
+                  await onReopen(lock.id, untilToSave(), reason, { areas: [...areas], editors, employees });
                   resetReopen();
                 })}
                 className="btn text-xs px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
               >
-                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Reopen"}
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : editingRunning ? "Save changes" : "Reopen"}
               </button>
               <button type="button" onClick={resetReopen} className="btn text-xs px-3 py-1.5">Cancel</button>
               <span className="text-[11px] text-muted-foreground">
