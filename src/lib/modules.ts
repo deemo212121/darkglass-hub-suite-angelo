@@ -2465,6 +2465,17 @@ const serverStatusMod: ModuleDef = {
       count: 0,
       seed: () => ({}),
     },
+    {
+      // What went wrong on people's screens (ScreenErrorsPage, migration
+      // 0488), recorded quietly by src/lib/clientErrors.ts.
+      slug: "screen-errors",
+      title: "Screen Errors",
+      description: "What went wrong on people's screens — page crashes, saves or loads that were refused, red error messages — with who, which page and when. Send one to Errors & Improvements to fix.",
+      custom: "screen-errors" as any,
+      fields: [],
+      count: 0,
+      seed: () => ({}),
+    },
   ],
 };
 

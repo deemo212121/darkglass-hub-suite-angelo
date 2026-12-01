@@ -97,8 +97,8 @@ export function TruckStockBranchDeleteModal({
   const hasRows = (p: BranchDeletePreview) => p.stockRows.length > 0 || (mode === "all" && (p.usedRows.length > 0 || p.missingRows.length > 0));
   const toDelete = (previews ?? []).filter(hasRows);
   const totals = toDelete.reduce(
-    (t, p) => ({ parts: t.parts + p.stockRows.length, units: t.units + p.units, used: t.used + p.usedRows.length, missing: t.missing + p.missingRows.length }),
-    { parts: 0, units: 0, used: 0, missing: 0 },
+    (t, p) => ({ parts: t.parts + p.stockRows.length, units: t.units + p.units, used: t.used + p.usedRows.length, missing: t.missing + p.missingRows.length, ebay: t.ebay + p.ebayKeptUnits }),
+    { parts: 0, units: 0, used: 0, missing: 0, ebay: 0 },
   );
   // One branch: type its name. Several: type "delete N branches".
   const confirmText = toDelete.length === 1 ? toDelete[0].branch : `delete ${toDelete.length} branches`;
@@ -135,7 +135,7 @@ export function TruckStockBranchDeleteModal({
           action: "truck_stock_branch_deleted",
           targetType: "truck_stock",
           targetLabel: `${p.branch} — ${plural(p.stockRows.length, "part")}, ${plural(p.units, "unit")}${mode === "all" ? `, ${p.usedRows.length} used, ${p.missingRows.length} missing` : ""} (${mode === "all" ? "everything" : "stock only"})`,
-          details: { branch: p.branch, mode, parts: p.stockRows.length, units: p.units, used: mode === "all" ? p.usedRows.length : 0, missing: mode === "all" ? p.missingRows.length : 0, warnings: p.warnings },
+          details: { branch: p.branch, mode, parts: p.stockRows.length, units: p.units, used: mode === "all" ? p.usedRows.length : 0, missing: mode === "all" ? p.missingRows.length : 0, keptForEbay: p.ebayKeptUnits, warnings: p.warnings },
         });
         void notifyBranchStockReset({ actorName, branch: p.branch, parts: p.stockRows.length });
       }
@@ -186,7 +186,14 @@ export function TruckStockBranchDeleteModal({
     setError(null);
     try {
       const on = new Date(rec.deletedAt).toLocaleDateString("en-CA");
-      await downloadTruckStockBackup({ stock: rec.stockRows, used: rec.usedRows, missing: rec.missingRows }, [rec.branch], `truck_stock_deleted_${on}`);
+      // A row kept for eBay (_ebay_kept units stayed in stock): only the units removed; all kept = not removed.
+      const stock = rec.stockRows.flatMap((r) => {
+        const kept = Math.max(0, Number(r._ebay_kept) || 0);
+        if (!kept) return [r];
+        const removed = Math.max(0, (Number(r.quantity) || 0) - kept);
+        return removed > 0 ? [{ ...r, quantity: removed }] : [];
+      });
+      await downloadTruckStockBackup({ stock, used: rec.usedRows, missing: rec.missingRows }, [rec.branch], `truck_stock_deleted_${on}`);
     } catch (err) {
       setError(`The download didn't work: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -330,6 +337,11 @@ export function TruckStockBranchDeleteModal({
                     Will be deleted: <span className="text-white">{plural(totals.parts, "part")}</span> ({plural(totals.units, "unit")})
                     {mode === "all" && <span className="text-rose-200"> + {totals.used} used, {totals.missing} missing</span>}
                   </p>
+                  {totals.ebay > 0 && (
+                    <p className="text-xs text-sky-200">
+                      {plural(totals.ebay, "unit")} still Listed on eBay stay in stock, so the listings keep their part and sales still come off it.
+                    </p>
+                  )}
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs">
                       <thead>
@@ -337,6 +349,7 @@ export function TruckStockBranchDeleteModal({
                           <th className="px-2 py-1">Branch</th>
                           <th className="px-2 py-1 text-right">Parts</th>
                           <th className="px-2 py-1 text-right">Units</th>
+                          <th className="px-2 py-1 text-right">Kept for eBay</th>
                           <th className={`px-2 py-1 text-right ${mode === "all" ? "" : "text-slate-600 line-through"}`}>Used</th>
                           <th className={`px-2 py-1 text-right ${mode === "all" ? "" : "text-slate-600 line-through"}`}>Missing</th>
                           <th className="px-2 py-1">Still connected</th>
@@ -348,6 +361,7 @@ export function TruckStockBranchDeleteModal({
                             <td className="px-2 py-1.5 font-semibold text-white">{p.branch}{!hasRows(p) && <div className="text-[10px] font-normal text-slate-500">nothing to delete</div>}</td>
                             <td className="px-2 py-1.5 text-right tabular-nums">{p.stockRows.length}</td>
                             <td className="px-2 py-1.5 text-right tabular-nums">{p.units}</td>
+                            <td className={`px-2 py-1.5 text-right tabular-nums ${p.ebayKeptUnits ? "text-sky-200" : "text-slate-600"}`}>{p.ebayKeptUnits}</td>
                             <td className={`px-2 py-1.5 text-right tabular-nums ${mode === "all" ? "" : "text-slate-600"}`}>{p.usedRows.length}</td>
                             <td className={`px-2 py-1.5 text-right tabular-nums ${mode === "all" ? "" : "text-slate-600"}`}>{p.missingRows.length}</td>
                             <td className="px-2 py-1.5">

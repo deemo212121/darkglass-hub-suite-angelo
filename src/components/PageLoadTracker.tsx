@@ -10,6 +10,7 @@ import { Gauge, X } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { isAdminOrAboveHolder } from "@/lib/roleLabels";
 import { installPageLoadTracking, markPageShown, setPageSpeedUser, subscribePageSpeed, type PageSpeedEvent } from "@/lib/pageLoadTimings";
+import { installClientErrorCapture, setClientErrorUser } from "@/lib/clientErrors";
 
 const BADGE_KEY = "ahs:page-speed-badge";
 const BADGE_EVENT = "ahs:page-speed-badge";
@@ -78,12 +79,15 @@ export function PageShownMarker() {
 
 export function PageLoadTracker() {
   const router = useRouter();
-  const { uid, role, realRole, extraRoles } = useAuth();
+  const { uid, role, realRole, extraRoles, displayName } = useAuth();
   const badgeOn = usePageSpeedBadgeOn();
   const canSeeBadge = isAdminOrAboveHolder(realRole ?? role, extraRoles);
 
   useEffect(() => installPageLoadTracking(router), [router]);
   useEffect(() => setPageSpeedUser(uid ?? null), [uid]);
+  // Screen Errors (AHS Server Status): what goes wrong on people's screens.
+  useEffect(() => installClientErrorCapture(), []);
+  useEffect(() => setClientErrorUser(displayName ?? null, !!uid), [uid, displayName]);
 
   if (!canSeeBadge || !badgeOn) return null;
   return <PageSpeedBadge />;

@@ -12,6 +12,7 @@ import { useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, FileSpreadsheet, Loader2, X } from "lucide-react";
 import { matchTechnician, parseMileageSheet, type MileageSheetParse } from "@/lib/dailyMileageImport";
 import { deleteTrips, getTechDailyMileage, insertTrips, isTripColumnsMissing, type TechMileageTrip } from "@/lib/supabase/techDailyMileage";
+import { diffEntries, readRows, trySaveBulkChange } from "@/lib/supabase/bulkChangeHistory";
 
 export interface ImportTechnician {
   id: string;
@@ -41,6 +42,7 @@ function sameTrips(old: TechMileageTrip[], file: { miles: number; excludedMiles?
 export function DailyMileageImportModal({
   technicians,
   monthHint,
+  actorName,
   onClose,
   onSaved,
 }: {
@@ -48,6 +50,8 @@ export function DailyMileageImportModal({
   technicians: ImportTechnician[];
   /** "2026-11" — the year for dates written without one, and the month for bare day numbers. */
   monthHint: string;
+  /** Who is importing — kept in History. */
+  actorName: string;
   onClose: () => void;
   onSaved: (saved: number) => void;
 }) {
@@ -166,9 +170,21 @@ export function DailyMileageImportModal({
           toInsert.push({ ...fields, profileId: d.profileId, workDate: date });
         }
       }
+      // History (migration 0487): a copy of the trips this swaps out, so the import can be Reverted.
+      const before = await readRows("tech_daily_mileage", toDelete).catch(() => null);
       // New trips first, so a failure never leaves a day emptied.
-      await insertTrips(toInsert);
+      const inserted = await insertTrips(toInsert);
       await deleteTrips(toDelete);
+      if (before && (inserted.length || toDelete.length)) {
+        const after = await readRows("tech_daily_mileage", inserted.map((t) => t.id)).catch(() => new Map());
+        await trySaveBulkChange({
+          module: "daily-mileage",
+          action: "import",
+          label: `Import ${file?.name ?? "file"}${sheetName ? ` · ${sheetName}` : ""} (${inserted.length} added${toDelete.length ? `, ${toDelete.length} replaced` : ""})`,
+          entries: diffEntries("tech_daily_mileage", before, after),
+          byName: actorName,
+        });
+      }
       onSaved(toInsert.length);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

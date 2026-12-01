@@ -13,7 +13,7 @@
  * → Attendance Status. Unlike that page it asks every time, not once per tab.
  */
 import { useMemo, useState } from "react";
-import { ArrowLeft, ArrowRight, Copy, Upload, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, Copy, Upload, X } from "lucide-react";
 import type { NewTruckStockMissing, TruckStockRow, TruckStockUsedRow } from "@/lib/supabase/truckStock";
 import {
   planTruckStockImport,
@@ -54,6 +54,7 @@ export function TruckStockImportModal({
   existing,
   existingUsed,
   branchOptions,
+  onEbayByRow,
   onApply,
   onClose,
 }: {
@@ -63,6 +64,8 @@ export function TruckStockImportModal({
   /** null when the Used list can't be read (migration 0422 not run yet). */
   existingUsed: TruckStockUsedRow[] | null;
   branchOptions: string[];
+  /** Units Listed on eBay per existing row (row id → units) — to warn before a count drops below them. */
+  onEbayByRow?: Map<string, number>;
   onApply: (save: ImportSave, onProgress: (done: number, total: number) => void) => Promise<void>;
   onClose: () => void;
 }) {
@@ -110,6 +113,14 @@ export function TruckStockImportModal({
     .sort((a, b) => b[1] - a[1]);
   const notParts = parsed.skipped["Not a part number"] ?? 0;
   const allOn = selected.length === plan.changes.length;
+  // Rows the file would leave with fewer units than are Listed on eBay (or remove outright).
+  const ebayShort = selected.flatMap((c) => {
+    const listed = c.before ? onEbayByRow?.get(c.before.id) ?? 0 : 0;
+    if (listed <= 0) return [];
+    if (c.kind === "remove") return [{ c, listed, now: 0 }];
+    if (c.after.status === "ebay" || c.after.quantity >= listed) return [];
+    return [{ c, listed, now: c.after.quantity }];
+  });
   const sameCount = dups.filter((d) => !separate.has(d.key)).length;
   const waitingForBranch = needsBranch && !fallbackBranch;
 
@@ -122,6 +133,13 @@ export function TruckStockImportModal({
     });
 
   const handleImport = () => {
+    if (
+      ebayShort.length > 0 &&
+      !confirm(`${plural(ebayShort.length, "part")} would end up with fewer units than are Listed on eBay (see the warning). Their listings stay, but the stock count will be short.
+
+Import anyway?`)
+    )
+      return;
     const removing = count("remove", selected);
     if (
       mode === "clear" &&
@@ -547,6 +565,30 @@ export function TruckStockImportModal({
             </>
           )}
 
+          {!showDuplicates && ebayShort.length > 0 ? (
+            <div className="space-y-1.5 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-100">
+              <p className="flex items-start gap-1.5 font-semibold">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                {plural(ebayShort.length, "part")} would have fewer units than are Listed on eBay
+              </p>
+              <ul className="space-y-0.5 pl-5 text-xs">
+                {ebayShort.slice(0, 8).map(({ c, listed, now }) => (
+                  <li key={changeKey(c)}>
+                    {c.before?.branch ?? c.after.branch} · <span className="font-mono">{c.before?.partNo ?? c.after.partNo}</span>: {listed} on eBay, {c.kind === "remove" ? "would be removed" : `file says ${now}`}
+                  </li>
+                ))}
+                {ebayShort.length > 8 ? <li>+{ebayShort.length - 8} more</li> : null}
+              </ul>
+              <p className="text-xs text-amber-200/80">If the file's count left out the units set aside for eBay, add them back to its quantity or mark those rows EBAY. Or leave these parts out of this import:</p>
+              <button
+                type="button"
+                onClick={() => setExcluded((prev) => { const next = new Set(prev); for (const { c } of ebayShort) next.add(changeKey(c)); return next; })}
+                className="rounded border border-amber-400/40 px-2 py-1 text-xs font-semibold hover:bg-amber-500/20"
+              >
+                Leave these {ebayShort.length} out
+              </button>
+            </div>
+          ) : null}
           {error ? <div className="rounded border border-rose-500/40 bg-rose-500/10 p-2 text-rose-200">{error}</div> : null}
         </div>
 
