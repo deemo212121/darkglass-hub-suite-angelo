@@ -25,7 +25,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useSmartBack } from "@/hooks/useSmartBack";
-import { AlertTriangle, ChevronLeft, ChevronRight, ChevronLeft as ChevronLeftNav, Loader2, Phone, Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, ChevronLeft as ChevronLeftNav, Loader2, Phone, Plus, Search, Trash2, X } from "lucide-react";
+import { toast } from "sonner";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useAuth } from "@/lib/auth";
 import { isCsrManagerRole } from "@/lib/roleLabels";
@@ -46,6 +47,11 @@ import { getServerNow } from "@/lib/serverTime";
 interface Props { mod: ModuleDef; sub: SubModuleDef; }
 
 const phoneKey = (phone: string) => normalizeGhPhone(phone) || phone.trim().toLowerCase();
+const timeOf = (iso: string) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+};
+const ordinal = (n: number) => (n === 2 ? "2nd" : n === 3 ? "3rd" : `${n}th`);
 
 /**
  * "Today" (Central) from the server's clock, not the computer's. Some CSR
@@ -77,7 +83,7 @@ function useServerToday(): { ready: boolean; today: () => string } {
 }
 
 
-function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef; profileId: string }) {
+function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; sub: SubModuleDef; profileId: string; embedded?: boolean }) {
   const navigate = useNavigate();
   const goBack = useSmartBack(() => navigate({ to: "/m/$module", params: { module: mod.slug } }));
   const clock = useServerToday();
@@ -115,6 +121,22 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
     return m;
   }, [entries]);
   const typedIsDuplicate = phone.trim() !== "" && (keyCounts.get(phoneKey(phone)) ?? 0) > 0;
+  const typedEarlier = useMemo(
+    () => (typedIsDuplicate ? entries.filter((e) => phoneKey(e.phoneNumber) === phoneKey(phone)) : []),
+    [typedIsDuplicate, entries, phone]
+  );
+  // Which call this entry is for its number today (1 = first, 2 = 2nd …), by list order.
+  const callNo = useMemo(() => {
+    const seen = new Map<string, number>();
+    const m = new Map<string, number>();
+    for (const e of entries) {
+      const k = phoneKey(e.phoneNumber);
+      const n = (seen.get(k) ?? 0) + 1;
+      seen.set(k, n);
+      m.set(e.id, n);
+    }
+    return m;
+  }, [entries]);
 
   const handleAdd = async () => {
     const trimmed = phone.trim();
@@ -127,6 +149,7 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
       const created = await addGhTrackerEntry(profileId, entryDate, trimmed, note.trim() || null);
       if (entryDate === today) setEntries((prev) => [...prev, created]);
       else void load();
+      if (typedIsDuplicate) toast.warning(`Added — you already logged ${trimmed} today, so it shows as a repeat (call back).`);
       setPhone("");
       setNote("");
     } catch (err) {
@@ -171,12 +194,14 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
   };
 
   return (
-    <main className="max-w-160 mx-auto px-4 py-6">
-      <div className="flex items-center gap-3 mb-1">
-        <button type="button" onClick={goBack} className="btn"><ChevronLeft className="h-4 w-4" /></button>
-        <h1 className="text-xl font-bold">GH Tracker</h1>
-      </div>
-      <p className="text-sm text-muted-foreground mb-5 ml-[52px]">
+    <main className={embedded ? "max-w-160 mx-auto" :"max-w-160 mx-auto px-4 py-6"}>
+      {!embedded && (
+        <div className="flex items-center gap-3 mb-1">
+          <button type="button" onClick={goBack} className="btn"><ChevronLeft className="h-4 w-4" /></button>
+          <h1 className="text-xl font-bold">GH Tracker</h1>
+        </div>
+      )}
+      <p className={`text-sm text-muted-foreground mb-5 ${embedded ? "" : "ml-[52px]"}`}>
         Log the numbers you've called or attempted to reach today ({today}). Your GH count on the Daily Report is however many you log here.
       </p>
 
@@ -192,7 +217,7 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
             onChange={(e) => setPhone(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") void handleAdd(); }}
             placeholder="Phone number"
-            className={`glass-input flex-1 ${typedIsDuplicate ? "border-amber-500/60" : ""}`}
+            className={`glass-input flex-1 ${typedIsDuplicate ? "border-amber-500 ring-1 ring-amber-500/60" : ""}`}
           />
           <input
             type="text"
@@ -208,13 +233,23 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
             onClick={() => void handleAdd()}
             className="btn btn-primary inline-flex items-center justify-center gap-1.5 disabled:opacity-50 px-4"
           >
-            {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} Add
+            {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} {typedIsDuplicate ? "Add call back" : "Add"}
           </button>
         </div>
         {typedIsDuplicate && (
-          <p className="mt-2 text-xs text-amber-400 inline-flex items-center gap-1">
-            <AlertTriangle className="h-3.5 w-3.5" /> Already logged today — it will be flagged as a duplicate.
-          </p>
+          <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-200 flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-400" />
+            <div>
+              <div className="font-semibold">
+                You already logged this number today{" "}
+                {typedEarlier.length === 1 ? "" : `(${typedEarlier.length} times) `}
+                at {typedEarlier.map((e) => timeOf(e.createdAt)).filter(Boolean).join(", ")}.
+              </div>
+              <div className="text-xs text-amber-200/80">
+                If this is a call back, add it — it shows as a repeat and your manager sees it flagged. If not, clear the box.
+              </div>
+            </div>
+          </div>
         )}
       </div>
 
@@ -224,8 +259,8 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
           <span className="text-xs text-muted-foreground">
             {entries.length} logged
             {entries.length > keyCounts.size && (
-              <span className="text-red-400 ml-1">
-                ({entries.length - keyCounts.size} duplicate{entries.length - keyCounts.size === 1 ? "" : "s"})
+              <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-400">
+                {entries.length - keyCounts.size} repeat{entries.length - keyCounts.size === 1 ? "" : "s"}
               </span>
             )}
           </span>
@@ -237,7 +272,7 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
         ) : (
           <ul className="divide-y divide-white/5">
             {entries.map((e) => (
-              <li key={e.id} className="px-4 py-2.5 flex items-center gap-3">
+              <li key={e.id} className={`px-4 py-2.5 flex items-center gap-3 ${(keyCounts.get(phoneKey(e.phoneNumber)) ?? 0) > 1 ? "bg-amber-500/5" : ""}`}>
                 <Phone className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                 {editingId === e.id ? (
                   <>
@@ -251,8 +286,17 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
                     <span className="flex-1 text-sm">
                       {e.phoneNumber}
                       {(keyCounts.get(phoneKey(e.phoneNumber)) ?? 0) > 1 && (
-                        <span className="ml-2 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-red-400">Duplicate</span>
+                        (callNo.get(e.id) ?? 1) > 1 ? (
+                          <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-400" title="Same number logged earlier today">
+                            Repeat · {ordinal(callNo.get(e.id) ?? 2)} call
+                          </span>
+                        ) : (
+                          <span className="ml-2 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground" title="This number was logged again later today">
+                            Logged {keyCounts.get(phoneKey(e.phoneNumber))}×
+                          </span>
+                        )
                       )}
+                      <span className="ml-2 text-[11px] text-muted-foreground/70">{timeOf(e.createdAt)}</span>
                       {e.note && <span className="text-muted-foreground ml-2 text-xs">— {e.note}</span>}
                     </span>
                     <button type="button" onClick={() => startEdit(e)} className="text-xs text-blue-400 hover:text-blue-300">Edit</button>
@@ -270,7 +314,16 @@ function AgentView({ mod, sub, profileId }: { mod: ModuleDef; sub: SubModuleDef;
   );
 }
 
-function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
+function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub: SubModuleDef; myProfileId: string | null; resolving: boolean }) {
+  // "all" = every CSR's numbers (monitoring); "mine" = the manager logs their own numbers, same as a CSR.
+  const [tab, setTab] = useState<"all" | "mine">(() => {
+    try { return sessionStorage.getItem("gh-tracker:tab") === "mine" ? "mine" : "all"; } catch { return "all"; }
+  });
+  const pickTab = (t: "all" | "mine") => {
+    setTab(t);
+    try { sessionStorage.setItem("gh-tracker:tab", t); } catch { /* ignore */ }
+    if (t === "all") void load();
+  };
   const navigate = useNavigate();
   const goBack = useSmartBack(() => navigate({ to: "/m/$module", params: { module: mod.slug } }));
   const clock = useServerToday();
@@ -283,6 +336,7 @@ function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
   const [entries, setEntries] = useState<CsrGhTrackerEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -323,7 +377,25 @@ function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [entries, profileById]);
 
-  const maxRows = columns.reduce((m, c) => Math.max(m, c.rows.length), 0);
+  // Search: a number (3+ digits, any format), a note word, or a CSR's name.
+  const q = search.trim().toLowerCase();
+  const qDigits = q.replace(/\D/g, "");
+  const shownColumns = useMemo(() => {
+    if (!q) return columns;
+    return columns
+      .map((c) => {
+        if (c.name.toLowerCase().includes(q)) return c;
+        const rows = c.rows.filter((r) =>
+          (qDigits.length >= 3 && phoneKey(r.phoneNumber).includes(qDigits)) ||
+          r.phoneNumber.toLowerCase().includes(q) ||
+          (r.note ?? "").toLowerCase().includes(q)
+        );
+        return { ...c, rows };
+      })
+      .filter((c) => c.rows.length > 0);
+  }, [columns, q, qDigits]);
+  const matchCount = shownColumns.reduce((n, c) => n + c.rows.length, 0);
+  const maxRows = shownColumns.reduce((m, c) => Math.max(m, c.rows.length), 0);
 
   // Duplicate detection for the day: per CSR (same number logged twice by
   // one person) and across CSRs (same number logged by several people).
@@ -348,7 +420,7 @@ function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
       <div className="flex flex-wrap items-center gap-3 mb-1">
         <button type="button" onClick={goBack} className="btn"><ChevronLeft className="h-4 w-4" /></button>
         <h1 className="text-xl font-bold">GH Tracker</h1>
-        <div className="ml-auto flex items-center gap-2">
+        {tab === "all" && <div className="ml-auto flex items-center gap-2">
           <button type="button" onClick={() => { setDatePicked(true); setDate((d) => addDaysISO(d, -1)); }} className="btn" title="Previous day">
             <ChevronLeftNav className="h-4 w-4" />
           </button>
@@ -357,9 +429,9 @@ function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
             <ChevronRight className="h-4 w-4" />
           </button>
           <button type="button" onClick={() => setDate(clock.today())} className="btn text-sm">Today</button>
-        </div>
+        </div>}
       </div>
-      <div className="mb-3 ml-[52px] flex flex-wrap items-center gap-3 text-xs">
+      {tab === "all" && <div className="mb-3 ml-[52px] flex flex-wrap items-center gap-3 text-xs">
         <span className="text-sm text-muted-foreground">Every CSR&apos;s logged numbers for {date}, read-only here.</span>
       {!loading && (dupes.repeatEntries > 0 || dupes.sharedNumbers > 0) && (
         <>
@@ -376,8 +448,56 @@ function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
           )}
         </>
       )}
+      </div>}
+
+      <div className="mb-3 mt-3 flex flex-wrap items-center gap-3">
+        <div className="inline-flex rounded-md border border-white/10 bg-white/5 p-0.5 text-sm">
+          {([["all", "All CSRs"], ["mine", "My Numbers"]] as const).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => pickTab(k)}
+              className={`px-3 py-1 rounded ${tab === k ? "bg-blue-600 text-white font-semibold" : "text-muted-foreground hover:text-foreground"}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {tab === "all" && (
+          <>
+            <div className="relative w-full sm:w-80">
+              <Search className="h-4 w-4 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search number, note or CSR"
+                className="glass-input w-full text-sm py-1.5 pl-8 pr-8 rounded-md"
+              />
+              {search && (
+                <button type="button" onClick={() => setSearch("")} className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground" title="Clear search">
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+            {q && !loading && (
+              <span className="text-xs text-muted-foreground">
+                {matchCount} match{matchCount === 1 ? "" : "es"}{shownColumns.length > 0 ? ` · ${shownColumns.map((c) => `${c.name} (${c.rows.length})`).join(", ")}` : ""}
+              </span>
+            )}
+          </>
+        )}
       </div>
 
+      {tab === "mine" ? (
+        myProfileId ? (
+          <AgentView mod={mod} sub={sub} profileId={myProfileId} embedded />
+        ) : (
+          <div className="px-4 py-12 text-center text-muted-foreground text-sm">
+            {resolving ? <><Loader2 className="h-4 w-4 animate-spin inline mr-2" />Loading…</> : "Couldn't find your profile — try reloading."}
+          </div>
+        )
+      ) : (<>
       {error && (
         <div className="panel mb-4 border-red-500/30 bg-red-500/5 text-sm text-red-300 px-4 py-3">{error}</div>
       )}
@@ -387,18 +507,20 @@ function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
           <div className="px-4 py-12 text-center text-muted-foreground text-sm"><Loader2 className="h-4 w-4 animate-spin inline mr-2" />Loading…</div>
         ) : columns.length === 0 ? (
           <div className="px-4 py-12 text-center text-muted-foreground text-sm">No numbers logged by anyone for this date yet.</div>
+        ) : shownColumns.length === 0 ? (
+          <div className="px-4 py-12 text-center text-muted-foreground text-sm">Nothing matches "{search.trim()}" on {date}.</div>
         ) : (
           <div className="overflow-auto max-h-[calc(100vh-220px)]">
             <table className="w-full text-sm border-collapse">
               <thead className="sticky top-0 z-10">
                 <tr className="divide-x divide-white/10">
-                  {columns.map((c) => (
+                  {shownColumns.map((c) => (
                     <th key={c.profileId} className="px-3 py-2 bg-blue-950 text-blue-100 font-semibold text-left whitespace-nowrap sticky top-0 min-w-[200px] border-b border-blue-500/30">
                       {c.name}{" "}
                       <span className="font-normal text-blue-200/70">
                         ({c.rows.length})
                       </span>
-                      {c.rows.length > new Set(c.rows.map((r) => phoneKey(r.phoneNumber))).size && (
+                      {!q && c.rows.length > new Set(c.rows.map((r) => phoneKey(r.phoneNumber))).size && (
                         <span className="ml-1.5 rounded bg-red-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-red-300">
                           {c.rows.length - new Set(c.rows.map((r) => phoneKey(r.phoneNumber))).size} dup
                         </span>
@@ -410,7 +532,7 @@ function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
               <tbody>
                 {Array.from({ length: maxRows }, (_, i) => (
                   <tr key={i} className="divide-x divide-white/10 odd:bg-blue-500/5">
-                    {columns.map((c) => {
+                    {shownColumns.map((c) => {
                       const row = c.rows[i];
                       const k = row ? phoneKey(row.phoneNumber) : "";
                       const repeated = row ? (dupes.perAgent.get(`${c.profileId}|${k}`) ?? 0) > 1 : false;
@@ -438,6 +560,7 @@ function ManagerView({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
           </div>
         )}
       </div>
+      </>)}
     </main>
   );
 }
@@ -455,7 +578,7 @@ export function CsrGhTracker({ mod, sub }: Props) {
   }, [ready, uid]);
 
   if (isCsrManagerRole(role, extraRoles)) {
-    return <ManagerView mod={mod} sub={sub} />;
+    return <ManagerView mod={mod} sub={sub} myProfileId={myProfileId} resolving={!ready || resolving} />;
   }
 
   if (!ready || resolving) {
