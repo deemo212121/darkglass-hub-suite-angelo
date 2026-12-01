@@ -25,6 +25,8 @@ import { listPayPeriods, payPeriodContaining, type PayPeriod } from "@/lib/payPe
 import {
   centralLocalToISO,
   deletePayrollPeriodLock,
+  extendedUntil,
+  extendPayrollPeriodReopen,
   formatCentral,
   getPayrollPeriodLockHistory,
   getPayrollPeriodLocks,
@@ -48,6 +50,7 @@ const ACTION_LABEL: Record<PayrollPeriodLockHistory["action"], string> = {
   set: "Cutoff set",
   moved: "Cutoff moved",
   reopened: "Reopened",
+  extended: "Extended",
   relocked: "Locked again",
   removed: "Cutoff removed",
 };
@@ -70,6 +73,37 @@ function scopeSummary(scope: ReopenScope, nameOf: (id: string) => string): strin
   if (scope.employees.length) parts.push(`for: ${scope.employees.map(nameOf).join(", ")}`);
   return parts.join(" · ");
 }
+
+const sameScope = (a: ReopenScope, b: ReopenScope) => {
+  const key = (s: ReopenScope) => JSON.stringify([[...s.areas].sort(), [...s.editors].sort(), [...s.employees].sort()]);
+  return key(a) === key(b);
+};
+
+/**
+ * History entry id → minutes added, for each reopen that extended the one
+ * before it. Migration 0486 logs those as "extended"; before it (and for
+ * older rows) they're "reopened" — spotted here as a reopen of the same
+ * period, straight after another (no relock between), with the same reason
+ * and scope and a later end. `history` is newest first.
+ */
+function extensionMinutes(history: PayrollPeriodLockHistory[]): Map<string, number> {
+  const out = new Map<string, number>();
+  history.forEach((h, i) => {
+    if ((h.action !== "reopened" && h.action !== "extended") || !h.reopenedUntil) return;
+    const prev = history.slice(i + 1).find((p) => p.periodStart === h.periodStart && p.periodEnd === h.periodEnd);
+    if (!prev || (prev.action !== "reopened" && prev.action !== "extended") || !prev.reopenedUntil) return;
+    const added = Math.round((Date.parse(h.reopenedUntil) - Date.parse(prev.reopenedUntil)) / 60_000);
+    if (added <= 0) return;
+    if (h.action === "extended" || ((h.reason ?? "") === (prev.reason ?? "") && sameScope(h.scope, prev.scope))) out.set(h.id, added);
+  });
+  return out;
+}
+
+/** 135 → "2h 15m", 2 → "2m". */
+const fmtMinutes = (m: number) => {
+  const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), mm = m % 60;
+  return [d && `${d}d`, h && `${h}h`, mm && `${mm}m`].filter(Boolean).join(" ") || "0m";
+};
 
 export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
   const navigate = useNavigate();
@@ -141,6 +175,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
     }
     return all.sort((a, b) => b.start.localeCompare(a.start));
   }, [locks]);
+  const extensions = useMemo(() => extensionMinutes(history), [history]);
   const lockFor = (p: PayPeriod) => locks.find((l) => l.periodStart === p.start && l.periodEnd === p.end) ?? null;
 
   const run = async (fn: () => Promise<void>) => {
@@ -194,6 +229,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
                     canManage={canManage && !!companyId}
                     onSet={(iso) => run(() => setPayrollPeriodLock(companyId!, p.start, p.end, iso))}
                     onReopen={(id, until, reason, scope) => run(() => reopenPayrollPeriod(id, until, reason, scope))}
+                    onExtend={(id, until) => run(() => extendPayrollPeriodReopen(id, until))}
                     onRelock={(id) => run(() => relockPayrollPeriod(id))}
                     onRemove={(id) => run(() => deletePayrollPeriodLock(id))}
                   />
@@ -210,12 +246,18 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
           ) : (
             <ul className="divide-y divide-white/5 text-xs">
               {history.map((h) => {
-                const scope = h.action === "reopened" ? scopeSummary(h.scope, nameOf) : "";
+                const isReopen = h.action === "reopened" || h.action === "extended";
+                const scope = isReopen ? scopeSummary(h.scope, nameOf) : "";
+                const added = extensions.get(h.id);
                 return (
                   <li key={h.id} className="py-2 flex flex-wrap gap-x-3 gap-y-0.5">
-                    <span className="font-semibold text-slate-200">{ACTION_LABEL[h.action]}</span>
+                    {added ? (
+                      <span className="font-semibold text-sky-300">Extended +{fmtMinutes(added)}</span>
+                    ) : (
+                      <span className="font-semibold text-slate-200">{ACTION_LABEL[h.action]}</span>
+                    )}
                     <span className="text-muted-foreground">{fmtDay(h.periodStart)} – {fmtDay(h.periodEnd)}</span>
-                    {h.action === "reopened" && h.reopenedUntil ? (
+                    {isReopen && h.reopenedUntil ? (
                       <span>until {formatCentral(h.reopenedUntil)}{h.reason ? ` · “${h.reason}”` : ""}{scope ? <span className="text-amber-200/90"> · {scope}</span> : null}</span>
                     ) : h.lockAt && h.action !== "removed" && h.action !== "relocked" ? (
                       <span>cutoff {formatCentral(h.lockAt)}</span>
@@ -234,7 +276,15 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   );
 }
 
-function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReopen, onRelock, onRemove }: {
+/** Quick picks for Extend, in minutes. */
+const EXTEND_PRESETS = [
+  { label: "+15m", minutes: 15 },
+  { label: "+30m", minutes: 30 },
+  { label: "+1h", minutes: 60 },
+  { label: "+2h", minutes: 120 },
+];
+
+function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReopen, onExtend, onRelock, onRemove }: {
   period: PayPeriod;
   lock: PayrollPeriodLock | null;
   now: Date;
@@ -243,6 +293,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
   canManage: boolean;
   onSet: (iso: string) => Promise<void>;
   onReopen: (id: string, until: string, reason: string, scope: ReopenScope) => Promise<void>;
+  onExtend: (id: string, until: string) => Promise<void>;
   onRelock: (id: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
 }) {
@@ -254,8 +305,16 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
   const [areas, setAreas] = useState<Set<PayrollLockArea>>(new Set());
   const [editors, setEditors] = useState<string[]>([]);
   const [employees, setEmployees] = useState<string[]>([]);
+  const [extending, setExtending] = useState(false);
+  const [extHours, setExtHours] = useState("");
+  const [extMins, setExtMins] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => { setCutoff(lock ? isoToCentralLocal(lock.lockAt) : ""); }, [lock?.lockAt]);
+  const resetExtend = () => { setExtending(false); setExtHours(""); setExtMins(""); };
+  // Whole hours / minutes only; blank = 0.
+  const toInt = (v: string) => (/^\d+$/.test(v.trim()) ? Number(v.trim()) : v.trim() === "" ? 0 : NaN);
+  const extMinutes = toInt(extHours) * 60 + toInt(extMins);
+  const extValid = Number.isFinite(extMinutes) && extMinutes > 0;
 
   const act = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -326,9 +385,14 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
                 </button>
               )}
               {state.kind === "reopened" && (
-                <button type="button" disabled={busy} onClick={() => void act(() => onRelock(lock.id))} className="btn text-xs px-2.5 py-1 flex items-center gap-1 disabled:opacity-50">
-                  <RotateCcw className="h-3.5 w-3.5" /> Lock now
-                </button>
+                <>
+                  <button type="button" disabled={busy} onClick={() => setExtending((v) => !v)} title="Add time to this reopen — same reason, areas and people" className="btn text-xs px-2.5 py-1 flex items-center gap-1 disabled:opacity-50">
+                    <Clock className="h-3.5 w-3.5" /> Extend
+                  </button>
+                  <button type="button" disabled={busy} onClick={() => void act(() => onRelock(lock.id))} className="btn text-xs px-2.5 py-1 flex items-center gap-1 disabled:opacity-50">
+                    <RotateCcw className="h-3.5 w-3.5" /> Lock now
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -343,6 +407,79 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
           )}
         </td>
       </tr>
+      {extending && lock && state.kind === "reopened" && (
+        <tr className="border-b border-white/5 bg-white/[0.02]">
+          <td colSpan={4} className="px-4 py-3">
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+                Add time
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={0}
+                    inputMode="numeric"
+                    value={extHours}
+                    onChange={(e) => setExtHours(e.target.value)}
+                    placeholder="0"
+                    aria-label="Hours to add"
+                    className="glass-input w-16 text-sm py-1 px-2 rounded-md"
+                  />
+                  <span>h</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={59}
+                    inputMode="numeric"
+                    value={extMins}
+                    onChange={(e) => setExtMins(e.target.value)}
+                    placeholder="0"
+                    aria-label="Minutes to add"
+                    className="glass-input w-16 text-sm py-1 px-2 rounded-md"
+                  />
+                  <span>m</span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
+                {EXTEND_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => { setExtHours(String(Math.floor(p.minutes / 60))); setExtMins(String(p.minutes % 60)); }}
+                    className={`rounded-md border px-2 py-1 text-xs ${extMinutes === p.minutes ? "border-amber-400/50 bg-amber-500/10 text-amber-200" : "border-white/10 hover:bg-white/5"}`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pb-0.5">
+                <button
+                  type="button"
+                  disabled={busy || !extValid}
+                  onClick={() => void act(async () => {
+                    // The page clock ticks every 30s — it may have ended since.
+                    if (Date.parse(state.until) <= Date.now()) {
+                      alert("This reopen has already ended, so it can't be extended. Use Reopen instead.");
+                      resetExtend();
+                      return;
+                    }
+                    await onExtend(lock.id, extendedUntil(state.until, extMinutes));
+                    resetExtend();
+                  })}
+                  className="btn text-xs px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
+                >
+                  {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Extend"}
+                </button>
+                <button type="button" onClick={resetExtend} className="btn text-xs px-3 py-1.5">Cancel</button>
+              </div>
+            </div>
+            <p className="mt-2 text-[11px] text-muted-foreground">
+              {extValid
+                ? <>Stays open until <span className="text-amber-200">{formatCentral(extendedUntil(state.until, extMinutes))}</span> (now {formatCentral(state.until)}). Same reason, areas and people.</>
+                : <>Ends {formatCentral(state.until)}. Enter whole hours and/or minutes to add.</>}
+            </p>
+          </td>
+        </tr>
+      )}
       {reopening && lock && state.kind === "locked" && (
         <tr className="border-b border-white/5 bg-white/[0.02]">
           <td colSpan={4} className="px-4 py-3 space-y-3">

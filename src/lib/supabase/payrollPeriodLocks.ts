@@ -63,7 +63,8 @@ export interface PayrollPeriodLockHistory {
   id: string;
   periodStart: string;
   periodEnd: string;
-  action: "set" | "moved" | "reopened" | "relocked" | "removed";
+  /** "extended" needs migration 0486; before it, an extension logs as "reopened". */
+  action: "set" | "moved" | "reopened" | "extended" | "relocked" | "removed";
   lockAt: string | null;
   reopenedUntil: string | null;
   reason: string | null;
@@ -159,6 +160,20 @@ export async function reopenPayrollPeriod(id: string, until: string, reason: str
     return;
   }
   throw new Error(error.message);
+}
+
+/** `untilIso` pushed later by `minutes` — the new end of an extended reopen. */
+export function extendedUntil(untilIso: string, minutes: number): string {
+  return new Date(Date.parse(untilIso) + minutes * 60_000).toISOString();
+}
+
+/**
+ * Extends a running reopen to `until` (ISO). Only the end time changes —
+ * reason, areas, editors and employees stay as they are.
+ */
+export async function extendPayrollPeriodReopen(id: string, until: string): Promise<void> {
+  const { error } = await supabase.from("payroll_period_locks").update({ reopened_until: until }).eq("id", id);
+  if (error) throw new Error(error.message);
 }
 
 /** Ends a reopening early. */
