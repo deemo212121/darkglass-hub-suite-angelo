@@ -17,9 +17,32 @@ export interface TechCommissionRow {
   completedTickets: number;
   isTrainee: boolean;
   updatedAt: string;
+  /** "" = the person's own branch that week; otherwise a second branch that week (migration 0490). */
+  branchKey: string;
 }
 
-const COLUMNS = "id, profile_id, period_start, period_end, completion_pct, ltp_pct, completed_tickets, is_trainee, updated_at";
+const COLUMNS_0417 = "id, profile_id, period_start, period_end, completion_pct, ltp_pct, completed_tickets, is_trainee, updated_at";
+const COLUMNS = `${COLUMNS_0417}, branch_key`;
+
+/** False once a read shows migration 0490 isn't in yet — then only own-branch rows are read / written. */
+let hasBranchColumn = true;
+const isBranchColumnMissing = (message: string) => /branch_key/i.test(message) && /does not exist|schema cache|could not find/i.test(message);
+export function tallyHasBranchColumn(): boolean {
+  return hasBranchColumn;
+}
+
+/** The row key used everywhere: person + branch slot. */
+export const tallyKey = (profileId: string, branchKey = "") => `${profileId}|${branchKey}`;
+
+async function selectTally(build: (columns: string) => PromiseLike<{ data: any[] | null; error: any }>): Promise<any[]> {
+  let { data, error } = await build(hasBranchColumn ? COLUMNS : COLUMNS_0417);
+  if (error && hasBranchColumn && isBranchColumnMissing(error.message)) {
+    hasBranchColumn = false;
+    ({ data, error } = await build(COLUMNS_0417));
+  }
+  if (error) throw new Error(error.message);
+  return data ?? [];
+}
 
 function mapRow(row: any): TechCommissionRow {
   return {
@@ -32,6 +55,7 @@ function mapRow(row: any): TechCommissionRow {
     completedTickets: Number(row.completed_tickets) || 0,
     isTrainee: !!row.is_trainee,
     updatedAt: row.updated_at,
+    branchKey: row.branch_key ?? "",
   };
 }
 
@@ -42,28 +66,23 @@ export function isTechTallyMissingError(message: string): boolean {
 
 /** Every technician row for one period. Throws so the tab can show a missing-migration note. */
 export async function getTechCommissionTally(periodStart: string, periodEnd: string): Promise<TechCommissionRow[]> {
-  const { data, error } = await supabase
-    .from("branch_commission_tech_tally")
-    .select(COLUMNS)
-    .eq("period_start", periodStart)
-    .eq("period_end", periodEnd);
-  if (error) throw new Error(error.message);
-  return (data ?? []).map(mapRow);
+  const data = await selectTally((columns) =>
+    supabase.from("branch_commission_tech_tally").select(columns).eq("period_start", periodStart).eq("period_end", periodEnd)
+  );
+  return data.map(mapRow);
 }
 
 /** Every technician row whose period falls inside [rangeStart, rangeEnd] — the Trend chart. */
 export async function getTechCommissionTallyInRange(rangeStart: string, rangeEnd: string): Promise<TechCommissionRow[]> {
-  const { data, error } = await supabase
-    .from("branch_commission_tech_tally")
-    .select(COLUMNS)
-    .gte("period_start", rangeStart)
-    .lte("period_end", rangeEnd)
-    .order("period_start", { ascending: true });
-  if (error) {
-    console.error("getTechCommissionTallyInRange error:", error.message);
+  try {
+    const data = await selectTally((columns) =>
+      supabase.from("branch_commission_tech_tally").select(columns).gte("period_start", rangeStart).lte("period_end", rangeEnd).order("period_start", { ascending: true })
+    );
+    return data.map(mapRow);
+  } catch (err) {
+    console.error("getTechCommissionTallyInRange error:", err instanceof Error ? err.message : err);
     return [];
   }
-  return (data ?? []).map(mapRow);
 }
 
 export type TechCommissionFields = Partial<Pick<TechCommissionRow, "completionPct" | "ltpPct" | "completedTickets" | "isTrainee">>;
@@ -73,20 +92,42 @@ export async function upsertTechCommissionTally(
   profileId: string,
   periodStart: string,
   periodEnd: string,
-  fields: TechCommissionFields
+  fields: TechCommissionFields,
+  branchKey = ""
 ): Promise<string> {
+  if (branchKey && !hasBranchColumn) throw new Error("Run migration 0488_branch_commission_tech_tally_branch.sql in Supabase first — a second branch in the same week needs it.");
   const patch: Record<string, unknown> = { profile_id: profileId, period_start: periodStart, period_end: periodEnd };
+  if (hasBranchColumn) patch.branch_key = branchKey;
   if ("completionPct" in fields) patch.completion_pct = fields.completionPct;
   if ("ltpPct" in fields) patch.ltp_pct = fields.ltpPct;
   if ("completedTickets" in fields) patch.completed_tickets = fields.completedTickets;
   if ("isTrainee" in fields) patch.is_trainee = fields.isTrainee;
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from("branch_commission_tech_tally")
-    .upsert(patch, { onConflict: "company_id,profile_id,period_start,period_end" })
+    .upsert(patch, { onConflict: hasBranchColumn ? "company_id,profile_id,period_start,period_end,branch_key" : "company_id,profile_id,period_start,period_end" })
     .select("id")
     .single();
+  // 0490 not run yet: the column or the new unique rule is missing — save the own-branch row the old way.
+  if (error && hasBranchColumn && !branchKey && (isBranchColumnMissing(error.message) || /no unique or exclusion constraint/i.test(error.message))) {
+    hasBranchColumn = false;
+    delete patch.branch_key;
+    ({ data, error } = await supabase
+      .from("branch_commission_tech_tally")
+      .upsert(patch, { onConflict: "company_id,profile_id,period_start,period_end" })
+      .select("id")
+      .single());
+  }
   if (error) throw new Error(error.message);
-  return data.id;
+  return data!.id;
+}
+
+/** Remove one person's row for a week (own branch "" or a second branch). */
+export async function deleteTechCommissionTally(profileId: string, periodStart: string, periodEnd: string, branchKey = ""): Promise<void> {
+  let q = supabase.from("branch_commission_tech_tally").delete().eq("profile_id", profileId).eq("period_start", periodStart).eq("period_end", periodEnd);
+  if (hasBranchColumn) q = q.eq("branch_key", branchKey);
+  else if (branchKey) return;
+  const { error } = await q;
+  if (error) throw new Error(error.message);
 }
 
 export interface BranchRollUp {

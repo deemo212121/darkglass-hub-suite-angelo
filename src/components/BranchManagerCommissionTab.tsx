@@ -22,12 +22,13 @@
  * TicketAttendanceTab.tsx, so it can be mounted on its own.
  */
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, History as HistoryIcon, X, ChevronDown, Upload, CheckCircle2, Undo2 } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Loader2, History as HistoryIcon, X, ChevronDown, Upload, CheckCircle2, Undo2, Plus } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { getMyProfileId } from "@/lib/supabase/users";
 import { isAdminOrAboveHolder } from "@/lib/roleLabels";
 import { BranchCommissionImportModal } from "@/components/BranchCommissionImportModal";
-import { getAutoBranchFacts, type AutoBranchFacts } from "@/lib/supabase/branchCommissionAuto";
+import { getAutoBranchFacts, getFlashStays, placeMatchesBranch, type AutoBranchFacts, type FlashStay } from "@/lib/supabase/branchCommissionAuto";
 import {
   getBranchPeriods,
   upsertBranchPeriod,
@@ -36,13 +37,16 @@ import {
   type BranchPeriodFields,
 } from "@/lib/supabase/branchCommissionBranchPeriod";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
-import { getCompanyUsers, type ProfileRow } from "@/lib/supabase/users";
-import { normalizeRole, ROLE_LABELS, BM_AND_UP_ROLES, TECHNICIAN_PAY_ROLES } from "@/lib/roleLabels";
+import { getCompanyUsers, getSeparations, type ProfileRow } from "@/lib/supabase/users";
+import { normalizeRole, ROLE_LABELS, TECHNICIAN_PAY_ROLES } from "@/lib/roleLabels";
 import { resolveCommissionTier, type CommissionTier } from "@/lib/supabase/branchManagerCommission";
 import {
   getTechCommissionTally,
   getTechCommissionTallyInRange,
   upsertTechCommissionTally,
+  deleteTechCommissionTally,
+  tallyHasBranchColumn,
+  tallyKey,
   isTechTallyMissingError,
   rollUpBranch,
   type TechCommissionRow,
@@ -55,7 +59,12 @@ import {
   setBranchManagerPick,
   setTechBranchPick,
   isAssignmentsMissingError,
+  getTechBranchWeeks,
+  setTechBranchWeek,
+  isTechBranchWeeksMissing,
+  type TechBranchWeek,
 } from "@/lib/supabase/branchCommissionAssignments";
+import { addDaysISO } from "@/lib/localDate";
 import { getCommissionPeriods, upsertCommissionPeriodLabel, type CommissionPeriod } from "@/lib/supabase/branchManagerCommissionPeriods";
 import { logActivity, getActivityLog, activityActionLabel, type HrActivityLogEntry } from "@/lib/supabase/hrActivityLog";
 
@@ -63,9 +72,10 @@ import { logActivity, getActivityLog, activityActionLabel, type HrActivityLogEnt
 // includes Branch Manager/Senior Branch Manager/Technical (Assistant)
 // Director (same "Technician" department per ROLE_DEPARTMENT_BREAKDOWN),
 // but those are the managers — excluded here so no one is double-listed.
-const TECHNICIAN_ONLY_ROLES = new Set([...TECHNICIAN_PAY_ROLES].filter((r) => !BM_AND_UP_ROLES.has(r)));
 // Who earns branch commission and shows as a branch's "BM": Branch Managers and Senior Branch Managers only.
 const COMMISSION_MANAGER_ROLES = new Set(["BRANCH_MANAGER", "SENIOR_BRANCH_MANAGER"]);
+// Who "Add technician" offers (main or extra role).
+const ADDABLE_ROLES = new Set(["TECHNICIAN", "BRANCH_MANAGER", "SENIOR_BRANCH_MANAGER", "TECHNICAL_DIRECTOR", "TECHNICAL_ASSISTANT_DIRECTOR"]);
 
 // Static literal-string lookup — Tailwind's JIT scanner can't see classes
 // built from a template literal at runtime, so every tier's full class
@@ -173,7 +183,20 @@ export function BranchManagerCommissionTab() {
     setPeriodEnd(weekBounds(sorted[sorted.length - 1]).end);
   };
   const [managers, setManagers] = useState<ProfileRow[]>([]);
-  const [technicians, setTechnicians] = useState<ProfileRow[]>([]);
+  // Everyone (deactivated too — they still show for weeks before their last day); the list shows
+  // Technician-role people plus anyone added by hand (a branch pick).
+  const [people, setPeople] = useState<ProfileRow[]>([]);
+  /** Deactivated people → their last day ("YYYY-MM-DD"; null = unknown, then they're not shown). */
+  const [separations, setSeparations] = useState<Map<string, string | null>>(new Map());
+  // Per-week branch picks (0489): person → rows oldest first.
+  const [weekPicks, setWeekPicks] = useState<Map<string, TechBranchWeek[]>>(new Map());
+  const [weekPicksMissing, setWeekPicksMissing] = useState(false);
+  // The Add / Move pop-up.
+  const [personModal, setPersonModal] = useState<{ mode: "add"; branchKey: string } | { mode: "move"; person: ProfileRow } | null>(null);
+  const [pmSearch, setPmSearch] = useState("");
+  const [pmPersonId, setPmPersonId] = useState("");
+  const [pmBranch, setPmBranch] = useState("");
+  const [pmScope, setPmScope] = useState<"on" | "week">("on");
   const [sbmRows, setSbmRows] = useState<SbmBranchAssignment[]>([]);
   const [rowsByProfileId, setRowsByProfileId] = useState<Map<string, TechCommissionRow>>(new Map());
   const [loading, setLoading] = useState(false);
@@ -183,6 +206,86 @@ export function BranchManagerCommissionTab() {
   // Branch Commission-only picks (0476): branch key → manager id, and technician id → branch.
   const [managerPicks, setManagerPicks] = useState<Map<string, { profileId: string; branch: string }>>(new Map());
   const [techPicks, setTechPicks] = useState<Map<string, { branchKey: string; branch: string }>>(new Map());
+  // Listed automatically: anyone holding Technician, Tech Manager, Branch Manager, Senior Branch Manager,
+  // Technical Director or Technical Assistant Director — main or extra role.
+  const isTechRole = (p: ProfileRow) => [p.role, ...(p.extra_roles ?? [])].some((r) => TECHNICIAN_PAY_ROLES.has(normalizeRole(r ?? "")));
+  /** Still working at some point in the week starting `start` (deactivated people up to their last day). */
+  const inWeek = (p: ProfileRow, start: string) => {
+    if (p.is_active) return true;
+    const last = separations.get(p.id);
+    return !!last && last >= start;
+  };
+  /** The pick in force for a week: the newest per-week row on or before it, else the old one-for-all pick. undefined = none. */
+  const rawPickAt = (id: string, start: string): { v: string | null } | undefined => {
+    const list = weekPicks.get(id);
+    if (list) {
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].weekStart <= start) return { v: list[i].branchKey };
+    }
+    const legacy = techPicks.get(id);
+    return legacy ? { v: legacy.branchKey } : undefined;
+  };
+  /** The branch a person counts under in a week; null = not on the list that week. */
+  const branchKeyAt = (t: ProfileRow, start: string): string | null => {
+    if (!inWeek(t, start)) return null;
+    const raw = rawPickAt(t.id, start);
+    if (raw) return raw.v === "" ? null : raw.v ?? normBranch(t.assigned_branch);
+    return isTechRole(t) ? normBranch(t.assigned_branch) : null;
+  };
+  // The weeks on screen (one, or the ticked weeks when combined).
+  const viewStarts = useMemo(() => (tickedWeeks.length > 1 ? [...tickedWeeks].sort() : [periodStart]), [tickedWeeks, periodStart]);
+  /** Branch shown for a person: the latest week on screen they're listed in. */
+  const shownKey = (t: ProfileRow) => {
+    for (let i = viewStarts.length - 1; i >= 0; i--) {
+      const k = branchKeyAt(t, viewStarts[i]);
+      if (k !== null) return k;
+    }
+    return null;
+  };
+  // Flash Tech Calendar trips for the weeks on screen — who worked at another branch, when.
+  const [flashStays, setFlashStays] = useState<FlashStay[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    getFlashStays(viewStarts[0], addDaysISO(viewStarts[viewStarts.length - 1], 6))
+      .then((st) => { if (!cancelled) setFlashStays(st); })
+      .catch((err) => { if (!cancelled) { console.error("Failed to load Flash Tech trips:", err); setFlashStays([]); } });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewStarts.join(",")]);
+  const technicians = useMemo(
+    () => people.filter((p) => shownKey(p) !== null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [people, techPicks, weekPicks, separations, viewStarts]
+  );
+  // Everyone who can be added this week: Technician, Branch Manager, Senior Branch Manager, Technical
+  // Director or Technical Assistant Director (main or extra role), plus everyone already listed — so a
+  // listed person can be added to a second branch for the week. Not-listed people first.
+  const notListed = useMemo(() => {
+    const listed = new Set(technicians.map((t) => t.id));
+    return people
+      .filter((p) => inWeek(p, periodStart))
+      .map((p) => {
+        const held = [p.role, ...(p.extra_roles ?? [])].map((r) => normalizeRole(r));
+        const match = held.find((r) => ADDABLE_ROLES.has(r));
+        const main = listed.has(p.id) ? branchKeyAt(p, periodStart) : null;
+        return { p, via: match && match !== normalizeRole(p.role) ? ROLE_LABELS[match] || match : null, ok: !!match || listed.has(p.id), main };
+      })
+      .filter((x) => x.ok)
+      .sort((a, b) => Number(a.main !== null) - Number(b.main !== null) || byName(a.p, b.p));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [people, technicians, separations, periodStart, weekPicks, techPicks]);
+  const TAG_CLASS = {
+    red: "bg-rose-500/15 text-rose-200 border-rose-500/30",
+    purple: "bg-violet-500/15 text-violet-200 border-violet-500/30",
+    blue: "bg-sky-500/15 text-sky-200 border-sky-500/30",
+  } as const;
+  const tag = (text: string, color: keyof typeof TAG_CLASS, title?: string) => (
+    <span title={title} className={`whitespace-nowrap rounded border px-1.5 py-px text-[10px] font-medium ${TAG_CLASS[color]}`}>{text}</span>
+  );
+  const deactivatedNote = (p: ProfileRow) => {
+    if (p.is_active) return null;
+    const last = separations.get(p.id);
+    return tag(`Deactivated${last ? ` ${last.slice(5).replace("-", "/")}` : ""}`, "red");
+  };
   const [assignmentsMissing, setAssignmentsMissing] = useState(false);
   const [savingAssign, setSavingAssign] = useState<string | null>(null);
   // Per branch for the current period (0479): Flash tech, Damages, Total damage, branch tickets, note, Paid.
@@ -227,12 +330,28 @@ export function BranchManagerCommissionTab() {
         if (cancelled) return;
         const active = all.filter((p) => p.is_active);
         setManagers(active.filter((p) => COMMISSION_MANAGER_ROLES.has(normalizeRole(p.role))).sort(byName));
-        setTechnicians(active.filter((p) => TECHNICIAN_ONLY_ROLES.has(normalizeRole(p.role))).sort(byName));
+        setPeople([...all].sort(byName));
+        getSeparations(all)
+          .then((m) => { if (!cancelled) setSeparations(new Map([...m].map(([id, sep]) => [id, sep.date]))); })
+          .catch((err) => console.error("Failed to load deactivation dates:", err));
       })
       .catch((err) => console.error("Failed to load commission rosters:", err));
     getSeniorBranchManagerAssignments()
       .then((rows) => { if (!cancelled) setSbmRows(rows); })
       .catch((err) => console.error("Failed to load branch assignments:", err));
+    getTechBranchWeeks()
+      .then((rows) => {
+        if (cancelled) return;
+        const map = new Map<string, TechBranchWeek[]>();
+        for (const r of rows) map.set(r.profileId, [...(map.get(r.profileId) ?? []), r]);
+        setWeekPicks(map);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const message = err instanceof Error ? err.message : String(err);
+        if (isTechBranchWeeksMissing(message)) setWeekPicksMissing(true);
+        else console.error("Failed to load weekly branch picks:", err);
+      });
     Promise.all([getBranchManagerPicks(), getTechBranchPicks()])
       .then(([mgr, tech]) => {
         if (cancelled) return;
@@ -270,7 +389,7 @@ export function BranchManagerCommissionTab() {
       tickedWeeks.map(async (start) => {
         const w = weekBounds(start);
         const [rows, bp] = await Promise.all([getTechCommissionTally(w.start, w.end), getBranchPeriods(w.start, w.end).catch(() => [] as BranchPeriodRow[])]);
-        return { start: w.start, end: w.end, rows: new Map(rows.map((r) => [r.profileId, r])), bp: new Map(bp.map((r) => [r.branchKey, r])) };
+        return { start: w.start, end: w.end, rows: new Map(rows.map((r) => [tallyKey(r.profileId, r.branchKey), r])), bp: new Map(bp.map((r) => [r.branchKey, r])) };
       })
     )
       .then((data) => { if (!cancelled) setWeekData(data); })
@@ -288,7 +407,7 @@ export function BranchManagerCommissionTab() {
     getTechCommissionTally(periodStart, periodEnd)
       .then((rows) => {
         if (cancelled) return;
-        const map = new Map(rows.map((r) => [r.profileId, r]));
+        const map = new Map(rows.map((r) => [tallyKey(r.profileId, r.branchKey), r]));
         setRowsByProfileId(map);
         originalRowsRef.current = new Map(map);
         setMigrationMissing(false);
@@ -354,8 +473,9 @@ export function BranchManagerCommissionTab() {
     }
     for (const [key, p] of managerPicks) if (!seen.has(key)) seen.set(key, p.branch);
     for (const p of techPicks.values()) if (!seen.has(p.branchKey)) seen.set(p.branchKey, p.branch);
+    for (const list of weekPicks.values()) for (const w of list) if (w.branchKey && w.branch && !seen.has(w.branchKey)) seen.set(w.branchKey, w.branch);
     return seen;
-  }, [sbmRows, managers, technicians, managerPicks, techPicks]);
+  }, [sbmRows, managers, technicians, managerPicks, techPicks, weekPicks]);
   const labelOf = (key: string) => branchLabel.get(key) || "No branch";
   const byBranchLabel = (a: string, b: string) => labelOf(a).localeCompare(labelOf(b));
 
@@ -404,23 +524,110 @@ export function BranchManagerCommissionTab() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [managers, autoBranchesOfManager, managerPicks, branchLabel]);
 
-  const techsByBranch = useMemo(() => {
-    const map = new Map<string, ProfileRow[]>();
-    for (const t of technicians) {
-      const key = techPicks.get(t.id)?.branchKey ?? normBranch(t.assigned_branch);
-      if (!map.has(key)) map.set(key, []);
-      map.get(key)!.push(t);
-    }
-    return map;
-  }, [technicians, techPicks]);
 
-  const valuesIn = (rows: Map<string, TechCommissionRow>, t: ProfileRow) => {
-    const row = rows.get(t.id);
+
+  /**
+   * One line per person per branch per week. slot "" = their own branch (numbers in their own row);
+   * slot = a branch key = a second branch that week (a Flash Tech trip there, or added by hand), with
+   * its own numbers. On a Flashtech trip every workday (Mon–Fri) with nothing saved on their own row,
+   * they show only under the trip's branch.
+   */
+  /** days = the dates this line covers ("12/4–12/5"), only when the person is split across branches that week. */
+  type Entry = { t: ProfileRow; key: string; slot: string; flash: string | null; days: string | null };
+  // "11/29–11/30, 12/4–12/5" from a sorted list of dates.
+  const dayRanges = (dates: string[]) => {
+    const parts: string[] = [];
+    let a: string | null = null;
+    let b: string | null = null;
+    for (const d of dates) {
+      if (b && addDaysISO(b, 1) === d) { b = d; continue; }
+      if (a && b) parts.push(a === b ? mdOf(a) : `${mdOf(a)}–${mdOf(b)}`);
+      a = d;
+      b = d;
+    }
+    if (a && b) parts.push(a === b ? mdOf(a) : `${mdOf(a)}–${mdOf(b)}`);
+    return parts.join(", ");
+  };
+  const mdOf = (iso: string) => `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}`;
+  const branchKeysKnown = [...branchLabel.keys()].filter(Boolean);
+  const flashFor = (t: ProfileRow, start: string) => {
+    const end = addDaysISO(start, 6);
+    const nm = nameOf(t).trim().toLowerCase();
+    const out = new Map<string, { from: string; to: string; days: Set<string> }>();
+    for (const st of flashStays) {
+      if (st.profileId ? st.profileId !== t.id : st.name.trim().toLowerCase() !== nm) continue;
+      if (st.startDate > end || st.endDate < start) continue;
+      const key = branchKeysKnown.find((k) => placeMatchesBranch(st.destination, k));
+      if (!key) continue;
+      const from = st.startDate > start ? st.startDate : start;
+      const to = st.endDate < end ? st.endDate : end;
+      const cur = out.get(key) ?? { from, to, days: new Set<string>() };
+      if (from < cur.from) cur.from = from;
+      if (to > cur.to) cur.to = to;
+      for (let d = from; d <= to; d = addDaysISO(d, 1)) cur.days.add(d);
+      out.set(key, cur);
+    }
+    return out;
+  };
+  const rowsOfWeek = (start: string): Map<string, TechCommissionRow> =>
+    !combined && start === periodStart ? rowsByProfileId : weekData.find((w) => w.start === start)?.rows ?? new Map();
+  const entriesAt = (start: string, rows: Map<string, TechCommissionRow> = rowsOfWeek(start)): Entry[] => {
+    const out: Entry[] = [];
+    const savedExtras = new Map<string, string[]>();
+    for (const r of rows.values()) if (r.branchKey) savedExtras.set(r.profileId, [...(savedExtras.get(r.profileId) ?? []), r.branchKey]);
+    const workdays = [1, 2, 3, 4, 5].map((n) => addDaysISO(start, n));
+    for (const t of people) {
+      const main = branchKeyAt(t, start);
+      if (main === null && !savedExtras.has(t.id)) continue;
+      const flash = main !== null ? flashFor(t, start) : new Map<string, { from: string; to: string; days: Set<string> }>();
+      const extras = new Set<string>([...flash.keys(), ...(savedExtras.get(t.id) ?? [])]);
+      if (main !== null) extras.delete(main);
+      const away = new Set<string>();
+      for (const [k, f] of flash) if (k !== main) for (const d of f.days) away.add(d);
+      const hideMain = main !== null && extras.size > 0 && workdays.every((d) => away.has(d)) && !rows.has(tallyKey(t.id, ""));
+      const label = (k: string) => {
+        const f = flash.get(k);
+        return f ? `Flash ${mdOf(f.from)}–${mdOf(f.to)}` : null;
+      };
+      // Split weeks: the own-branch line shows the days left after the trip(s); trip lines show the trip days.
+      const weekDays = [0, 1, 2, 3, 4, 5, 6].map((n) => addDaysISO(start, n));
+      const split = main !== null && away.size > 0;
+      const homeDays = split ? dayRanges(weekDays.filter((d) => !away.has(d))) : null;
+      const tripDays = (k: string) => { const f = flash.get(k); return split && f ? dayRanges([...f.days].sort()) : null; };
+      if (main !== null && !hideMain) out.push({ t, key: main, slot: "", flash: label(main), days: homeDays || null });
+      for (const k of extras) out.push({ t, key: k, slot: k, flash: label(k), days: tripDays(k) });
+    }
+    return out;
+  };
+  const groupAt = (start: string | null) => {
+    const map = new Map<string, Entry[]>();
+    const seen = new Set<string>();
+    const starts = start === null ? viewStarts : [start];
+    for (const st of [...starts].reverse()) {
+      for (const e of entriesAt(st)) {
+        const id = `${e.t.id}|${e.key}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (!map.has(e.key)) map.set(e.key, []);
+        map.get(e.key)!.push(e);
+      }
+    }
+    for (const list of map.values()) list.sort((a, b) => byName(a.t, b.t) || a.slot.localeCompare(b.slot));
+    return map;
+  };
+  const techsByBranch = useMemo(
+    () => groupAt(null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [people, technicians, techPicks, weekPicks, viewStarts, flashStays, rowsByProfileId, weekData, combined, branchLabel]
+  );
+
+  const valuesIn = (rows: Map<string, TechCommissionRow>, t: ProfileRow, slot = "") => {
+    const row = rows.get(tallyKey(t.id, slot));
     return {
       completionPct: row?.completionPct ?? 0,
       ltpPct: row?.ltpPct ?? 0,
       completedTickets: row?.completedTickets ?? 0,
-      isTrainee: row?.isTrainee ?? hrTrainee(t),
+      isTrainee: row?.isTrainee ?? rows.get(tallyKey(t.id, ""))?.isTrainee ?? hrTrainee(t),
     };
   };
   // Weighted by tickets; a plain average when no week has tickets.
@@ -431,10 +638,13 @@ export function BranchManagerCommissionTab() {
     return Math.round(v * 10) / 10;
   };
   // Combined view: a technician's weeks added up (tickets) and blended (%).
-  const techValues = (t: ProfileRow) => {
-    if (!combined) return valuesIn(rowsByProfileId, t);
-    const weeks = weekData.filter((w) => w.rows.has(t.id)).map((w) => valuesIn(w.rows, t));
-    const last = weekData.length > 0 ? valuesIn(weekData[weekData.length - 1].rows, t) : valuesIn(new Map(), t);
+  const techValues = (t: ProfileRow, slot = "", key = "") => {
+    if (!combined) return valuesIn(rowsByProfileId, t, slot);
+    // Each week: their own row when this was their own branch that week, else that branch's second row.
+    const slotIn = (w: WeekData) => (branchKeyAt(t, w.start) === key ? "" : key);
+    const weeks = weekData.filter((w) => w.rows.has(tallyKey(t.id, slotIn(w)))).map((w) => valuesIn(w.rows, t, slotIn(w)));
+    const lastW = weekData[weekData.length - 1];
+    const last = lastW ? valuesIn(lastW.rows, t, slotIn(lastW)) : valuesIn(new Map(), t);
     return {
       completionPct: blendPct(weeks.map((v) => ({ pct: v.completionPct, w: v.completedTickets }))),
       ltpPct: blendPct(weeks.map((v) => ({ pct: v.ltpPct, w: v.completedTickets }))),
@@ -443,11 +653,14 @@ export function BranchManagerCommissionTab() {
     };
   };
 
-  const resultsFor = (rows: Map<string, TechCommissionRow>, bps: Map<string, BranchPeriodRow>) => {
+  const resultsFor = (rows: Map<string, TechCommissionRow>, bps: Map<string, BranchPeriodRow>, start: string) => {
     const map = new Map<string, BranchResult>();
-    const keys = new Set<string>([...techsByBranch.keys(), ...[...branchesOfManager.values()].flat()]);
+    // Each week counts people under the branch they were on that week.
+    const inThisWeek = new Map<string, Entry[]>();
+    for (const e of entriesAt(start, rows)) inThisWeek.set(e.key, [...(inThisWeek.get(e.key) ?? []), e]);
+    const keys = new Set<string>([...techsByBranch.keys(), ...inThisWeek.keys(), ...[...branchesOfManager.values()].flat()]);
     for (const key of keys) {
-      const rolled = rollUpBranch((techsByBranch.get(key) ?? []).map((t) => valuesIn(rows, t)));
+      const rolled = rollUpBranch((inThisWeek.get(key) ?? []).map((e) => valuesIn(rows, e.t, e.slot)));
       const override = bps.get(key)?.ticketsOverride ?? null;
       const roll = override === null ? rolled : { ...rolled, completedTickets: override };
       const tier = resolveCommissionTier(roll.completionPct, roll.ltpPct);
@@ -457,9 +670,9 @@ export function BranchManagerCommissionTab() {
   };
 
   const branchResult = useMemo(() => {
-    if (!combined) return resultsFor(rowsByProfileId, branchPeriods);
+    if (!combined) return resultsFor(rowsByProfileId, branchPeriods, periodStart);
     // Each week gets its own Condition and $, then the weeks are added up — Finance pays week by week.
-    const perWeek = weekData.map((w) => ({ w, res: resultsFor(w.rows, w.bp) }));
+    const perWeek = weekData.map((w) => ({ w, res: resultsFor(w.rows, w.bp, w.start) }));
     const map = new Map<string, BranchResult>();
     const keys = new Set(perWeek.flatMap((x) => [...x.res.keys()]));
     for (const key of keys) {
@@ -486,7 +699,7 @@ export function BranchManagerCommissionTab() {
     return map;
     // valuesIn / resultsFor read the maps passed in
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [techsByBranch, branchesOfManager, rowsByProfileId, branchPeriods, combined, weekData]);
+  }, [techsByBranch, branchesOfManager, rowsByProfileId, branchPeriods, combined, weekData, periodStart, weekPicks, flashStays]);
   const isPaid = (key: string | null | undefined) => !combined && !!key && !!branchPeriods.get(key)?.paidAt;
   // Combined view: Flash tech / Damages / Total damage across the ticked weeks.
   const combinedBranch = (key: string) => {
@@ -525,7 +738,7 @@ export function BranchManagerCommissionTab() {
   const autoTag = (title: string) => (
     <span className="block text-[9px] text-sky-300/80 mt-0.5" title={title}>auto</span>
   );
-  const techBranchKey = (t: ProfileRow) => techPicks.get(t.id)?.branchKey ?? normBranch(t.assigned_branch);
+  const techBranchKey = (t: ProfileRow) => shownKey(t) ?? normBranch(t.assigned_branch);
 
 
 
@@ -563,12 +776,12 @@ export function BranchManagerCommissionTab() {
     const managersOf = (key: string) => managers.filter((m) => (branchesOfManager.get(m.id) ?? []).includes(key)).map(nameOf);
     for (const m of managers) {
       for (const key of branchesOfManager.get(m.id) ?? []) {
-        if (placed.has(key) || !techsByBranch.has(key)) continue;
+        if (placed.has(key) || !key) continue;
         placed.add(key);
         groups.push({ key, managerNames: managersOf(key) });
       }
     }
-    const rest = [...techsByBranch.keys()].filter((k) => !placed.has(k)).sort(byBranchLabel);
+    const rest = [...new Set([...techsByBranch.keys(), ...[...branchLabel.keys()].filter(Boolean)])].filter((k) => !placed.has(k)).sort(byBranchLabel);
     for (const key of rest) groups.push({ key, managerNames: [] });
     return groups;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -609,10 +822,11 @@ export function BranchManagerCommissionTab() {
   );
 
   const trendChartData = useMemo(() => {
-    const techIds = new Set((techsByBranch.get(trendBranch) ?? []).map((t) => t.id));
+    const byId = new Map(people.map((p) => [p.id, p]));
     const byPeriod = new Map<string, TechCommissionRow[]>();
     for (const r of trendRows) {
-      if (!techIds.has(r.profileId)) continue;
+      const person = byId.get(r.profileId);
+      if (!person || (r.branchKey || branchKeyAt(person, r.periodStart)) !== trendBranch) continue;
       const key = `${r.periodStart}|${r.periodEnd}`;
       if (!byPeriod.has(key)) byPeriod.set(key, []);
       byPeriod.get(key)!.push(r);
@@ -628,22 +842,30 @@ export function BranchManagerCommissionTab() {
           "LTP %": roll.ltpPct,
         };
       });
-  }, [trendRows, trendBranch, techsByBranch, periodLabelByRange]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trendRows, trendBranch, people, weekPicks, techPicks, separations, periodLabelByRange]);
 
   // ---- Saves ----
-  const saveTechField = async (tech: ProfileRow, field: NumberField | "isTrainee", value: number | boolean) => {
-    const key = `${tech.id}:${field}`;
+  const saveTechField = async (tech: ProfileRow, field: NumberField | "isTrainee", value: number | boolean, slot = "") => {
+    const key = `${tech.id}|${slot}:${field}`;
     setSavingKey(key);
     setError(null);
-    const before = originalRowsRef.current.get(tech.id);
-    const current = techValues(tech);
+    const rk = tallyKey(tech.id, slot);
+    const before = originalRowsRef.current.get(rk);
+    const current = techValues(tech, slot);
     const fromValue = before ? before[field] : current[field];
     try {
-      const rowId = await upsertTechCommissionTally(tech.id, periodStart, periodEnd, {
-        // The first save for a period also pins the Regular / Trainee shown, so it doesn't change if HR's flag does later.
-        ...(before ? {} : { isTrainee: current.isTrainee }),
-        [field]: value,
-      });
+      const rowId = await upsertTechCommissionTally(
+        tech.id,
+        periodStart,
+        periodEnd,
+        {
+          // The first save for a period also pins the Regular / Trainee shown, so it doesn't change if HR's flag does later.
+          ...(before ? {} : { isTrainee: current.isTrainee }),
+          [field]: value,
+        },
+        slot
+      );
       const updatedRow: TechCommissionRow = {
         id: rowId,
         profileId: tech.id,
@@ -651,16 +873,17 @@ export function BranchManagerCommissionTab() {
         periodEnd,
         ...current,
         updatedAt: new Date().toISOString(),
+        branchKey: slot,
         [field]: value,
       };
-      setRowsByProfileId((prev) => new Map(prev).set(tech.id, updatedRow));
-      originalRowsRef.current.set(tech.id, updatedRow);
+      setRowsByProfileId((prev) => new Map(prev).set(rk, updatedRow));
+      originalRowsRef.current.set(rk, updatedRow);
       if (fromValue !== value) {
         void logActivity({
           action: "branch_commission_value_changed",
           targetType: "branch_commission_tech_tally",
           targetId: rowId,
-          targetLabel: `${nameOf(tech)} — ${periodStart} to ${periodEnd}`,
+          targetLabel: `${nameOf(tech)}${slot ? ` at ${labelOf(slot)}` : ""} — ${periodStart} to ${periodEnd}`,
           details: { field: field === "isTrainee" ? "trainee" : field, from: fromValue, to: value },
         });
       }
@@ -705,7 +928,52 @@ export function BranchManagerCommissionTab() {
       setSavingAssign(null);
     }
   };
-  const saveTechBranch = async (tech: ProfileRow, key: string) => {
+  // From the week on screen on: a move made on a past week also pins the week after it to the
+  // old branch (unless that week has its own pick), so only that week changes.
+  const saveTechBranch = async (tech: ProfileRow, key: string, opts: { onlyThisWeek?: boolean } = {}) => {
+    if (weekPicksMissing) return saveTechBranchAllWeeks(tech, key);
+    const start = periodStart;
+    const target: string | null = key ? key : isTechRole(tech) ? null : "";
+    const prevRaw = rawPickAt(tech.id, start);
+    const prev: string | null = prevRaw ? prevRaw.v : isTechRole(tech) ? null : "";
+    const norm = (v: string | null) => (v === null ? normBranch(tech.assigned_branch) : v);
+    if (norm(prev) === norm(target)) return;
+    const nameOfKey = (v: string | null) => (v === null ? `Assigned Branch (${tech.assigned_branch || "none"})` : v === "" ? "Not on the list" : labelOf(v));
+    setSavingAssign(`tech:${tech.id}`);
+    setError(null);
+    try {
+      const saved: TechBranchWeek[] = [];
+      saved.push(await setTechBranchWeek(tech.id, start, target === null || target === "" ? target : labelOf(target), displayName || "someone"));
+      const next = addDaysISO(start, 7);
+      const ownNext = (weekPicks.get(tech.id) ?? []).some((w) => w.weekStart === next);
+      if ((opts.onlyThisWeek || start < weekBounds().start) && !ownNext) {
+        saved.push(await setTechBranchWeek(tech.id, next, prev === null || prev === "" ? prev : labelOf(prev), displayName || "someone"));
+      }
+      setWeekPicks((m) => {
+        const out = new Map(m);
+        const list = (out.get(tech.id) ?? []).filter((w) => !saved.some((x) => x.weekStart === w.weekStart));
+        out.set(tech.id, [...list, ...saved].sort((a, b) => a.weekStart.localeCompare(b.weekStart)));
+        return out;
+      });
+      void logActivity({
+        action: "branch_commission_tech_moved",
+        targetType: "branch_commission_tech_branches",
+        targetId: tech.id,
+        targetLabel: nameOf(tech),
+        details: { week: start, from: nameOfKey(prev), to: nameOfKey(target) },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (isTechBranchWeeksMissing(message)) {
+        setWeekPicksMissing(true);
+        setError("Run migration 0487_branch_commission_tech_branch_weeks.sql in Supabase so a branch can be picked per week.");
+      } else assignmentsError(err);
+    } finally {
+      setSavingAssign(null);
+    }
+  };
+  // Before 0489: one pick for every week.
+  const saveTechBranchAllWeeks = async (tech: ProfileRow, key: string) => {
     if ((techPicks.get(tech.id)?.branchKey ?? "") === key) return;
     const assigned = `Assigned Branch (${tech.assigned_branch || "none"})`;
     const before = techPicks.get(tech.id)?.branch ?? null;
@@ -840,11 +1108,59 @@ export function BranchManagerCommissionTab() {
     );
   };
 
-  const handleNumberBlur = (tech: ProfileRow, field: NumberField, rawValue: string) => {
+  const handleNumberBlur = (tech: ProfileRow, field: NumberField, rawValue: string, slot = "") => {
     const value = Math.max(0, field === "completedTickets" ? Math.round(Number(rawValue) || 0) : Number(rawValue) || 0);
-    const saved = originalRowsRef.current.get(tech.id);
+    const saved = originalRowsRef.current.get(tallyKey(tech.id, slot));
     if (saved ? saved[field] === value : value === 0) return;
-    void saveTechField(tech, field, value);
+    void saveTechField(tech, field, value, slot);
+  };
+  // A second branch this week, added by hand (saved as that branch's row, blank numbers).
+  const addSecondBranch = async (tech: ProfileRow, key: string) => {
+    if (!tallyHasBranchColumn()) {
+      setError("Run migration 0488_branch_commission_tech_tally_branch.sql in Supabase first — a second branch in the same week needs it.");
+      return;
+    }
+    setSavingAssign(`tech:${tech.id}`);
+    setError(null);
+    try {
+      const own = techValues(tech, "");
+      const rowId = await upsertTechCommissionTally(tech.id, periodStart, periodEnd, { isTrainee: own.isTrainee }, key);
+      const row: TechCommissionRow = { id: rowId, profileId: tech.id, periodStart, periodEnd, completionPct: 0, ltpPct: 0, completedTickets: 0, isTrainee: own.isTrainee, updatedAt: new Date().toISOString(), branchKey: key };
+      setRowsByProfileId((prev) => new Map(prev).set(tallyKey(tech.id, key), row));
+      originalRowsRef.current.set(tallyKey(tech.id, key), row);
+      void logActivity({
+        action: "branch_commission_second_branch_added",
+        targetType: "branch_commission_tech_tally",
+        targetId: rowId,
+        targetLabel: `${nameOf(tech)} at ${labelOf(key)} — ${periodStart} to ${periodEnd}`,
+        details: { week: periodStart, branch: labelOf(key) },
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingAssign(null);
+    }
+  };
+  const removeSecondBranch = async (tech: ProfileRow, key: string) => {
+    if (!confirm(`Take ${nameOf(tech)} off ${labelOf(key)} for this week? Their numbers there are removed.`)) return;
+    setSavingAssign(`tech:${tech.id}`);
+    setError(null);
+    try {
+      await deleteTechCommissionTally(tech.id, periodStart, periodEnd, key);
+      setRowsByProfileId((prev) => { const m = new Map(prev); m.delete(tallyKey(tech.id, key)); return m; });
+      originalRowsRef.current.delete(tallyKey(tech.id, key));
+      void logActivity({
+        action: "branch_commission_second_branch_removed",
+        targetType: "branch_commission_tech_tally",
+        targetId: tech.id,
+        targetLabel: `${nameOf(tech)} at ${labelOf(key)} — ${periodStart} to ${periodEnd}`,
+        details: { week: periodStart, branch: labelOf(key) },
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingAssign(null);
+    }
   };
 
   const handlePeriodLabelBlur = async (rawLabel: string) => {
@@ -870,8 +1186,8 @@ export function BranchManagerCommissionTab() {
     }
   };
 
-  const openRowHistory = async (tech: ProfileRow) => {
-    const row = rowsByProfileId.get(tech.id);
+  const openRowHistory = async (tech: ProfileRow, slot = "") => {
+    const row = rowsByProfileId.get(tallyKey(tech.id, slot));
     if (!row) return;
     setRowHistoryTarget({ tallyId: row.id, personName: nameOf(tech) });
     setRowHistoryEntries([]);
@@ -892,22 +1208,22 @@ export function BranchManagerCommissionTab() {
 
   const th = "px-4 py-2.5 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase whitespace-nowrap";
 
-  const numberInput = (tech: ProfileRow, field: NumberField, value: number, hidden: boolean) => {
-    const saving = savingKey === `${tech.id}:${field}`;
-    const locked = isPaid(techBranchKey(tech));
+  const numberInput = (tech: ProfileRow, field: NumberField, value: number, hidden: boolean, slot = "", branchKey = techBranchKey(tech)) => {
+    const saving = savingKey === `${tech.id}|${slot}:${field}`;
+    const locked = isPaid(branchKey);
     if (hidden) return <span className="text-xs text-muted-foreground/60">—</span>;
     return (
       <div className="inline-flex items-center justify-end gap-1">
         {saving && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />}
         <input
-          key={`${tech.id}:${field}:${value}:${periodStart}:${periodEnd}`}
+          key={`${tech.id}|${slot}:${field}:${value}:${periodStart}:${periodEnd}`}
           type="number"
           step={field === "completedTickets" ? "1" : "0.1"}
           min="0"
           max={field === "completedTickets" ? undefined : "100"}
           defaultValue={value === 0 ? "" : value}
           placeholder="0"
-          onBlur={(e) => handleNumberBlur(tech, field, e.target.value)}
+          onBlur={(e) => handleNumberBlur(tech, field, e.target.value, slot)}
           onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
           disabled={saving || migrationMissing || locked || combined}
           title={combined ? "Combined weeks are view-only — pick one week to edit" : locked ? "This branch is marked Paid for this period — undo Paid to change it" : undefined}
@@ -1321,6 +1637,19 @@ export function BranchManagerCommissionTab() {
 
     {/* Technicians — grouped by branch, under its manager */}
     <div className="panel p-0 overflow-hidden mt-4">
+      <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5">
+        <span className="text-xs text-muted-foreground">
+          {notListed.filter((x) => x.main === null).length} people with a technician or manager role aren't on the list
+        </span>
+        <button
+          type="button"
+          disabled={combined}
+          onClick={() => setPersonModal({ mode: "add", branchKey: "" })}
+          className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+        >
+          <Plus className="h-3.5 w-3.5" /> Add technician
+        </button>
+      </div>
       <div className="overflow-x-auto max-h-[75vh] overflow-y-auto">
         <table className="w-full text-sm">
           <thead className="sticky top-0 z-10">
@@ -1368,6 +1697,11 @@ export function BranchManagerCommissionTab() {
                           <span className="text-[11px] text-muted-foreground">
                             {r?.counted ?? 0} counted{r && r.trainees > 0 ? <span className="text-amber-300"> · {r.trainees} trainee{r.trainees === 1 ? "" : "s"}</span> : null}
                           </span>
+                          {g.key && !combined && (
+                            <button type="button" onClick={() => setPersonModal({ mode: "add", branchKey: g.key })} className="inline-flex items-center gap-0.5 text-[11px] text-sky-300 hover:text-sky-200">
+                              <Plus className="h-3 w-3" /> Add
+                            </button>
+                          )}
                           {!unmanaged && hasNumbers(r) && r && (
                             <span className="ml-auto flex items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
                               <span>Completion <span className="text-slate-200 font-semibold">{r.completionPct}%</span></span>
@@ -1378,37 +1712,61 @@ export function BranchManagerCommissionTab() {
                         </div>
                       </td>
                     </tr>
-                    {techs.map((t) => {
-                      const v = techValues(t);
-                      const row = rowsByProfileId.get(t.id);
-                      const savingTrainee = savingKey === `${t.id}:isTrainee`;
+                    {techs.length === 0 && (
+                      <tr className="border-b border-white/5">
+                        <td colSpan={6} className="px-4 py-2 pl-7 text-xs text-muted-foreground">No technicians this week</td>
+                      </tr>
+                    )}
+                    {techs.map((e) => {
+                      const t = e.t;
+                      const v = techValues(t, e.slot, g.key);
+                      const row = rowsByProfileId.get(tallyKey(t.id, e.slot));
+                      const savingTrainee = savingKey === `${t.id}|${e.slot}:isTrainee`;
                       return (
-                        <tr key={t.id} className={`border-b border-white/5 hover:bg-white/[0.03] ${v.isTrainee ? "bg-amber-500/[0.03]" : ""}`}>
+                        <tr key={`${t.id}|${e.slot}`} className={`border-b border-white/5 hover:bg-white/[0.03] ${v.isTrainee ? "bg-amber-500/[0.03]" : ""}`}>
                           <td className="px-4 py-2 pl-7 whitespace-nowrap">
-                            <div className={v.isTrainee ? "text-muted-foreground" : "font-medium"}>{nameOf(t)}</div>
-                            <div className="text-[10px] text-muted-foreground">{roleOf(t)}</div>
-                            <div className="mt-1 flex items-center gap-1.5">
-                              <select
-                                value={techPicks.get(t.id)?.branchKey ?? ""}
-                                onChange={(e) => void saveTechBranch(t, e.target.value)}
-                                disabled={assignmentsMissing || savingAssign !== null || isPaid(techBranchKey(t))}
-                                title="Branch this technician's numbers count under (Branch Commission only — their profile doesn't change)"
-                                className={`glass-input !w-auto text-[10px] py-0.5 px-1.5 rounded-md disabled:opacity-50 ${techPicks.has(t.id) ? "text-sky-300 border-sky-500/40" : "text-muted-foreground"}`}
-                              >
-                                <option value="">Assigned Branch ({t.assigned_branch || "none"})</option>
-                                {allBranchKeys.filter((k) => k !== normBranch(t.assigned_branch)).map((k) => (
-                                  <option key={k} value={k}>{labelOf(k)}</option>
-                                ))}
-                              </select>
-                              {savingAssign === `tech:${t.id}` && <Loader2 className="h-3 w-3 animate-spin text-slate-400" />}
-                            </div>
+                            {(() => {
+                              const own = branchKeyAt(t, periodStart);
+                              const moved = e.slot === "" && isTechRole(t) && !!own && own !== normBranch(t.assigned_branch);
+                              const added = (e.slot === "" && !isTechRole(t)) || (e.slot !== "" && !e.flash);
+                              return (
+                                <>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className={v.isTrainee || !t.is_active ? "text-muted-foreground" : "font-medium"}>{nameOf(t)}</span>
+                                    {deactivatedNote(t)}
+                                    {e.flash && tag(e.slot !== "" && own ? `${e.flash} · from ${labelOf(own)}` : e.flash, "purple", "Flash Tech Calendar trip")}
+                                    {added && tag(e.slot !== "" ? "Added · this week" : "Added", "blue")}
+                                    {moved && tag("Moved", "blue", `Assigned Branch: ${t.assigned_branch || "none"}`)}
+                                  </div>
+                                  {e.days && (
+                                    <div className="text-[10px] text-slate-400" title={e.slot === "" ? "Days here this week — the rest are on the Flash Tech trip" : "Days at this branch this week (Flash Tech trip)"}>
+                                      {e.slot === "" ? "Here " : "Flash "}{e.days}
+                                    </div>
+                                  )}
+                                  <div className="mt-0.5 flex items-center gap-2 text-[10px] text-muted-foreground">
+                                    <span>{roleOf(t)}</span>
+                                    {!combined && e.slot === "" && !isPaid(g.key) && (
+                                      <button type="button" onClick={() => setPersonModal({ mode: "move", person: t })} disabled={savingAssign !== null} className="text-sky-300 hover:text-sky-200 disabled:opacity-40">
+                                        Move
+                                      </button>
+                                    )}
+                                    {!combined && e.slot !== "" && !e.flash && !isPaid(g.key) && (
+                                      <button type="button" onClick={() => void removeSecondBranch(t, e.slot)} disabled={savingAssign !== null} className="text-slate-400 hover:text-rose-300 disabled:opacity-40">
+                                        Remove
+                                      </button>
+                                    )}
+                                    {savingAssign === `tech:${t.id}` && <Loader2 className="h-3 w-3 animate-spin text-slate-400" />}
+                                  </div>
+                                </>
+                              );
+                            })()}
                           </td>
                           <td className="px-4 py-2">
                             <div className="flex items-center gap-1.5">
                               <select
                                 value={v.isTrainee ? "trainee" : "regular"}
-                                onChange={(e) => void saveTechField(t, "isTrainee", e.target.value === "trainee")}
-                                disabled={savingTrainee || migrationMissing || isPaid(techBranchKey(t)) || combined}
+                                onChange={(ev) => void saveTechField(t, "isTrainee", ev.target.value === "trainee", e.slot)}
+                                disabled={savingTrainee || migrationMissing || isPaid(g.key) || combined}
                                 className={`glass-input text-xs py-1 px-2 rounded-md disabled:opacity-50 ${v.isTrainee ? "text-amber-300 border-amber-500/40" : ""}`}
                               >
                                 <option value="regular">Regular</option>
@@ -1417,13 +1775,13 @@ export function BranchManagerCommissionTab() {
                               {savingTrainee && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />}
                             </div>
                           </td>
-                          <td className="px-4 py-2 text-right">{numberInput(t, "completionPct", v.completionPct, v.isTrainee)}</td>
-                          <td className="px-4 py-2 text-right">{numberInput(t, "ltpPct", v.ltpPct, v.isTrainee)}</td>
-                          <td className="px-4 py-2 text-right">{numberInput(t, "completedTickets", v.completedTickets, v.isTrainee)}</td>
+                          <td className="px-4 py-2 text-right">{numberInput(t, "completionPct", v.completionPct, v.isTrainee, e.slot, g.key)}</td>
+                          <td className="px-4 py-2 text-right">{numberInput(t, "ltpPct", v.ltpPct, v.isTrainee, e.slot, g.key)}</td>
+                          <td className="px-4 py-2 text-right">{numberInput(t, "completedTickets", v.completedTickets, v.isTrainee, e.slot, g.key)}</td>
                           <td className="px-2 py-2 text-center">
                             <button
                               type="button"
-                              onClick={() => void openRowHistory(t)}
+                              onClick={() => void openRowHistory(t, e.slot)}
                               disabled={!row || combined}
                               title={row ? "View change history" : "Nothing saved yet for this period"}
                               className="inline-flex items-center justify-center rounded-md p-1.5 text-slate-500 hover:text-white hover:bg-white/10 disabled:opacity-20 disabled:cursor-not-allowed"
@@ -1442,6 +1800,96 @@ export function BranchManagerCommissionTab() {
         </table>
       </div>
     </div>
+
+    {personModal && (() => {
+      const isMove = personModal.mode === "move";
+      const person = isMove ? personModal.person : people.find((x) => x.id === pmPersonId) ?? null;
+      const main = person ? branchKeyAt(person, periodStart) : null;
+      const branch = pmBranch || (personModal.mode === "add" ? personModal.branchKey : "");
+      const close = () => { setPersonModal(null); setPmSearch(""); setPmPersonId(""); setPmBranch(""); setPmScope("on"); };
+      const q = pmSearch.trim().toLowerCase();
+      const choices = notListed.filter(({ p }) => !q || `${nameOf(p)} ${roleOf(p)} ${p.assigned_branch ?? ""}`.toLowerCase().includes(q));
+      // Move: "" = back to Assigned Branch (technicians) / off the list (anyone else).
+      const sameAsNow = !!person && (branch === "" ? main === (isTechRole(person) ? normBranch(person.assigned_branch) : null) : branch === main);
+      const canSave = !!person && (isMove || branch !== "") && !sameAsNow && savingAssign === null;
+      const save = async () => {
+        if (!person) return;
+        if (!isMove && main !== null && pmScope === "week") await addSecondBranch(person, branch);
+        else await saveTechBranch(person, branch, { onlyThisWeek: pmScope === "week" });
+        close();
+      };
+      return createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={close}>
+          <div className="w-full max-w-md space-y-3 rounded-xl border border-white/10 bg-slate-900 p-4 shadow-2xl" onClick={(ev) => ev.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">{isMove ? `Move ${nameOf(person!)}` : "Add technician"}</h3>
+              <button type="button" onClick={close} className="text-slate-400 hover:text-white"><X className="h-4 w-4" /></button>
+            </div>
+
+            {!isMove && (
+              <div className="space-y-1.5">
+                <input autoFocus value={pmSearch} onChange={(ev) => setPmSearch(ev.target.value)} placeholder="Search name" className="glass-input w-full rounded-md px-2 py-1.5 text-sm" />
+                <div className="max-h-56 overflow-y-auto rounded-md border border-white/10">
+                  {choices.length === 0 ? (
+                    <p className="px-3 py-3 text-center text-xs text-muted-foreground">No one found.</p>
+                  ) : (
+                    choices.map(({ p: x, main: m }) => (
+                      <button
+                        key={x.id}
+                        type="button"
+                        onClick={() => setPmPersonId(x.id)}
+                        className={`flex w-full items-center justify-between gap-2 border-b border-white/5 px-3 py-1.5 text-left text-xs hover:bg-white/5 ${pmPersonId === x.id ? "bg-sky-500/15" : ""}`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <span className="font-medium text-white">{nameOf(x)}</span>
+                          {deactivatedNote(x)}
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">{m !== null ? `On the list · ${labelOf(m)}` : roleOf(x)}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+
+            <label className="block text-xs text-slate-300">
+              {isMove ? "Move to" : "Branch"}
+              <select value={branch} onChange={(ev) => setPmBranch(ev.target.value)} className="glass-input mt-1 w-full rounded-md px-2 py-1.5 text-sm">
+                {isMove ? (
+                  <option value="">{isTechRole(person!) ? `Assigned Branch (${person!.assigned_branch || "none"})` : "Take off the list"}</option>
+                ) : (
+                  <option value="">Pick a branch…</option>
+                )}
+                {allBranchKeys.map((k) => <option key={k} value={k}>{labelOf(k)}</option>)}
+              </select>
+            </label>
+
+            <div className="space-y-1.5 text-xs">
+              <label className="flex items-start gap-2">
+                <input type="radio" checked={pmScope === "on"} onChange={() => setPmScope("on")} className="mt-0.5" />
+                <span><span className="font-semibold text-white">From this week on</span></span>
+              </label>
+              <label className="flex items-start gap-2">
+                <input type="radio" checked={pmScope === "week"} onChange={() => setPmScope("week")} className="mt-0.5" />
+                <span>
+                  <span className="font-semibold text-white">Only this week</span>
+                  {!isMove && main !== null && <span className="text-muted-foreground"> — also stays in {labelOf(main)}, with separate numbers</span>}
+                </span>
+              </label>
+            </div>
+            {sameAsNow && <p className="text-[11px] text-amber-300">They're already there this week.</p>}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={close} className="btn text-sm px-3 py-1.5">Cancel</button>
+              <button type="button" disabled={!canSave} onClick={() => void save()} className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-40">
+                {savingAssign !== null && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Save
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      );
+    })()}
 
     <div className="panel p-0 overflow-hidden mt-4">
       <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3 flex-wrap">
