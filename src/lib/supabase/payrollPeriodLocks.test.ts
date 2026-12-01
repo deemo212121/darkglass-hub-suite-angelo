@@ -2,7 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/supabase/client", () => ({ supabase: {} }));
 
-import { EMPTY_REOPEN_SCOPE, isLockedFor, lockStateOf, type PayrollPeriodLock } from "./payrollPeriodLocks";
+import { EMPTY_REOPEN_SCOPE, extendedUntil, isLockedFor, lockStateOf, type PayrollPeriodLock } from "./payrollPeriodLocks";
+
+describe("payroll lock — extending a reopen", () => {
+  it("adds hours and minutes to the current end, not to now", () => {
+    expect(extendedUntil("2026-12-01T18:14:00.000Z", 90)).toBe("2026-12-01T19:44:00.000Z");
+    expect(extendedUntil("2026-12-01T23:30:00.000Z", 60)).toBe("2026-12-02T00:30:00.000Z");
+  });
+});
 
 const now = new Date("2026-11-30T16:00:00Z");
 const lock = (over: Partial<PayrollPeriodLock> = {}): PayrollPeriodLock => ({
