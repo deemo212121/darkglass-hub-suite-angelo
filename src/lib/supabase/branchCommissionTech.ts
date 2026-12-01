@@ -95,7 +95,7 @@ export async function upsertTechCommissionTally(
   fields: TechCommissionFields,
   branchKey = ""
 ): Promise<string> {
-  if (branchKey && !hasBranchColumn) throw new Error("Run migration 0488_branch_commission_tech_tally_branch.sql in Supabase first — a second branch in the same week needs it.");
+  if (branchKey && !hasBranchColumn) throw new Error("Run migration 0490_branch_commission_tech_tally_branch.sql in Supabase first — a second branch in the same week needs it.");
   const patch: Record<string, unknown> = { profile_id: profileId, period_start: periodStart, period_end: periodEnd };
   if (hasBranchColumn) patch.branch_key = branchKey;
   if ("completionPct" in fields) patch.completion_pct = fields.completionPct;

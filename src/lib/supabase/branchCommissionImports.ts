@@ -7,6 +7,7 @@ import { supabase } from "./client";
 import { deleteTechCommissionTally, getTechCommissionTally, upsertTechCommissionTally } from "./branchCommissionTech";
 import { getBranchPeriods, upsertBranchPeriod, type BranchPeriodRow } from "./branchCommissionBranchPeriod";
 import { branchMatchKey } from "@/lib/branchName";
+import { setBranchManagerWeek, deleteBranchManagerWeek } from "./branchCommissionAssignments";
 
 type TechBefore = { completionPct: number; ltpPct: number; completedTickets: number; isTrainee: boolean };
 type BranchBefore = Pick<BranchPeriodRow, "flashTech" | "damages" | "damageCount" | "ticketsOverride" | "note" | "paidAt" | "paidBy" | "paidByName">;
@@ -15,6 +16,8 @@ export interface ImportSnapshot {
   periods: Array<{ start: string; end: string }>;
   techs: Array<{ profileId: string; start: string; end: string; before: TechBefore | null }>;
   branches: Array<{ branch: string; start: string; end: string; before: BranchBefore | null }>;
+  /** Weekly BM rows (0493) the import set: before = that week's own row (null = there was none). */
+  bms?: Array<{ branch: string; weekStart: string; before: { profileId: string | null } | null }>;
 }
 
 export interface BranchCommissionImport {
@@ -57,6 +60,12 @@ export class ImportRecorder {
     this.seen.add(k);
     const w = await this.week(start, end);
     this.snapshot.techs.push({ profileId, start, end, before: w.techs.get(profileId) ?? null });
+  }
+  bm(branch: string, weekStart: string, before: { profileId: string | null } | null) {
+    const k = `m|${branchMatchKey(branch)}|${weekStart}`;
+    if (this.seen.has(k)) return;
+    this.seen.add(k);
+    (this.snapshot.bms ??= []).push({ branch, weekStart, before });
   }
   async branch(branch: string, start: string, end: string) {
     const k = `b|${branchMatchKey(branch)}|${start}|${end}`;
@@ -137,6 +146,14 @@ export async function revertImport(rec: BranchCommissionImport, revertedByName: 
       }
     } catch (err) {
       failed.push(`${b.branch} ${b.start}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  for (const m of s.bms ?? []) {
+    try {
+      if (m.before) await setBranchManagerWeek(m.branch, m.weekStart, m.before.profileId, revertedByName || "Revert");
+      else await deleteBranchManagerWeek(branchMatchKey(m.branch), m.weekStart);
+    } catch (err) {
+      failed.push(`BM for ${m.branch} ${m.weekStart}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   for (const p of s.periods) {

@@ -85,3 +85,43 @@ export async function setTechBranchWeek(profileId: string, weekStart: string, br
   if (error) throw new Error(error.message);
   return { profileId, weekStart, branchKey, branch: branch || null };
 }
+
+/**
+ * Per-week BM picks for a branch (migration 0493): a week uses the newest row
+ * on or before it. profileId null = back to Assigned Branch + Approval Chain.
+ */
+export interface BranchManagerWeek { branchKey: string; branch: string | null; weekStart: string; profileId: string | null }
+
+/** Rows dated this early stand for "every week before" (no real period starts before it). */
+export const BM_WEEKS_EARLIEST = "2000-01-02";
+
+export function isBranchManagerWeeksMissing(message: string): boolean {
+  return /branch_commission_branch_manager_weeks/i.test(message) && /does not exist|schema cache|could not find/i.test(message);
+}
+
+export async function getBranchManagerWeeks(): Promise<BranchManagerWeek[]> {
+  const { data, error } = await supabase
+    .from("branch_commission_branch_manager_weeks")
+    .select("branch_key, branch, week_start, profile_id")
+    .order("week_start");
+  if (error) throw new Error(error.message);
+  return (data ?? []).map((r: any) => ({ branchKey: r.branch_key, branch: r.branch, weekStart: r.week_start, profileId: r.profile_id }));
+}
+
+/** Set a branch's BM from weekStart on. profileId null = back to Assigned Branch + Approval Chain. */
+export async function setBranchManagerWeek(branch: string, weekStart: string, profileId: string | null, byName: string): Promise<BranchManagerWeek> {
+  const branchKey = branchMatchKey(branch);
+  const { error } = await supabase
+    .from("branch_commission_branch_manager_weeks")
+    .upsert(
+      { branch_key: branchKey, branch, week_start: weekStart, profile_id: profileId, set_by_name: byName },
+      { onConflict: "company_id,branch_key,week_start" },
+    );
+  if (error) throw new Error(error.message);
+  return { branchKey, branch, weekStart, profileId };
+}
+
+export async function deleteBranchManagerWeek(branchKey: string, weekStart: string): Promise<void> {
+  const { error } = await supabase.from("branch_commission_branch_manager_weeks").delete().eq("branch_key", branchKey).eq("week_start", weekStart);
+  if (error) throw new Error(error.message);
+}

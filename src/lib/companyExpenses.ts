@@ -29,6 +29,48 @@ export interface CompanyExpense {
   createdByName: string | null;
   createdAt: string;
   updatedByName: string | null;
+  /** What the expense is made of (migration 0494) — shown when the row is expanded. */
+  breakdown: CompanyExpenseBreakdown;
+}
+
+/**
+ * The table under one expense. Its own headings (renamed / added per expense),
+ * one text cell per heading on each row, and the money column last (totalled
+ * against the expense amount).
+ */
+export interface CompanyExpenseBreakdown {
+  columns: string[];
+  amountLabel: string;
+  lines: Array<{ cells: string[]; amount: number }>;
+}
+
+export const DEFAULT_BREAKDOWN_COLUMNS = ["Date", "Name", "Service", "Location"];
+export const emptyBreakdown = (): CompanyExpenseBreakdown => ({ columns: [...DEFAULT_BREAKDOWN_COLUMNS], amountLabel: "Amount", lines: [] });
+
+/** Reads the saved JSON (also the first [{date, name, service, location, amount}] shape). */
+export function parseBreakdown(raw: unknown): CompanyExpenseBreakdown {
+  if (Array.isArray(raw)) {
+    return {
+      ...emptyBreakdown(),
+      lines: raw.filter((b) => b && typeof b === "object").map((b: any) => ({
+        cells: [b.date, b.name, b.service, b.location].map((v) => (typeof v === "string" ? v : "")),
+        amount: Number(b.amount) || 0,
+      })),
+    };
+  }
+  if (raw && typeof raw === "object") {
+    const r = raw as any;
+    const columns: string[] = Array.isArray(r.columns) ? r.columns.map((c: unknown) => String(c ?? "")) : [...DEFAULT_BREAKDOWN_COLUMNS];
+    return {
+      columns,
+      amountLabel: typeof r.amountLabel === "string" && r.amountLabel.trim() ? r.amountLabel : "Amount",
+      lines: (Array.isArray(r.lines) ? r.lines : []).filter((l: any) => l && typeof l === "object").map((l: any) => ({
+        cells: columns.map((_, i) => String((Array.isArray(l.cells) ? l.cells[i] : "") ?? "")),
+        amount: Number(l.amount) || 0,
+      })),
+    };
+  }
+  return emptyBreakdown();
 }
 
 export interface CompanyExpenseFile {
