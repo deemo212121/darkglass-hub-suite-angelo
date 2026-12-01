@@ -22,8 +22,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { CheckCircle2, ChevronLeft, ChevronRight, Download, ExternalLink, FileSpreadsheet, LayoutGrid, List, Loader2, Pencil, Plus, Route, Trash2 } from "lucide-react";
+import { CheckCircle2, ChevronLeft, ChevronRight, Download, ExternalLink, FileSpreadsheet, History, LayoutGrid, List, Loader2, Pencil, Plus, Route, Trash2 } from "lucide-react";
 import { DailyMileageImportModal } from "@/components/DailyMileageImportModal";
+import { BulkChangeHistoryModal } from "@/components/BulkChangeHistoryModal";
+import { readRows, trySaveBulkChange } from "@/lib/supabase/bulkChangeHistory";
 import { DayTripsModal, StatusBadge, TripEditor } from "@/components/DailyMileageTripModals";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useAuth } from "@/lib/auth";
@@ -103,7 +105,7 @@ const statusEdge = (s: MileageStatus | "mixed" | null) =>
 const hasDetails = (t: TechMileageTrip) => !!(t.excludedMiles || t.exclusionReason || t.vehicle || t.branch || t.ticketRefs || t.totalMapUrl || t.eligibleMapUrl || t.notes || t.status !== "pending");
 
 export function DailyMileagePage({ mod, sub }: Props) {
-  const { uid } = useAuth();
+  const { uid, displayName } = useAuth();
   const navigate = useNavigate();
   const goBack = useSmartBack(() => navigate({ to: "/m/$module", params: { module: mod.slug } }));
 
@@ -153,6 +155,7 @@ export function DailyMileagePage({ mod, sub }: Props) {
   const [onlyWithMiles, setOnlyWithMiles] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [importing, setImporting] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   /** The open day (grid) and the trip being edited / added. */
   const [openDay, setOpenDay] = useState<{ profileId: string; date: string } | null>(null);
   const [editing, setEditing] = useState<{ trip: TechMileageTrip | null; profileId?: string; workDate?: string } | null>(null);
@@ -427,11 +430,24 @@ export function DailyMileagePage({ mod, sub }: Props) {
 
   const bulkDelete = async () => {
     const ids = [...selected];
-    if (!ids.length || bulkBusy || !window.confirm(`Delete ${ids.length} trip${ids.length === 1 ? "" : "s"}? This can't be undone.`)) return;
+    if (!ids.length || bulkBusy || !window.confirm(`Delete ${ids.length} trip${ids.length === 1 ? "" : "s"}?
+
+A copy is kept in History, so it can be Reverted.`)) return;
     setBulkBusy(true);
     try {
+      const before = await readRows("tech_daily_mileage", ids).catch(() => null);
       await deleteTrips(ids);
       applySaved([], ids);
+      if (before) {
+        const { error: histErr } = await trySaveBulkChange({
+          module: "daily-mileage",
+          action: "delete",
+          label: `Deleted ${ids.length} trip${ids.length === 1 ? "" : "s"}`,
+          entries: [...before.values()].map((row) => ({ table: "tech_daily_mileage", id: String(row.id), before: row, after: null })),
+          byName: displayName || "someone",
+        });
+        if (histErr) toast.warning(`Deleted, but not kept in History: ${histErr}`);
+      }
       toast.success(`Deleted ${ids.length} trip${ids.length === 1 ? "" : "s"}.`);
     } catch (e) {
       toast.error(`Couldn't delete: ${e instanceof Error ? e.message : String(e)}`);
@@ -631,6 +647,9 @@ export function DailyMileagePage({ mod, sub }: Props) {
             </button>
             <button type="button" onClick={() => setImporting(true)} className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600">
               <FileSpreadsheet className="h-3.5 w-3.5" /> Import
+            </button>
+            <button type="button" onClick={() => setShowHistory(true)} title="Bulk deletes and imports, with Revert" className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700">
+              <History className="h-3.5 w-3.5" /> History
             </button>
             <button type="button" onClick={() => void exportExcel()} disabled={exporting || (view === "grid" ? !rows.length : !listTrips.length)} className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50">
               {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} Export Excel
@@ -964,6 +983,21 @@ export function DailyMileagePage({ mod, sub }: Props) {
             }}
           />
         )}
+        {showHistory && (
+          <BulkChangeHistoryModal
+            module="daily-mileage"
+            title="Daily Mileage — History"
+            actorName={displayName || "someone"}
+            canRevert
+            describe={(e) => {
+              const r = (e.before ?? e.after ?? {}) as Record<string, unknown>;
+              const who = people.find((p) => p.id === r.profile_id);
+              return `${who?.display_name || who?.email || "—"} · ${r.work_date ?? ""} · ${r.miles ?? 0} mi${r.status && r.status !== "pending" ? ` · ${r.status}` : ""}`;
+            }}
+            onChanged={() => loadPeriod()}
+            onClose={() => setShowHistory(false)}
+          />
+        )}
         {importing && (
           <DailyMileageImportModal
             // Anyone a sheet name could be: technicians outside the Philippines, active or not.
@@ -971,6 +1005,7 @@ export function DailyMileagePage({ mod, sub }: Props) {
               .filter((p) => !isPhBranch(p) && hasAnyTechnicianPayRole(p.role, p.extra_roles))
               .map((p) => ({ id: p.id, name: p.display_name || p.email || "—", branch: p.assigned_branch || "", active: p.is_active !== false }))}
             monthHint={(range.start || todayISO()).slice(0, 7)}
+            actorName={displayName || "someone"}
             onClose={() => setImporting(false)}
             onSaved={(n) => { setImporting(false); toast.success(n ? `Imported ${n} trip${n === 1 ? "" : "s"}.` : "Nothing new — every day in the file was already saved."); void loadPeriod(); }}
           />

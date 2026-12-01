@@ -26,6 +26,7 @@ import { LateTicketCompletionModal } from "@/components/LateTicketCompletionModa
 import { TicketSearchFab } from "@/components/TicketSearchFab";
 import { FloatingMessenger } from "@/components/FloatingMessenger";
 import { PageLoadTracker } from "@/components/PageLoadTracker";
+import { reportPageCrash } from "@/lib/clientErrors";
 import { SessionKickedOutBanner } from "@/components/SessionKickedOutBanner";
 import { ViewAsRoleBanner } from "@/components/ViewAsRoleBanner";
 import { TechnicianLocationTracker } from "@/components/TechnicianLocationTracker";
@@ -56,6 +57,8 @@ function NotFoundComponent() {
 
 function ErrorComponent({ error, reset }: { error: Error; reset: () => void }) {
   console.error(error);
+  // Screen Errors (AHS Server Status): a page that failed to show.
+  useEffect(() => reportPageCrash(error), [error]);
   const router = useRouter();
   return (
     <RouteLoadError error={error}>

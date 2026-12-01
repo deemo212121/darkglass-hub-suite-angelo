@@ -126,6 +126,7 @@ const GettingStartedGuidePage = lazy(() => import("@/components/GettingStartedGu
 const ServerStatusPage = lazy(() => import("@/components/ServerStatusPage").then((m) => ({ default: m.ServerStatusPage })));
 const TeamUpdatesPage = lazy(() => import("@/components/TeamUpdatesPanel").then((m) => ({ default: m.TeamUpdatesPage })));
 const PageSpeedPage = lazy(() => import("@/components/PageSpeedPage").then((m) => ({ default: m.PageSpeedPage })));
+const ScreenErrorsPage = lazy(() => import("@/components/ScreenErrorsPage").then((m) => ({ default: m.ScreenErrorsPage })));
 const ApproverGuidePage = lazy(() => import("@/components/ApproverGuidePage").then((m) => ({ default: m.ApproverGuidePage })));
 const BizOpsGuidePage = lazy(() => import("@/components/BizOpsGuidePage").then((m) => ({ default: m.BizOpsGuidePage })));
 const PreAuthPage = lazy(() => import("@/components/PreAuthPage").then((m) => ({ default: m.PreAuthPage })));
@@ -695,6 +696,8 @@ function SubModule() {
         ? <ServerStatusPage />
         : (sub as any).custom === "page-speed"
         ? <PageSpeedPage />
+        : (sub as any).custom === "screen-errors"
+        ? <ScreenErrorsPage />
         : (sub as any).custom === "team-updates"
         ? <TeamUpdatesPage />
         : (sub as any).custom === "approver-guide"

@@ -68,6 +68,8 @@ import {
 import { TruckStockImportModal, type ImportSave } from "@/components/TruckStockImportModal";
 import { PasswordGateModal } from "@/components/PasswordGateModal";
 import { TruckStockBranchDeleteModal } from "@/components/TruckStockBranchDeleteModal";
+import { BulkChangeHistoryModal } from "@/components/BulkChangeHistoryModal";
+import { diffEntries, readRows, trySaveBulkChange } from "@/lib/supabase/bulkChangeHistory";
 import { needsPassword } from "@/lib/passwordChecks";
 
 const TRUCK_STOCK_IMPORT_CHECK = "truck-stock-import";
@@ -179,6 +181,7 @@ export function TruckStockPanel() {
   const [askingImportPassword, setAskingImportPassword] = useState(false);
   // Delete a whole branch's list (Admin and above, password every time — migration 0484).
   const [showBranchDelete, setShowBranchDelete] = useState(false);
+  const [showImportHistory, setShowImportHistory] = useState(false);
   const importUnlockedAt = useRef(0);
   const IMPORT_UNLOCK_MS = 2 * 60_000;
   const [usagePartNo, setUsagePartNo] = useState<string | null>(null);
@@ -616,6 +619,21 @@ export function TruckStockPanel() {
       const where = save.backup.branches.length === 1 ? `_${save.backup.branches[0].replace(/[^A-Za-z0-9]+/g, "_")}` : "";
       await downloadTruckStockXlsx(`truck_stock_before_import${where}`, exportData(save.backup.rows));
     }
+    // History (migration 0485): copy every row the import can touch now, so it can be Reverted.
+    const stockKey = (b: string, pn: string) => `${b.trim()}|${pn.trim()}`;
+    const usedKey = (b: string, pn: string, t: string) => `${b.trim()}|${pn.trim()}|${t.trim()}`;
+    const upsertKeys = new Set(save.upserts.map((u) => stockKey(u.branch, u.partNo)));
+    const usedKeys = new Set(save.usedUpserts.map((u) => usedKey(u.branch, u.partNo, u.ticketNo)));
+    const stockIds = new Set([
+      ...save.renames.map((r) => r.id),
+      ...save.removeIds,
+      ...rows.filter((r) => upsertKeys.has(stockKey(r.branch, r.partNo))).map((r) => r.id),
+    ]);
+    const usedIds = new Set((usedRows ?? []).filter((u) => usedKeys.has(usedKey(u.branch, u.partNo, u.ticketNo))).map((u) => u.id));
+    const before = await Promise.all([readRows("truck_stock", [...stockIds]), readRows("truck_stock_used", [...usedIds])]).catch((err) => {
+      console.warn("Import history: couldn't copy the rows first", err);
+      return null;
+    });
     // Look-alikes taking the file's part number first, so the upsert below hits the renamed rows (throws, saving nothing, if it can't).
     if (save.renames.length > 0) await renameTruckStockRows(save.renames);
     const total = save.upserts.length + save.usedUpserts.length;
@@ -623,9 +641,11 @@ export function TruckStockPanel() {
     // Only remove once everything else saved, so a failed batch never leaves a branch emptier than the file.
     if (errors.length === 0 && save.removeIds.length > 0) await deleteTruckStockRows(save.removeIds);
     let usedErrors: string[] = [];
+    let freshUsed: TruckStockUsedRow[] | null = null;
     if (save.usedUpserts.length > 0) {
       usedErrors = (await bulkUpsertTruckStockUsed(save.usedUpserts, (done) => onProgress(save.upserts.length + done, total))).errors;
-      setUsedRows(await getTruckStockUsed());
+      freshUsed = await getTruckStockUsed();
+      setUsedRows(freshUsed);
       setTicketsInApp(null);
     }
     // MISSING / LOST parts → the Missing list (migration 0478).
@@ -642,9 +662,31 @@ export function TruckStockPanel() {
           : `; missing parts didn't save (${message})`;
       }
     }
-    setRows(await getTruckStock());
+    const freshRows = await getTruckStock();
+    setRows(freshRows);
     setImportFile(null);
     const branches = [...new Set([...save.upserts.map((r) => r.branch), ...save.usedUpserts.map((r) => r.branch), ...(save.backup?.branches ?? [])])].sort();
+    // History: the same rows (plus the ones the import added) as they are now.
+    let historyText = "";
+    if (before) {
+      try {
+        for (const r of freshRows) if (upsertKeys.has(stockKey(r.branch, r.partNo))) stockIds.add(r.id);
+        for (const u of freshUsed ?? []) if (usedKeys.has(usedKey(u.branch, u.partNo, u.ticketNo))) usedIds.add(u.id);
+        const [afterStock, afterUsed] = await Promise.all([readRows("truck_stock", [...stockIds]), readRows("truck_stock_used", [...usedIds])]);
+        const { error: histErr } = await trySaveBulkChange({
+          module: "truck-stock",
+          action: "import",
+          label: `Import ${fileName} (${branches.join(", ") || "no branch"})`,
+          entries: [...diffEntries("truck_stock", before[0], afterStock), ...diffEntries("truck_stock_used", before[1], afterUsed)],
+          byName: displayName || "Admin",
+        });
+        if (histErr) historyText = ` (not kept in History: ${histErr})`;
+      } catch (err) {
+        historyText = ` (not kept in History: ${err instanceof Error ? err.message : String(err)})`;
+      }
+    } else {
+      historyText = " (not kept in History: couldn't copy the rows first)";
+    }
     const removed = errors.length === 0 ? save.removeIds.length : 0;
     void logModuleActivity({
       module: "truck-stock",
@@ -660,7 +702,7 @@ export function TruckStockPanel() {
         ? { ok: false, text: `${fileName}: ${errors.length} batch(es) didn't save (${errors[0]})${save.removeIds.length ? "; nothing was removed" : ""}. Import it again to retry.` }
         : usedErrors.length > 0
           ? { ok: false, text: `${fileName}: stock saved, but ${usedErrors.length} batch(es) of used parts didn't (${usedErrors[0]}). Import it again to retry.` }
-          : { ok: true, text: `Imported ${fileName}: ${save.added} added, ${save.updated} updated${save.removeIds.length ? `, ${save.removeIds.length} removed` : ""}${usedText}${missingText}.` },
+          : { ok: true, text: `Imported ${fileName}: ${save.added} added, ${save.updated} updated${save.removeIds.length ? `, ${save.removeIds.length} removed` : ""}${usedText}${missingText}.${historyText || " Revert it from Import History."}` },
     );
   };
 
@@ -791,6 +833,17 @@ export function TruckStockPanel() {
             <Trash2 className="h-4 w-4" /> Delete branch stock
           </button>
         )}
+        {canImport && (
+          <button
+            type="button"
+            onClick={() => setShowImportHistory(true)}
+            disabled={busy || loading}
+            title="Every Truck Stock import, with Revert"
+            className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-slate-800 px-3 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+          >
+            <History className="h-4 w-4" /> Import History
+          </button>
+        )}
         <input
           ref={fileInputRef}
           type="file"
@@ -905,6 +958,15 @@ export function TruckStockPanel() {
               <option key={s.value} value={s.value}>{s.label}</option>
             ))}
           </select>
+          {(search || branchFilter || statusFilter) && (
+            <button
+              type="button"
+              onClick={() => { setSearch(""); setBranchFilter(""); setStatusFilter(""); }}
+              className="rounded border border-white/15 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/10"
+            >
+              Clear filters
+            </button>
+          )}
           <div className="text-xs text-slate-400">
             {view === "used"
               ? `${filteredUsed.length} of ${(usedRows ?? []).length} used parts`
@@ -1084,6 +1146,25 @@ export function TruckStockPanel() {
           />
         ) : null}
 
+        {showImportHistory && canImport ? (
+          <BulkChangeHistoryModal
+            module="truck-stock"
+            title="Truck Stock — Import History"
+            actorName={displayName || "Admin"}
+            gateKey="truck-stock-import"
+            canRevert={canImport}
+            describe={(e) => {
+              const r = (e.after ?? e.before ?? {}) as Record<string, unknown>;
+              const qty = e.before && e.after && e.before.quantity !== e.after.quantity ? ` (qty ${e.before.quantity} → ${e.after.quantity})` : "";
+              return `${e.table === "truck_stock_used" ? "Used · " : ""}${r.branch ?? ""} · ${r.part_no ?? ""}${r.ticket_no ? ` · #${r.ticket_no}` : ""}${qty}`;
+            }}
+            onChanged={async () => {
+              setRows(await getTruckStock());
+              getTruckStockUsed().then(setUsedRows).catch(() => {});
+            }}
+            onClose={() => setShowImportHistory(false)}
+          />
+        ) : null}
         {showBranchDelete && canImport ? (
           <TruckStockBranchDeleteModal
             branchOptions={branchOptions}
@@ -1126,6 +1207,7 @@ export function TruckStockPanel() {
             existing={rows}
             existingUsed={usedRows}
             branchOptions={branchOptions}
+            onEbayByRow={onEbayByRow}
             onApply={handleApplyImport}
             onClose={() => setImportFile(null)}
           />

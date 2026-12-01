@@ -819,6 +819,19 @@ export function TicketList({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
     setColumnFilters((prev) => ({ ...prev, [key]: next }));
   };
 
+  const anyFilterSet =
+    !!(searchQuery || repairStatusFilter || startDateFilter || endDateFilter || locationFilter || ticketSourceFilter || statusGroupFilter || misdiagnosedOnlyFilter) ||
+    Object.values(columnFilters).some((v) => v.size > 0);
+  const clearAllFilters = () => {
+    setSearchQuery(""); setRepairStatusFilter(""); setStartDateFilter(""); setEndDateFilter("");
+    setLocationFilter(""); setTicketSourceFilter(""); setStatusGroupFilter(""); setMisdiagnosedOnlyFilter(false);
+    setColumnFilters(() => {
+      const init = {} as Record<ColumnFilterKey, Set<string>>;
+      for (const k of COLUMN_FILTER_KEYS) init[k] = new Set<string>();
+      return init;
+    });
+  };
+
   // Any filter changing invalidates whatever page we were on.
   useEffect(() => {
     setCurrentPage(1);
@@ -1340,6 +1353,13 @@ export function TicketList({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
                 <option value="cancelled">Cancelled</option>
               </select>
             </div>
+            {anyFilterSet && (
+              <div className="flex justify-end">
+                <button type="button" onClick={clearAllFilters} className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700">
+                  Clear filters
+                </button>
+              </div>
+            )}
 
             {/* "Show Misdiagnosed" — manager-tier only, same allow-list as
                 the Misdiagnosed checkbox on the ticket detail page. Sits
