@@ -53,3 +53,35 @@ export async function setTechBranchPick(profileId: string, branch: string | null
     .upsert({ profile_id: profileId, branch_key: branchMatchKey(branch), branch }, { onConflict: "company_id,profile_id" });
   if (error) throw new Error(error.message);
 }
+
+/**
+ * Per-week branch picks (migration 0487): a week uses the newest row on or
+ * before it. branchKey null = Assigned Branch, "" = not on the list that week.
+ */
+export interface TechBranchWeek { profileId: string; weekStart: string; branchKey: string | null; branch: string | null }
+
+export function isTechBranchWeeksMissing(message: string): boolean {
+  return /branch_commission_tech_branch_weeks/i.test(message) && /does not exist|schema cache|could not find/i.test(message);
+}
+
+export async function getTechBranchWeeks(): Promise<TechBranchWeek[]> {
+  const { data, error } = await supabase
+    .from("branch_commission_tech_branch_weeks")
+    .select("profile_id, week_start, branch_key, branch")
+    .order("week_start");
+  if (error) throw new Error(error.message);
+  return (data ?? []).map((r: any) => ({ profileId: r.profile_id, weekStart: r.week_start, branchKey: r.branch_key, branch: r.branch }));
+}
+
+/** Set one person's branch from this week on. branch null = Assigned Branch, "" = off the list. */
+export async function setTechBranchWeek(profileId: string, weekStart: string, branch: string | null, byName: string): Promise<TechBranchWeek> {
+  const branchKey = branch === null ? null : branch === "" ? "" : branchMatchKey(branch);
+  const { error } = await supabase
+    .from("branch_commission_tech_branch_weeks")
+    .upsert(
+      { profile_id: profileId, week_start: weekStart, branch_key: branchKey, branch: branch || null, set_by_name: byName },
+      { onConflict: "company_id,profile_id,week_start" },
+    );
+  if (error) throw new Error(error.message);
+  return { profileId, weekStart, branchKey, branch: branch || null };
+}

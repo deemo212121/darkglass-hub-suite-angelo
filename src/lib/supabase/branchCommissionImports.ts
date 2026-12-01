@@ -4,7 +4,7 @@
  * the import created are removed, rows it changed get their old values.
  */
 import { supabase } from "./client";
-import { getTechCommissionTally, upsertTechCommissionTally } from "./branchCommissionTech";
+import { deleteTechCommissionTally, getTechCommissionTally, upsertTechCommissionTally } from "./branchCommissionTech";
 import { getBranchPeriods, upsertBranchPeriod, type BranchPeriodRow } from "./branchCommissionBranchPeriod";
 import { branchMatchKey } from "@/lib/branchName";
 
@@ -40,7 +40,8 @@ export class ImportRecorder {
       this.weeks.set(
         k,
         Promise.all([getTechCommissionTally(start, end), getBranchPeriods(start, end).catch(() => [])]).then(([t, b]) => ({
-          techs: new Map(t.map((r) => [r.profileId, { completionPct: r.completionPct, ltpPct: r.ltpPct, completedTickets: r.completedTickets, isTrainee: r.isTrainee }])),
+          // Imports fill each person's own-branch row only.
+          techs: new Map(t.filter((r) => !r.branchKey).map((r) => [r.profileId, { completionPct: r.completionPct, ltpPct: r.ltpPct, completedTickets: r.completedTickets, isTrainee: r.isTrainee }])),
           branches: new Map(b.map((r) => [r.branchKey, r])),
         }))
       );
@@ -115,13 +116,7 @@ export async function revertImport(rec: BranchCommissionImport, revertedByName: 
       if (t.before) {
         await upsertTechCommissionTally(t.profileId, t.start, t.end, t.before);
       } else {
-        const { error } = await supabase
-          .from("branch_commission_tech_tally")
-          .delete()
-          .eq("profile_id", t.profileId)
-          .eq("period_start", t.start)
-          .eq("period_end", t.end);
-        if (error) throw new Error(error.message);
+        await deleteTechCommissionTally(t.profileId, t.start, t.end);
       }
     } catch (err) {
       failed.push(`Technician ${t.profileId} ${t.start}: ${err instanceof Error ? err.message : String(err)}`);

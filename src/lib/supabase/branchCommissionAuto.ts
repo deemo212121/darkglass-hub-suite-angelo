@@ -81,3 +81,31 @@ function nextDay(iso: string): string {
   dt.setDate(dt.getDate() + 1);
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 }
+
+export interface FlashStay {
+  profileId: string | null;
+  name: string;
+  destination: string;
+  startDate: string;
+  endDate: string;
+}
+
+/** Flashtech trips (not cancelled) overlapping the dates — who went where, when. Read-only. */
+export async function getFlashStays(start: string, end: string): Promise<FlashStay[]> {
+  const { data, error } = await supabase
+    .from("flash_tech_trips")
+    .select("technician_profile_id, technician_name, destination_location, start_date, end_date, trip_type, status_override")
+    .lte("start_date", end)
+    .gte("end_date", start)
+    .limit(5000);
+  if (error) throw new Error(error.message);
+  return (data ?? [])
+    .filter((t: any) => (t.trip_type ?? "Flashtech") === "Flashtech" && t.status_override !== "Cancelled" && t.start_date && t.end_date)
+    .map((t: any) => ({
+      profileId: t.technician_profile_id ?? null,
+      name: t.technician_name ?? "",
+      destination: t.destination_location ?? "",
+      startDate: t.start_date,
+      endDate: t.end_date,
+    }));
+}
