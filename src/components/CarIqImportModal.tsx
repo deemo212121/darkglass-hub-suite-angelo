@@ -153,6 +153,7 @@ export function CarIqImportModal({
         }, t.transactions.map((x) => ({
           date: x.date,
           time: x.time,
+          ...(x.posted ? { posted: x.posted } : {}),
           driver: titleCase(x.driver),
           vehicle: x.vehicle,
           service: x.service,

@@ -18,6 +18,8 @@ export interface CarIqTransaction {
   date: string;
   /** "07:55" local time, or "". */
   time: string;
+  /** "YYYY-MM-DD" Car IQ posted the charge (usually the day after) — the date its weekly invoice goes by. "" when the report has none. */
+  posted?: string;
   city: string;
   state: string;
   vehicle: string;
@@ -73,6 +75,7 @@ export function parseCarIqReport(summary: unknown[][], all: Record<string, unkno
       driver,
       total,
       date: excelDate(r["LOCAL DATE"]) || excelDate(r["PACIFIC DATE"]),
+      posted: excelDate(r["POSTED DATE"]),
       time: (/^(\d{1,2}:\d{2})/.exec(clean(local ? r["LOCAL TIME"] : r["PACIFIC TIME"])) ?? [])[1] ?? "",
       city,
       state,

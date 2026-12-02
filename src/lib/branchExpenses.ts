@@ -128,6 +128,8 @@ export interface BranchExpenseLine {
   date: string;
   /** "07:55" local time, when known. */
   time: string;
+  /** Car IQ: the day the charge posted — the date the invoice counts it on (and the date picker filters by). */
+  posted?: string;
   driver: string;
   vehicle: string;
   service: string;
