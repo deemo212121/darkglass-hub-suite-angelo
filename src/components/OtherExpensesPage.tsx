@@ -362,10 +362,31 @@ export function OtherExpensesPage({ onEditRecord }: {
   };
 
   // Date range → everything below; category + branch + search → cards, report and list.
-  const inRange = useMemo(
-    () => (rows ?? []).filter((e) => (!dateFrom || e.expenseDate >= dateFrom) && (!dateTo || e.expenseDate <= dateTo)),
-    [rows, dateFrom, dateTo],
-  );
+  // A bill is saved on the 1st of its month, so the range is matched by what's inside it:
+  // bills with dated transactions keep only the transactions in the range (amount = their sum);
+  // bills without (rent, utilities, payroll…) count when their billing period — else their month — touches the range.
+  const inRange = useMemo(() => {
+    const out: BranchExpense[] = [];
+    const lo = dateFrom || "0000-01-01";
+    const hi = dateTo || "9999-12-31";
+    for (const e of rows ?? []) {
+      const dated = e.lineItems.filter((l) => /^\d{4}-\d{2}-\d{2}/.test(l.date || ""));
+      if (dated.length && dated.length === e.lineItems.length) {
+        const keep = e.lineItems.filter((l) => l.date.slice(0, 10) >= lo && l.date.slice(0, 10) <= hi);
+        if (!keep.length) continue;
+        if (keep.length === e.lineItems.length) { out.push(e); continue; }
+        out.push({ ...e, lineItems: keep, amount: Math.round(keep.reduce((s, l) => s + (Number(l.amount) || 0), 0) * 100) / 100 });
+        continue;
+      }
+      const m = monthBounds(e.expenseDate.slice(0, 7));
+      const start = e.periodStart || m.from;
+      const end = e.periodEnd || (e.periodStart ? e.periodStart : m.to);
+      if (start <= hi && end >= lo) out.push(e);
+    }
+    return out;
+  }, [rows, dateFrom, dateTo]);
+  /** The saved bill (all its transactions) — Edit / Delete always work on this, never the date-trimmed copy. */
+  const fullBill = (e: BranchExpense) => (rows ?? []).find((r) => r.id === e.id) ?? e;
   const matchesSearch = (e: BranchExpense) =>
     !search.trim() || `${e.branch} ${e.vendor} ${e.notes} ${branchExpenseCategoryText(e)}`.toLowerCase().includes(search.trim().toLowerCase());
   // Funnel filter on each Branch Bills column (same as the Flash Tech list): column → picked values; empty = no filter.
@@ -513,7 +534,7 @@ export function OtherExpensesPage({ onEditRecord }: {
       <div className="space-y-1">
         <DateModeBar from={dateFrom} to={dateTo} onChange={(f, t) => { setDateFrom(f); setDateTo(t); }} />
         {!viewMonth && (dateFrom || dateTo) && (
-          <p className="px-1 text-[11px] text-slate-500">Bills are saved by month — showing every month this range touches ({rangeLabel}).</p>
+          <p className="px-1 text-[11px] text-slate-500">{rangeLabel}: bills with transactions (Car IQ, Expense Records) count only the transactions on these dates. Bills without them (rent, utilities, payroll) count in full when their billing period or month touches these dates.</p>
         )}
       </div>
 
@@ -754,7 +775,10 @@ export function OtherExpensesPage({ onEditRecord }: {
                     <td className="whitespace-nowrap px-2 py-2 text-slate-300">{e.vendor || "—"}</td>
                     <td className="whitespace-nowrap px-2 py-2 font-mono text-xs text-slate-300">{e.accountNumber || <span className="font-sans text-slate-600">—</span>}</td>
                     <td className="whitespace-nowrap px-2 py-2 tabular-nums text-slate-400">{e.periodStart || e.periodEnd ? `${fmtDay(e.periodStart) || "…"} – ${fmtDay(e.periodEnd) || "…"}` : "—"}</td>
-                    <td className="px-2 py-2 text-right font-mono text-emerald-300">{fmtMoney(e.amount)}</td>
+                    <td className="px-2 py-2 text-right font-mono text-emerald-300">
+                      {fmtMoney(e.amount)}
+                      {fullBill(e) !== e && <div className="font-sans text-[10px] text-slate-500" title="Only the transactions on the picked dates">of {fmtMoney(fullBill(e).amount)} month</div>}
+                    </td>
                     <td className="max-w-[260px] truncate px-2 py-2 text-slate-400" title={e.notes}>{e.notes || "—"}</td>
                     <td className="px-2 py-2">
                       {urls.length === 0 ? <span className="text-slate-600">—</span> : (
@@ -781,8 +805,8 @@ export function OtherExpensesPage({ onEditRecord }: {
                     </td>
                     <td className="px-2 py-2">
                       <div className="flex items-center gap-1">
-                        <button type="button" onClick={() => setForm({ editing: e })} title="Edit" className="rounded bg-slate-700 px-2 py-1 text-white hover:bg-slate-600"><Pencil className="h-3 w-3" /></button>
-                        <button type="button" onClick={() => handleDelete(e)} disabled={deletingId === e.id} title="Delete" className="rounded bg-slate-700 px-2 py-1 text-white hover:bg-red-700 disabled:opacity-50">
+                        <button type="button" onClick={() => setForm({ editing: fullBill(e) })} title="Edit" className="rounded bg-slate-700 px-2 py-1 text-white hover:bg-slate-600"><Pencil className="h-3 w-3" /></button>
+                        <button type="button" onClick={() => handleDelete(fullBill(e))} disabled={deletingId === e.id} title="Delete" className="rounded bg-slate-700 px-2 py-1 text-white hover:bg-red-700 disabled:opacity-50">
                           {deletingId === e.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
                         </button>
                       </div>
