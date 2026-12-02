@@ -93,6 +93,7 @@ export async function setCompanyExpenseBreakdown(id: string, b: CompanyExpenseBr
     columns: b.columns.map((c) => c.trim()),
     amountLabel: b.amountLabel.trim() || "Amount",
     lines: b.lines.map((l) => ({ cells: b.columns.map((_, i) => (l.cells[i] ?? "").trim()), amount: Math.round((Number(l.amount) || 0) * 100) / 100 })),
+    ...(b.source && b.lines.length > 0 ? { source: b.source } : {}),
   };
   const { error } = await supabase.from("company_expenses").update({ breakdown: clean }).eq("id", id);
   if (error) {

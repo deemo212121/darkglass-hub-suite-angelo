@@ -5,7 +5,7 @@
  * Account; Import Excel reads Finance's "AHS Expenses" workbook (one sheet
  * per bank account). The page's date range drives everything here.
  */
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Building2, ChevronDown, ChevronRight, Plus, DollarSign, Download, FileSpreadsheet, FileText, Loader2, Paperclip, Pencil, Receipt, Trash2, TrendingUp, X } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -13,6 +13,7 @@ import {
   COMPANY_EXPENSE_BRANCHES,
   COMPANY_EXPENSE_CATEGORIES,
   COMPANY_EXPENSE_STATES,
+  emptyBreakdown,
   markAlreadySaved,
   MAX_COMPANY_EXPENSE_FILES,
   normalizeCategory,
@@ -27,6 +28,8 @@ import { deleteExpenseReceiptFile, uploadExpenseReceipt } from "@/lib/firebase/s
 import { ReceiptLightbox, isPdfReceipt } from "@/components/ReceiptLightbox";
 import { useAuth } from "@/lib/auth";
 import { todayISO } from "@/lib/localDate";
+import { carIqBreakdown, isCarIqBreakdown, isPdfFile, readCarIqInvoice, type CarIqInvoice } from "@/lib/carIqInvoicePdf";
+import { fetchPdfBytes } from "@/lib/pdfPages";
 
 const fmtMoney = (n: number) => `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const fmtDay = (iso: string) => {
@@ -316,7 +319,8 @@ export function CompanyExpensesPanel({
                   <tr className="border-b border-white/10 bg-slate-950/40">
                     <td />
                     <td colSpan={canEdit ? 9 : 8} className="px-2 py-3">
-                      <ExpenseBreakdown expense={r} canEdit={canEdit} onSaved={reload} />
+                      {/* Keyed by what's saved, so a breakdown filled from Edit (invoice PDF) shows right away. */}
+                      <ExpenseBreakdown key={JSON.stringify(r.breakdown)} expense={r} canEdit={canEdit} onSaved={reload} />
                     </td>
                   </tr>
                 )}
@@ -354,13 +358,17 @@ export function CompanyExpensesPanel({
 
 const cellInput = "w-full rounded border border-white/10 bg-slate-800 px-2 py-1 text-xs text-white focus:border-blue-500 focus:outline-none";
 const headInput = "w-full rounded border border-transparent bg-transparent px-1 py-0.5 text-[10px] font-semibold uppercase text-slate-400 hover:border-white/15 focus:border-blue-500 focus:bg-slate-800 focus:text-white focus:outline-none";
-type EditState = { columns: string[]; amountLabel: string; lines: Array<{ cells: string[]; amountText: string }> };
+type EditState = { columns: string[]; amountLabel: string; lines: Array<{ cells: string[]; amountText: string }>; source?: CompanyExpenseBreakdown["source"] };
 const toEdit = (b: CompanyExpenseBreakdown): EditState => ({
   columns: [...b.columns],
   amountLabel: b.amountLabel,
   lines: b.lines.map((l) => ({ cells: [...l.cells], amountText: l.amount ? l.amount.toFixed(2) : "" })),
+  ...(b.source ? { source: b.source } : {}),
 });
 const usDate = (iso: string) => { const [y, m, d] = iso.split("-"); return y && m && d ? `${m}/${d}/${y}` : iso; };
+
+/** Attached PDFs already found not to be a Car IQ invoice (this session) — not fetched again on every open. */
+const NOT_AN_INVOICE = new Set<string>();
 
 /**
  * The table under one expense. Headings start as Date · Name · Service · Location · Amount;
@@ -373,6 +381,7 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
     columns: st.columns,
     amountLabel: st.amountLabel,
     lines: st.lines.map((l) => ({ cells: l.cells, amount: Math.round((Number(l.amountText.replace(/[$,\s]/g, "")) || 0) * 100) / 100 })),
+    ...(st.source ? { source: st.source } : {}),
   });
   const dirty = JSON.stringify(toSaved()) !== JSON.stringify(expense.breakdown);
   const total = toSaved().lines.reduce((s, l) => s + l.amount, 0);
@@ -387,6 +396,59 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
     if (st.lines.some((l) => (l.cells[c] ?? "").trim()) && !confirm(`Remove the "${st.columns[c] || "untitled"}" column and what's typed in it?`)) return;
     setSt((s) => ({ ...s, columns: s.columns.filter((_, j) => j !== c), lines: s.lines.map((l) => ({ ...l, cells: l.cells.filter((_, j) => j !== c) })) }));
   };
+  const attachedPdfs = expense.receipts.filter((f) => isPdfReceipt(f.url) || /\.pdf$/i.test(f.name));
+
+  // Auto-fill: an empty breakdown with an attached Car IQ invoice is read and
+  // saved as soon as it's opened — no button. PDFs that turn out not to be an
+  // invoice are remembered for the session so they aren't fetched again.
+  const [autoFilling, setAutoFilling] = useState(false);
+  const autoTried = useRef(false);
+  useEffect(() => {
+    if (autoTried.current || !canEdit || expense.breakdown.lines.length > 0) return;
+    const candidates = attachedPdfs.filter((f) => !NOT_AN_INVOICE.has(f.url));
+    if (candidates.length === 0) return;
+    autoTried.current = true;
+    setAutoFilling(true);
+    void (async () => {
+      try {
+        for (const f of candidates) {
+          const inv = await readCarIqInvoice(await fetchPdfBytes(f.url)).catch(() => null);
+          if (!inv) {
+            NOT_AN_INVOICE.add(f.url);
+            continue;
+          }
+          await setCompanyExpenseBreakdown(expense.id, carIqBreakdown(inv, { url: f.url, name: f.name }));
+          if (inv.warnings.length) toast.warning(inv.warnings.join(" "));
+          toast.success(`Breakdown filled from ${f.name || "the attached invoice"}: ${inv.purchases.length} purchases.`);
+          await onSaved();
+          return;
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Couldn't fill the breakdown from the invoice.");
+      } finally {
+        setAutoFilling(false);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // Daily totals, when there's a Date column.
+  const byDay = useMemo(() => {
+    const dateCol = st.columns.findIndex((c) => c.trim().toLowerCase() === "date");
+    if (dateCol < 0) return [];
+    const m = new Map<string, { amount: number; count: number }>();
+    for (const l of toSaved().lines) {
+      const d = (l.cells[dateCol] ?? "").trim();
+      if (!d) continue;
+      const v = m.get(d) ?? { amount: 0, count: 0 };
+      v.amount += l.amount;
+      v.count++;
+      m.set(d, v);
+    }
+    const when = (d: string) => { const t = Date.parse(d); return isNaN(t) ? Infinity : t; };
+    return [...m.entries()].sort(([a], [b]) => when(a) - when(b) || a.localeCompare(b));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [st]);
+
   const save = async () => {
     setSaving(true);
     try {
@@ -400,12 +462,41 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
       setSaving(false);
     }
   };
+  // A saved breakdown shows as a plain, full-width table (nothing cut off); Edit switches to the boxes.
+  // An empty one opens straight in edit mode, ready for + Add row.
+  const [editMode, setEditMode] = useState(canEdit && expense.breakdown.lines.length === 0);
+  const hasSaved = expense.breakdown.lines.length > 0;
+  // Read off an invoice that's since been removed from the attachments (older ones kept no
+  // source — those count when no PDF is attached at all). One picked from the computer never does.
+  const src = expense.breakdown.source;
+  const orphaned =
+    hasSaved &&
+    isCarIqBreakdown(expense.breakdown) &&
+    (src ? !!src.fileUrl && !expense.receipts.some((f) => f.url === src.fileUrl) : attachedPdfs.length === 0);
+  const [clearing, setClearing] = useState(false);
+  const clearBreakdown = async () => {
+    if (!confirm(`Clear all ${expense.breakdown.lines.length} lines of this breakdown?`)) return;
+    setClearing(true);
+    try {
+      await setCompanyExpenseBreakdown(expense.id, emptyBreakdown());
+      toast.success("Breakdown cleared");
+      await onSaved();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Couldn't clear the breakdown.");
+    } finally {
+      setClearing(false);
+    }
+  };
+  const cancelEdit = () => {
+    setSt(toEdit(expense.breakdown));
+    if (hasSaved) setEditMode(false);
+  };
   if (!canEdit && st.lines.length === 0) return <p className="text-xs text-slate-500">No breakdown for this expense.</p>;
   return (
-    <div className="max-w-5xl space-y-2">
+    <div className="w-full space-y-2">
       <div className="flex items-center justify-between gap-3">
         <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-          Breakdown{canEdit && <span className="ml-2 font-normal normal-case tracking-normal text-slate-500">click a heading to rename it</span>}
+          Breakdown{editMode && <span className="ml-2 font-normal normal-case tracking-normal text-slate-500">click a heading to rename it</span>}
         </span>
         {st.lines.length > 0 && (
           <span className={`text-[11px] tabular-nums ${Math.abs(left) < 0.005 ? "text-emerald-300" : "text-amber-300"}`}>
@@ -414,13 +505,32 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
           </span>
         )}
       </div>
-      <div className="overflow-x-auto">
+      {orphaned && canEdit && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>This breakdown was read from {src?.fileName ? `"${src.fileName}"` : "an invoice"}, which is no longer attached.</span>
+          <button type="button" onClick={() => void clearBreakdown()} disabled={clearing} className="inline-flex items-center gap-1 rounded border border-amber-400/40 px-2 py-0.5 font-semibold hover:bg-amber-500/15 disabled:opacity-50">
+            {clearing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />} Clear breakdown
+          </button>
+        </div>
+      )}
+      {byDay.length > 1 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="font-semibold uppercase tracking-wide text-slate-500">By day</span>
+          {byDay.map(([d, v]) => (
+            <span key={d} className="rounded border border-white/10 bg-slate-800/60 px-1.5 py-0.5 tabular-nums text-slate-300" title={`${v.count} line${v.count === 1 ? "" : "s"}`}>
+              {d} · <span className="text-white">{fmtMoney(v.amount)}</span> <span className="text-slate-500">({v.count})</span>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className={`overflow-x-auto ${editMode ? "" : "max-h-[32rem] overflow-y-auto rounded-md border border-white/10"}`}>
         <table className="w-full text-xs">
-          <thead>
-            <tr className="text-left text-[10px] uppercase text-slate-500">
+          <thead className={editMode ? "" : "sticky top-0 z-10 bg-slate-900"}>
+            <tr className={`text-left text-[10px] uppercase text-slate-500 ${editMode ? "" : "border-b border-white/10"}`}>
               {st.columns.map((c, j) => (
-                <th key={j} className="min-w-[8rem] px-1 py-1">
-                  {canEdit ? (
+                <th key={j} className={editMode ? "min-w-[8rem] px-1 py-1" : "whitespace-nowrap px-2 py-1.5"}>
+                  {editMode ? (
                     <div className="flex items-center gap-0.5">
                       <input value={c} onChange={(e) => setSt((s) => ({ ...s, columns: s.columns.map((x, k) => (k === j ? e.target.value : x)) }))} placeholder="Heading" className={headInput} />
                       <button type="button" onClick={() => dropColumn(j)} className="rounded p-0.5 text-slate-600 hover:text-red-300" title="Remove this column"><X className="h-3 w-3" /></button>
@@ -430,14 +540,14 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
                   )}
                 </th>
               ))}
-              <th className="w-28 px-1 py-1 text-right">
-                {canEdit ? (
+              <th className={editMode ? "w-28 px-1 py-1 text-right" : "whitespace-nowrap px-2 py-1.5 text-right"}>
+                {editMode ? (
                   <input value={st.amountLabel} onChange={(e) => setSt((s) => ({ ...s, amountLabel: e.target.value }))} placeholder="Amount" className={`${headInput} text-right`} title="The money column — added up against the expense" />
                 ) : (
                   st.amountLabel
                 )}
               </th>
-              {canEdit && (
+              {editMode && (
                 <th className="w-24 px-1 py-1 text-left">
                   <button type="button" onClick={addColumn} className="inline-flex items-center gap-0.5 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-semibold normal-case text-sky-300 hover:bg-white/5">
                     <Plus className="h-3 w-3" /> Add column
@@ -449,7 +559,7 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
           <tbody>
             {st.lines.length === 0 ? (
               <tr><td colSpan={st.columns.length + 2} className="px-1 py-2 text-slate-500">No rows yet — + Add row.</td></tr>
-            ) : canEdit ? (
+            ) : editMode ? (
               st.lines.map((l, i) => (
                 <tr key={i}>
                   {st.columns.map((c, j) => (
@@ -471,27 +581,48 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
               ))
             ) : (
               st.lines.map((l, i) => (
-                <tr key={i} className="border-t border-white/5">
-                  {st.columns.map((_, j) => <td key={j} className="px-1 py-1 text-slate-200">{l.cells[j] || "—"}</td>)}
-                  <td className="px-1 py-1 text-right tabular-nums text-white">{fmtMoney(Number(l.amountText) || 0)}</td>
+                <tr key={i} className="border-t border-white/5 odd:bg-white/[0.02] hover:bg-white/5">
+                  {st.columns.map((_, j) => <td key={j} className="whitespace-nowrap px-2 py-1 text-slate-200">{l.cells[j] || "—"}</td>)}
+                  <td className="whitespace-nowrap px-2 py-1 text-right font-medium tabular-nums text-white">{fmtMoney(Number(l.amountText) || 0)}</td>
                 </tr>
               ))
             )}
           </tbody>
+          {!editMode && st.lines.length > 0 && (
+            <tfoot className="sticky bottom-0 bg-slate-900">
+              <tr className="border-t border-white/10 font-semibold text-white">
+                <td colSpan={st.columns.length} className="px-2 py-1.5">Total · {st.lines.length} line{st.lines.length === 1 ? "" : "s"}</td>
+                <td className="px-2 py-1.5 text-right tabular-nums">{fmtMoney(total)}</td>
+              </tr>
+            </tfoot>
+          )}
         </table>
       </div>
-      {canEdit && (
+      {canEdit && !editMode && (
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={() => setEditMode(true)} className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-[11px] text-slate-300 hover:border-blue-400 hover:text-blue-300">
+            <Pencil className="h-3 w-3" /> Edit breakdown
+          </button>
+        </div>
+      )}
+      {editMode && (
         <div className="flex items-center gap-2">
           <button type="button" onClick={addRow} className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-[11px] text-slate-300 hover:border-blue-400 hover:text-blue-300">
             <Plus className="h-3 w-3" /> Add row
           </button>
+          {/* Invoices fill the breakdown by being attached (row's Attach / Edit) — no button here. */}
+          {autoFilling && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-sky-300"><Loader2 className="h-3 w-3 animate-spin" /> Reading the attached invoice…</span>
+          )}
           {dirty && (
-            <>
-              <button type="button" onClick={() => void save()} disabled={saving} className="inline-flex items-center gap-1 rounded bg-blue-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50">
-                {saving && <Loader2 className="h-3 w-3 animate-spin" />} Save breakdown
-              </button>
-              <button type="button" onClick={() => setSt(toEdit(expense.breakdown))} disabled={saving} className="text-[11px] text-slate-400 hover:text-white">Cancel</button>
-            </>
+            <button type="button" onClick={() => void save()} disabled={saving} className="inline-flex items-center gap-1 rounded bg-blue-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50">
+              {saving && <Loader2 className="h-3 w-3 animate-spin" />} Save breakdown
+            </button>
+          )}
+          {(dirty || hasSaved) && (
+            <button type="button" onClick={cancelEdit} disabled={saving} className="text-[11px] text-slate-400 hover:text-white">
+              {dirty ? "Cancel" : "Done"}
+            </button>
           )}
         </div>
       )}
@@ -530,12 +661,46 @@ function CompanyExpenseForm({ editing, accounts, extraCategories, onClose, onSav
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileCount = kept.length + picked.length;
+  // A Car IQ invoice among the picked PDFs → its lines become the breakdown on Save.
+  const hadBreakdown = (editing?.breakdown.lines.length ?? 0) > 0;
+  const [invoice, setInvoice] = useState<{ fileUrl: string; inv: CarIqInvoice } | null>(null);
+  const [readingInvoice, setReadingInvoice] = useState(false);
+  // Removing the invoice the breakdown was read from clears the breakdown on Save (unless kept).
+  const isPdfAttachment = (f: CompanyExpenseFile) => isPdfReceipt(f.url) || /\.pdf$/i.test(f.name);
+  const savedBreakdown = editing?.breakdown;
+  const removedNow = (editing?.receipts ?? []).filter((f) => !kept.some((k) => k.url === f.url));
+  const breakdownFromRemoved =
+    !!savedBreakdown &&
+    hadBreakdown &&
+    isCarIqBreakdown(savedBreakdown) &&
+    (savedBreakdown.source
+      ? !!savedBreakdown.source.fileUrl && removedNow.some((f) => f.url === savedBreakdown.source!.fileUrl)
+      : removedNow.some(isPdfAttachment) && !kept.some(isPdfAttachment));
+  const [clearOnRemove, setClearOnRemove] = useState(true);
+  // Fill by default when there's nothing to lose: no breakdown, or the old one goes with its invoice.
+  const [fillChoice, setFillBreakdown] = useState<boolean | null>(null);
+  const fillBreakdown = fillChoice ?? (!hadBreakdown || breakdownFromRemoved);
   const addFiles = (files: FileList | null) => {
     if (!files) return;
     const room = MAX_COMPANY_EXPENSE_FILES - fileCount;
     const list = Array.from(files).slice(0, Math.max(0, room));
     if (files.length > list.length) setError(`Up to ${MAX_COMPANY_EXPENSE_FILES} files per expense.`);
-    setPicked((p) => [...p, ...list.map((file) => ({ file, url: URL.createObjectURL(file) }))]);
+    const added = list.map((file) => ({ file, url: URL.createObjectURL(file) }));
+    setPicked((p) => [...p, ...added]);
+    const pdf = added.find((a) => isPdfFile(a.file));
+    if (pdf && !invoice) {
+      setReadingInvoice(true);
+      void pdf.file
+        .arrayBuffer()
+        .then((buf) => readCarIqInvoice(new Uint8Array(buf)))
+        .then((inv) => { if (inv) setInvoice({ fileUrl: pdf.url, inv }); })
+        .catch((e) => console.warn("Car IQ invoice read failed", e))
+        .finally(() => setReadingInvoice(false));
+    }
+  };
+  const removePicked = (url: string) => {
+    setPicked((x) => x.filter((y) => y.url !== url));
+    if (invoice?.fileUrl === url) setInvoice(null);
   };
 
   const save = async () => {
@@ -551,7 +716,9 @@ function CompanyExpenseForm({ editing, accounts, extraCategories, onClose, onSav
       let id = editing?.id ?? "";
       if (editing) await updateCompanyExpense(editing.id, input);
       else id = await addCompanyExpense(input);
-      const removed = (editing?.receipts ?? []).filter((f) => !kept.some((k) => k.url === f.url));
+      const removed = removedNow;
+      /** The invoice PDF as stored, once uploaded — the breakdown keeps it as its source. */
+      let invoiceStored: { url: string; name: string } | null = null;
       if (picked.length > 0 || removed.length > 0) {
         if (picked.length > 0 && !companyId) throw new Error("Couldn't attach the files - no company on this sign-in.");
         const uploaded: CompanyExpenseFile[] = [];
@@ -559,6 +726,7 @@ function CompanyExpenseForm({ editing, accounts, extraCategories, onClose, onSav
           for (const p of picked) {
             const r = await uploadExpenseReceipt(companyId!, `company-${id}`, p.file);
             uploaded.push({ url: r.url, path: r.fullPath, name: p.file.name });
+            if (p.url === invoice?.fileUrl) invoiceStored = { url: r.url, name: p.file.name };
           }
         } finally {
           // Save whatever made it up, even if one upload failed.
@@ -566,7 +734,15 @@ function CompanyExpenseForm({ editing, accounts, extraCategories, onClose, onSav
         }
         for (const f of removed) if (f.path) void deleteExpenseReceiptFile(f.path).catch(() => {});
       }
-      toast.success(editing ? "Expense updated" : "Expense added");
+      const filled = !!invoice && fillBreakdown;
+      const cleared = !filled && breakdownFromRemoved && clearOnRemove;
+      if (filled) await setCompanyExpenseBreakdown(id, carIqBreakdown(invoice!.inv, invoiceStored ?? undefined));
+      else if (cleared) await setCompanyExpenseBreakdown(id, emptyBreakdown());
+      toast.success(
+        `${editing ? "Expense updated" : "Expense added"}${
+          filled ? ` · breakdown filled with ${invoice!.inv.purchases.length} lines from the invoice` : cleared ? " · breakdown cleared with its invoice" : ""
+        }`
+      );
       await onSaved();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't save");
@@ -633,7 +809,7 @@ function CompanyExpenseForm({ editing, accounts, extraCategories, onClose, onSav
                 <span key={p.url} className="relative">
                   <FileThumb url={p.url} name={p.file.name} size="h-14 w-14" onClick={() => window.open(p.url, "_blank")} />
                   <span className="pointer-events-none absolute inset-x-0 bottom-0 rounded-b bg-blue-600/80 text-center text-[9px] font-semibold text-white">New</span>
-                  <button type="button" onClick={() => setPicked((x) => x.filter((y) => y.url !== p.url))} disabled={saving} className="absolute -right-1.5 -top-1.5 rounded-full bg-red-600 p-0.5 text-white hover:bg-red-500" title="Remove"><X className="h-3 w-3" /></button>
+                  <button type="button" onClick={() => removePicked(p.url)} disabled={saving} className="absolute -right-1.5 -top-1.5 rounded-full bg-red-600 p-0.5 text-white hover:bg-red-500" title="Remove"><X className="h-3 w-3" /></button>
                 </span>
               ))}
               {fileCount < MAX_COMPANY_EXPENSE_FILES && (
@@ -644,6 +820,49 @@ function CompanyExpenseForm({ editing, accounts, extraCategories, onClose, onSav
               )}
             </div>
           </div>
+          {breakdownFromRemoved && !(invoice && fillBreakdown) && (
+            <label className="flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-normal text-amber-200 sm:col-span-2">
+              <input type="checkbox" className="mt-0.5" checked={clearOnRemove} onChange={(e) => setClearOnRemove(e.target.checked)} />
+              <span>
+                The breakdown ({savedBreakdown!.lines.length} lines) was read from the invoice you removed. Clear it on Save.
+              </span>
+            </label>
+          )}
+          {(readingInvoice || invoice) && (
+            <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-100 sm:col-span-2">
+              {readingInvoice && !invoice ? (
+                <span className="inline-flex items-center gap-1.5"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Reading the PDF…</span>
+              ) : invoice ? (
+                (() => {
+                  const inv = invoice.inv;
+                  const sumLines = inv.purchases.reduce((s, p) => s + p.amount, 0);
+                  const typed = Number(amount.replace(/[$,\s]/g, ""));
+                  const drivers = new Set(inv.purchases.map((p) => p.driver)).size;
+                  const days = new Set(inv.purchases.map((p) => p.date)).size;
+                  return (
+                    <>
+                      <p className="font-semibold">
+                        Car IQ invoice{inv.invoiceNo ? ` ${inv.invoiceNo}` : ""}{inv.billingPeriod ? ` · ${inv.billingPeriod}` : ""}
+                      </p>
+                      <p className="mt-0.5 text-sky-200/90">
+                        {inv.purchases.length} purchases · {drivers} drivers · {days} days · {fmtMoney(sumLines)}
+                        {isFinite(typed) && typed > 0 && Math.abs(typed - sumLines) >= 0.005 && (
+                          <span className="text-amber-300"> — this expense is {fmtMoney(typed)}</span>
+                        )}
+                      </p>
+                      {inv.warnings.map((w) => <p key={w} className="mt-0.5 text-amber-300">{w}</p>)}
+                      <label className="mt-1.5 flex items-center gap-1.5 font-normal text-sky-100">
+                        <input type="checkbox" checked={fillBreakdown} onChange={(e) => setFillBreakdown(e.target.checked)} />
+                        {hadBreakdown
+                          ? `Replace the breakdown (${editing!.breakdown.lines.length} lines now) with every purchase, by date`
+                          : "Fill the breakdown with every purchase, by date"}
+                      </label>
+                    </>
+                  );
+                })()
+              ) : null}
+            </div>
+          )}
           <label className="block text-xs font-semibold text-slate-300 sm:col-span-2">
             Account <span className="font-normal text-slate-500">(optional — the bank account it was paid from)</span>
             <input value={account} onChange={(e) => setAccount(e.target.value)} list="company-expense-accounts" placeholder="e.g. 3510" maxLength={20} className={`${inputCls} mt-1`} />
@@ -653,8 +872,8 @@ function CompanyExpenseForm({ editing, accounts, extraCategories, onClose, onSav
         {error && <p className="mt-3 text-sm text-red-300">{error}</p>}
         <div className="mt-5 flex justify-end gap-2">
           <button type="button" onClick={onClose} disabled={saving} className="rounded-lg bg-slate-800 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-700">Cancel</button>
-          <button type="button" onClick={() => void save()} disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50">
-            {saving && <Loader2 className="h-4 w-4 animate-spin" />} {saving && picked.length > 0 ? "Uploading…" : editing ? "Save" : "Add Expense"}
+          <button type="button" onClick={() => void save()} disabled={saving || readingInvoice} className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50">
+            {saving && <Loader2 className="h-4 w-4 animate-spin" />} {saving && picked.length > 0 ? "Uploading…" : readingInvoice ? "Reading PDF…" : editing ? "Save" : "Add Expense"}
           </button>
         </div>
       </div>

@@ -42,7 +42,29 @@ export interface CompanyExpenseBreakdown {
   columns: string[];
   amountLabel: string;
   lines: Array<{ cells: string[]; amount: number }>;
+  /** Where the lines came from, when read off a file — so removing that attachment can clear them. */
+  source?: BreakdownSource;
 }
+
+/** A Car IQ invoice the lines were read from; fileUrl null when it was picked from the computer, not attached. */
+export interface BreakdownSource {
+  kind: "car-iq-invoice";
+  fileUrl: string | null;
+  fileName: string;
+  invoiceNo: string;
+}
+
+const parseSource = (raw: unknown): BreakdownSource | undefined => {
+  if (!raw || typeof raw !== "object") return undefined;
+  const s = raw as Record<string, unknown>;
+  if (s.kind !== "car-iq-invoice") return undefined;
+  return {
+    kind: "car-iq-invoice",
+    fileUrl: typeof s.fileUrl === "string" ? s.fileUrl : null,
+    fileName: typeof s.fileName === "string" ? s.fileName : "",
+    invoiceNo: typeof s.invoiceNo === "string" ? s.invoiceNo : "",
+  };
+};
 
 export const DEFAULT_BREAKDOWN_COLUMNS = ["Date", "Name", "Service", "Location"];
 export const emptyBreakdown = (): CompanyExpenseBreakdown => ({ columns: [...DEFAULT_BREAKDOWN_COLUMNS], amountLabel: "Amount", lines: [] });
@@ -61,6 +83,7 @@ export function parseBreakdown(raw: unknown): CompanyExpenseBreakdown {
   if (raw && typeof raw === "object") {
     const r = raw as any;
     const columns: string[] = Array.isArray(r.columns) ? r.columns.map((c: unknown) => String(c ?? "")) : [...DEFAULT_BREAKDOWN_COLUMNS];
+    const source = parseSource(r.source);
     return {
       columns,
       amountLabel: typeof r.amountLabel === "string" && r.amountLabel.trim() ? r.amountLabel : "Amount",
@@ -68,6 +91,7 @@ export function parseBreakdown(raw: unknown): CompanyExpenseBreakdown {
         cells: columns.map((_, i) => String((Array.isArray(l.cells) ? l.cells[i] : "") ?? "")),
         amount: Number(l.amount) || 0,
       })),
+      ...(source ? { source } : {}),
     };
   }
   return emptyBreakdown();
