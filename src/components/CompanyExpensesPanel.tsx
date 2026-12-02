@@ -6,6 +6,8 @@
  * per bank account). The page's date range drives everything here.
  */
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { TicketColumnFilter } from "@/components/TicketColumnFilter";
+import { getCompanyUsers, type ProfileRow } from "@/lib/supabase/users";
 import { AlertTriangle, Building2, ChevronDown, ChevronRight, Plus, DollarSign, Download, FileSpreadsheet, FileText, Loader2, Paperclip, Pencil, Receipt, Trash2, TrendingUp, X } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -396,7 +398,7 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
     if (st.lines.some((l) => (l.cells[c] ?? "").trim()) && !confirm(`Remove the "${st.columns[c] || "untitled"}" column and what's typed in it?`)) return;
     setSt((s) => ({ ...s, columns: s.columns.filter((_, j) => j !== c), lines: s.lines.map((l) => ({ ...l, cells: l.cells.filter((_, j) => j !== c) })) }));
   };
-  const attachedPdfs = expense.receipts.filter((f) => isPdfReceipt(f.url) || /\.pdf$/i.test(f.name));
+  const attachedPdfs =expense.receipts.filter((f) => isPdfReceipt(f.url) || /\.pdf$/i.test(f.name));
 
   // Auto-fill: an empty breakdown with an attached Car IQ invoice is read and
   // saved as soon as it's opened — no button. PDFs that turn out not to be an
@@ -431,23 +433,94 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  // Daily totals, when there's a Date column.
-  const byDay = useMemo(() => {
-    const dateCol = st.columns.findIndex((c) => c.trim().toLowerCase() === "date");
-    if (dateCol < 0) return [];
-    const m = new Map<string, { amount: number; count: number }>();
-    for (const l of toSaved().lines) {
-      const d = (l.cells[dateCol] ?? "").trim();
-      if (!d) continue;
-      const v = m.get(d) ?? { amount: 0, count: 0 };
-      v.amount += l.amount;
-      v.count++;
-      m.set(d, v);
+  // Merged 12-02: Angelo's By day / By branch chips (clickable filters) replace
+  // John Oliver's plain By day row - same daily totals, plus branch and filtering.
+  // Funnel filters (column index → picked values; AMT = the money column, BRANCH = the worked-out branch)
+  // and the By day / By branch totals over the rows left after the filters.
+  const AMT = -1;
+  const BRANCH = -2;
+  const [filters, setFilters] = useState<Record<number, Set<string>>>({});
+  const [users, setUsers] = useState<ProfileRow[]>([]);
+  useEffect(() => {
+    let on = true;
+    getCompanyUsers().then((u) => { if (on) setUsers(u); }).catch(() => undefined);
+    return () => { on = false; };
+  }, []);
+  const amountOf = (l: EditState["lines"][number]) => Number(l.amountText.replace(/[$,\s]/g, "")) || 0;
+  const dateCol = st.columns.findIndex((c) => /date/i.test(c));
+  const branchCol = st.columns.findIndex((c) => /branch/i.test(c));
+  const nameCol = st.columns.findIndex((c) => /driver|employee|name/i.test(c));
+  /** Driver / name → their assigned branch (Car IQ cuts names short, so a name the full name starts with counts; only when it points to one branch). */
+  const branchByName = useMemo(() => {
+    const cache = new Map<string, string>();
+    return (text: string) => {
+      const t = text.trim().toLowerCase();
+      if (!t) return "";
+      if (cache.has(t)) return cache.get(t)!;
+      const hits = new Set(
+        users
+          .filter((u) => { const n = (u.display_name || "").trim().toLowerCase(); return n && (n === t || n.startsWith(t)); })
+          .map((u) => (u.assigned_branch || "").trim())
+          .filter(Boolean),
+      );
+      const b = hits.size === 1 ? [...hits][0] : "";
+      cache.set(t, b);
+      return b;
+    };
+  }, [users]);
+  const branchOf = (l: EditState["lines"][number]) =>
+    branchCol >= 0 ? (l.cells[branchCol] ?? "").trim() : nameCol >= 0 ? branchByName(l.cells[nameCol] ?? "") : "";
+  const showBranch = branchCol >= 0 || (nameCol >= 0 && st.lines.some((l) => branchOf(l)));
+  const valueOf = (l: EditState["lines"][number], k: number) =>
+    k === AMT ? fmtMoney(amountOf(l)) : k === BRANCH ? branchOf(l) || "No branch" : (l.cells[k] ?? "").trim();
+  const matches = (l: EditState["lines"][number], skip?: number) =>
+    Object.entries(filters).every(([k, set]) => Number(k) === skip || !set.size || set.has(valueOf(l, Number(k))));
+  const visible = st.lines.map((l, i) => ({ l, i })).filter((x) => matches(x.l));
+  const filtering = visible.length !== st.lines.length;
+  const visibleTotal = visible.reduce((s, x) => s + amountOf(x.l), 0);
+  const optionsOf = (k: number) => [...new Set(st.lines.filter((l) => matches(l, k)).map((l) => valueOf(l, k)))];
+  const sortByDate = (a: string, b: string) => (Date.parse(a) || 0) - (Date.parse(b) || 0) || a.localeCompare(b);
+  const funnel = (k: number, label: string) => (
+    <TicketColumnFilter
+      options={optionsOf(k)}
+      selected={filters[k] ?? new Set()}
+      onChange={(next) => setFilters((f) => ({ ...f, [k]: next }))}
+      label={`Filter by ${label || "column"}`}
+      sortOptions={k === dateCol ? sortByDate : k === AMT ? (a, b) => Number(a.replace(/[$,]/g, "")) - Number(b.replace(/[$,]/g, "")) : undefined}
+    />
+  );
+  const groupTotals = (k: number) => {
+    const m = new Map<string, { total: number; count: number }>();
+    for (const { l } of visible) {
+      const v = valueOf(l, k) || "(blank)";
+      const g = m.get(v) ?? { total: 0, count: 0 };
+      g.total += amountOf(l);
+      g.count++;
+      m.set(v, g);
     }
-    const when = (d: string) => { const t = Date.parse(d); return isNaN(t) ? Infinity : t; };
-    return [...m.entries()].sort(([a], [b]) => when(a) - when(b) || a.localeCompare(b));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [st]);
+    return [...m].map(([v, g]) => ({ v, ...g }));
+  };
+  /** A chip: click to show only that day / branch, click again to show all. */
+  const chips = (k: number, title: string, list: { v: string; total: number; count: number }[]) => (
+    <div className="flex flex-wrap items-center gap-1">
+      <span className="mr-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">{title}</span>
+      {list.map((g) => {
+        const on = !!filters[k]?.has(g.v) && filters[k].size === 1;
+        return (
+          <button
+            key={g.v}
+            type="button"
+            onClick={() => setFilters((f) => ({ ...f, [k]: on ? new Set() : new Set([g.v]) }))}
+            aria-pressed={on}
+            title={on ? "Show all" : `Show only ${g.v}`}
+            className={`rounded border px-1.5 py-0.5 text-[11px] tabular-nums transition ${on ? "border-blue-400 bg-blue-500/20 text-white" : "border-white/10 bg-white/5 text-slate-200 hover:border-blue-400/60"}`}
+          >
+            {g.v} · <span className="font-semibold">{fmtMoney(g.total)}</span> <span className="text-slate-500">({g.count})</span>
+          </button>
+        );
+      })}
+    </div>
+  );
 
   const save = async () => {
     setSaving(true);
@@ -514,14 +587,16 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
           </button>
         </div>
       )}
-      {byDay.length > 1 && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-          <span className="font-semibold uppercase tracking-wide text-slate-500">By day</span>
-          {byDay.map(([d, v]) => (
-            <span key={d} className="rounded border border-white/10 bg-slate-800/60 px-1.5 py-0.5 tabular-nums text-slate-300" title={`${v.count} line${v.count === 1 ? "" : "s"}`}>
-              {d} · <span className="text-white">{fmtMoney(v.amount)}</span> <span className="text-slate-500">({v.count})</span>
-            </span>
-          ))}
+      {st.lines.length > 0 && (dateCol >= 0 || showBranch) && (
+        <div className="space-y-1">
+          {dateCol >= 0 && chips(dateCol, "By day", groupTotals(dateCol).sort((a, b) => sortByDate(a.v, b.v)))}
+          {showBranch && chips(BRANCH, "By branch", groupTotals(BRANCH).sort((a, b) => b.total - a.total || a.v.localeCompare(b.v)))}
+        </div>
+      )}
+      {filtering && (
+        <div className="flex items-center gap-2 text-[11px] text-slate-300">
+          Showing {visible.length} of {st.lines.length} rows · <span className="font-semibold tabular-nums text-white">{fmtMoney(visibleTotal)}</span>
+          <button type="button" onClick={() => setFilters({})} className="font-semibold text-blue-300 hover:underline">Clear filters</button>
         </div>
       )}
       <div className={`overflow-x-auto ${editMode ? "" : "max-h-[32rem] overflow-y-auto rounded-md border border-white/10"}`}>
@@ -533,19 +608,23 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
                   {editMode ? (
                     <div className="flex items-center gap-0.5">
                       <input value={c} onChange={(e) => setSt((s) => ({ ...s, columns: s.columns.map((x, k) => (k === j ? e.target.value : x)) }))} placeholder="Heading" className={headInput} />
+                      {st.lines.length > 0 && funnel(j, c)}
                       <button type="button" onClick={() => dropColumn(j)} className="rounded p-0.5 text-slate-600 hover:text-red-300" title="Remove this column"><X className="h-3 w-3" /></button>
                     </div>
                   ) : (
-                    c || "—"
+                    <span className="inline-flex items-center gap-1">{c || "—"}{st.lines.length > 0 && funnel(j, c)}</span>
                   )}
                 </th>
               ))}
               <th className={editMode ? "w-28 px-1 py-1 text-right" : "whitespace-nowrap px-2 py-1.5 text-right"}>
-                {editMode ? (
-                  <input value={st.amountLabel} onChange={(e) => setSt((s) => ({ ...s, amountLabel: e.target.value }))} placeholder="Amount" className={`${headInput} text-right`} title="The money column — added up against the expense" />
-                ) : (
-                  st.amountLabel
-                )}
+                <span className="inline-flex items-center justify-end gap-0.5">
+                  {editMode ? (
+                    <input value={st.amountLabel} onChange={(e) => setSt((s) => ({ ...s, amountLabel: e.target.value }))} placeholder="Amount" className={`${headInput} text-right`} title="The money column — added up against the expense" />
+                  ) : (
+                    st.amountLabel
+                  )}
+                  {st.lines.length > 0 && funnel(AMT, st.amountLabel)}
+                </span>
               </th>
               {editMode && (
                 <th className="w-24 px-1 py-1 text-left">
@@ -559,8 +638,10 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
           <tbody>
             {st.lines.length === 0 ? (
               <tr><td colSpan={st.columns.length + 2} className="px-1 py-2 text-slate-500">No rows yet — + Add row.</td></tr>
+            ) : visible.length === 0 ? (
+              <tr><td colSpan={st.columns.length + 2} className="px-1 py-2 text-slate-500">No rows match these filters.</td></tr>
             ) : editMode ? (
-              st.lines.map((l, i) => (
+              visible.map(({ l, i }) => (
                 <tr key={i}>
                   {st.columns.map((c, j) => (
                     <td key={j} className="px-1 py-0.5"><input value={l.cells[j] ?? ""} onChange={(e) => setCell(i, j, e.target.value)} placeholder={c} className={cellInput} /></td>
@@ -580,7 +661,7 @@ function ExpenseBreakdown({ expense, canEdit, onSaved }: { expense: CompanyExpen
                 </tr>
               ))
             ) : (
-              st.lines.map((l, i) => (
+              visible.map(({ l, i }) => (
                 <tr key={i} className="border-t border-white/5 odd:bg-white/[0.02] hover:bg-white/5">
                   {st.columns.map((_, j) => <td key={j} className="whitespace-nowrap px-2 py-1 text-slate-200">{l.cells[j] || "—"}</td>)}
                   <td className="whitespace-nowrap px-2 py-1 text-right font-medium tabular-nums text-white">{fmtMoney(Number(l.amountText) || 0)}</td>
