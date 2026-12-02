@@ -8,7 +8,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { TicketColumnFilter } from "@/components/TicketColumnFilter";
 import { getCompanyUsers, type ProfileRow } from "@/lib/supabase/users";
-import { AlertTriangle, Building2, ChevronDown, ChevronRight, Plus, DollarSign, Download, FileSpreadsheet, FileText, Loader2, Paperclip, Pencil, Receipt, Trash2, TrendingUp, X } from "lucide-react";
+import { AlertTriangle, Building2, CheckCircle2, ChevronDown, ChevronRight, Fuel, Plus, DollarSign, Download, FileSpreadsheet, FileText, Loader2, Paperclip, Pencil, Receipt, Trash2, TrendingUp, X } from "lucide-react";
 import { toast } from "sonner";
 import {
   COMPANY_BRANCH,
@@ -28,6 +28,9 @@ import { addCompanyExpense, deleteCompanyExpense, importCompanyExpenses, setComp
 import { deleteExpenseReceiptFile, uploadExpenseReceipt } from "@/lib/firebase/storage";
 import { ReceiptLightbox, isPdfReceipt } from "@/components/ReceiptLightbox";
 import { useAuth } from "@/lib/auth";
+import { readCarIqInvoice, type CarIqInvoice } from "@/lib/carIqInvoice";
+import { branchOfDriver, branchOfStation } from "@/lib/carIqBranch";
+import { LOCATIONS_DATA } from "@/lib/zipCoverage";
 import { todayISO } from "@/lib/localDate";
 
 const fmtMoney = (n: number) => `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -75,6 +78,7 @@ export function CompanyExpensesPanel({
   const [account, setAccount] = useState("");
   const [form, setForm] = useState<{ editing: CompanyExpense | null } | null>(null);
   const [importing, setImporting] = useState(false);
+  const [importingCarIq, setImportingCarIq] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ url: string; urls: string[] } | null>(null);
   // Rows opened to show their breakdown.
@@ -240,6 +244,9 @@ export function CompanyExpensesPanel({
               <button type="button" onClick={() => setImporting(true)} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500">
                 <FileSpreadsheet className="h-4 w-4" /> Import Excel
               </button>
+              <button type="button" onClick={() => setImportingCarIq(true)} className="inline-flex items-center gap-2 rounded-lg bg-cyan-700 px-3 py-2 text-sm font-semibold text-white transition hover:bg-cyan-600" title="Car IQ / Element Pay invoice (PDF) — fills the Car IQ expense's breakdown">
+                <Fuel className="h-4 w-4" /> Import Car IQ transactions
+              </button>
               <button type="button" onClick={() => setForm({ editing: null })} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-700">
                 + Add Expense
               </button>
@@ -349,6 +356,7 @@ export function CompanyExpensesPanel({
         />
       )}
       {preview && <ReceiptLightbox url={preview.url} urls={preview.urls} onClose={() => setPreview(null)} />}
+      {importingCarIq && <CarIqInvoiceImport saved={rows} onClose={() => setImportingCarIq(false)} onSaved={async () => { setImportingCarIq(false); await reload(); }} />}
       {importing && <CompanyExpenseImport saved={rows} onClose={() => setImporting(false)} onSaved={async () => { setImporting(false); await reload(); }} />}
     </div>
   );
@@ -766,6 +774,270 @@ function CompanyExpenseForm({ editing, accounts, extraCategories, onClose, onSav
         </div>
       </div>
       {lightbox && <ReceiptLightbox url={lightbox} urls={kept.map((f) => f.url)} onClose={() => setLightbox(null)} />}
+    </div>
+  );
+}
+
+const CAR_IQ_COLUMNS = ["Date", "Branch", "Driver", "Service", "Location", "Product", "Units", "Unit Price", "Vehicle"];
+const CAR_IQ_BRANCHES = LOCATIONS_DATA.filter((l) => !l.isPhilippines && !l.isMexico).map((l) => l.location).sort((a, b) => a.localeCompare(b));
+type BranchSource = "station" | "driver" | "picked" | "none";
+const isCarIqRow = (r: CompanyExpense) => /car\s*iq|element\s*pay/i.test(`${r.memo} ${r.category}`);
+const usDay = (iso: string) => { const [y, m, d] = iso.split("-"); return y && m && d ? `${m}/${d}/${y}` : iso; };
+const dayGap = (a: string, b: string) => Math.abs(new Date(`${a}T00:00:00`).getTime() - new Date(`${b}T00:00:00`).getTime()) / 86400000;
+
+/**
+ * Import Car IQ transactions: reads the Car IQ / Element Pay invoice (PDF) and puts every
+ * transaction (date, driver, where, product, gallons, price, vehicle) as the breakdown of the
+ * matching Other Expense (same amount — the bank's "Car IQ" line), with the PDF attached.
+ * If no expense matches, it can add one.
+ */
+function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense[]; onClose: () => void; onSaved: () => Promise<void> }) {
+  const { companyId } = useAuth();
+  const [file, setFile] = useState<File | null>(null);
+  const [inv, setInv] = useState<CarIqInvoice | null>(null);
+  const [reading, setReading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [target, setTarget] = useState<string>("new");
+  const [people, setPeople] = useState<ProfileRow[]>([]);
+  useEffect(() => { getCompanyUsers().then(setPeople).catch(() => undefined); }, []);
+  /** Branch picked here for a driver whose lines matched no branch. */
+  const [picks, setPicks] = useState<Record<string, string>>({});
+  /** Each line's branch: the station's city → the branch covering it; else the driver's own branch; else picked here. */
+  const lineBranch = useMemo(() => (inv?.lines ?? []).map((l): { branch: string; source: BranchSource } => {
+    const byStation = branchOfStation(l.location);
+    if (byStation) return { branch: byStation, source: "station" };
+    const byDriver = branchOfDriver(l.driver, people);
+    if (byDriver) return { branch: byDriver, source: "driver" };
+    const picked = picks[l.driver];
+    return picked ? { branch: picked, source: "picked" } : { branch: "", source: "none" };
+  }), [inv, people, picks]);
+  const byBranch = useMemo(() => {
+    const m = new Map<string, { n: number; amount: number; station: number; driver: number; picked: number }>();
+    (inv?.lines ?? []).forEach((l, i) => {
+      const b = lineBranch[i]?.branch || "Unassigned";
+      const g = m.get(b) ?? { n: 0, amount: 0, station: 0, driver: 0, picked: 0 };
+      g.n++;
+      g.amount += l.amount;
+      const src = lineBranch[i]?.source;
+      if (src === "station") g.station++; else if (src === "driver") g.driver++; else if (src === "picked") g.picked++;
+      m.set(b, g);
+    });
+    return [...m].sort((a, b) => Number(a[0] === "Unassigned") - Number(b[0] === "Unassigned") || b[1].amount - a[1].amount);
+  }, [inv, lineBranch]);
+  /** Drivers with lines no branch could be found for — pick one here. */
+  const unplaced = useMemo(() => {
+    const m = new Map<string, string[]>();
+    (inv?.lines ?? []).forEach((l, i) => {
+      if (lineBranch[i]?.source === "none" || lineBranch[i]?.source === "picked") m.set(l.driver, [...(m.get(l.driver) ?? []), l.location]);
+    });
+    return [...m];
+  }, [inv, lineBranch]);
+  const missingBranch = lineBranch.filter((b) => !b.branch).length;
+
+  const lineSum = inv ? Math.round(inv.lines.reduce((t, l) => t + l.amount, 0) * 100) / 100 : 0;
+  const total = inv ? inv.purchases ?? lineSum : 0;
+  // Expenses it could belong to: same amount first (Car IQ ones on top, nearest date), then other Car IQ lines near the date.
+  const options = useMemo(() => {
+    if (!inv) return [] as CompanyExpense[];
+    const when = inv.statementDate || inv.periodEnd;
+    const same = saved.filter((r) => Math.abs(r.amount - total) < 0.005);
+    const nearCarIq = saved.filter((r) => isCarIqRow(r) && !same.includes(r) && (!when || dayGap(r.expenseDate, when) <= 21));
+    const byFit = (a: CompanyExpense, b: CompanyExpense) => Number(isCarIqRow(b)) - Number(isCarIqRow(a)) || (when ? dayGap(a.expenseDate, when) - dayGap(b.expenseDate, when) : 0);
+    return [...same.sort(byFit), ...nearCarIq.sort(byFit)];
+  }, [inv, saved, total]);
+  const chosen = options.find((r) => r.id === target) ?? null;
+
+  const pick = async (f: File) => {
+    setFile(f);
+    setInv(null);
+    setError(null);
+    setReading(true);
+    try {
+      const parsed = await readCarIqInvoice(f);
+      if (parsed.lines.length === 0) throw new Error("No transactions found in this PDF.");
+      setInv(parsed);
+      const t = parsed.purchases ?? parsed.lines.reduce((x, l) => x + l.amount, 0);
+      const when = parsed.statementDate || parsed.periodEnd;
+      const best = saved
+        .filter((r) => Math.abs(r.amount - t) < 0.005)
+        .sort((a, b) => Number(isCarIqRow(b)) - Number(isCarIqRow(a)) || (when ? dayGap(a.expenseDate, when) - dayGap(b.expenseDate, when) : 0))[0];
+      setTarget(best ? best.id : "new");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReading(false);
+    }
+  };
+
+  const save = async () => {
+    if (!inv || !file) return;
+    if (chosen && chosen.breakdown.lines.length > 0 && !confirm(`This expense already has a breakdown (${chosen.breakdown.lines.length} rows). Replace it with the ${inv.lines.length} Car IQ transactions?`)) return;
+    setSaving(true);
+    setError(null);
+    try {
+      let id = chosen?.id ?? "";
+      if (!id) {
+        id = await addCompanyExpense({
+          amount: total,
+          expenseDate: inv.statementDate || inv.periodEnd || todayISO(),
+          category: "Travel",
+          branch: COMPANY_BRANCH,
+          memo: `Car IQ${inv.invoiceNo ? ` — invoice ${inv.invoiceNo}` : ""}`,
+          account: "",
+        });
+      }
+      await setCompanyExpenseBreakdown(id, {
+        columns: CAR_IQ_COLUMNS,
+        amountLabel: "Amount",
+        lines: inv.lines.map((l, i) => ({
+          cells: [usDay(l.date), lineBranch[i]?.branch || "Unassigned", l.driver, l.service, l.location, l.product, l.units, `$${l.unitPrice.toFixed(3)}`, l.vehicle],
+          amount: l.amount,
+        })),
+      });
+      // Attach the invoice PDF (once).
+      const existing = chosen?.receipts ?? [];
+      if (companyId && !existing.some((f) => f.name === file.name)) {
+        try {
+          const up = await uploadExpenseReceipt(companyId, `company-${id}`, file);
+          await setCompanyExpenseReceipts(id, [...existing, { url: up.url, path: up.fullPath, name: file.name }]);
+        } catch (err) {
+          toast.warning(`Breakdown saved, but the PDF couldn't be attached: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      toast.success(`Car IQ invoice imported — ${inv.lines.length} transactions under ${fmtMoney(total)}`);
+      await onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const diff = inv ? Math.round((lineSum - total) * 100) / 100 : 0;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => !saving && onClose()}>
+      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-xl border border-white/10 bg-slate-900 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center gap-2 border-b border-white/10 px-5 py-4">
+          <Fuel className="h-5 w-5 text-cyan-400" />
+          <h3 className="text-lg font-semibold text-white">Import Car IQ transactions</h3>
+          <button type="button" onClick={onClose} disabled={saving} className="ml-auto text-slate-400 hover:text-white disabled:opacity-40"><X className="h-5 w-5" /></button>
+        </div>
+        <div className="space-y-4 overflow-y-auto px-5 py-4 text-sm">
+          <p className="text-xs text-slate-400">
+            Pick the Car IQ / Element Pay invoice (PDF). Every transaction on it (date, driver, where, product, gallons, price, vehicle) becomes the breakdown of the
+            matching Car IQ expense, and the PDF is attached to it.
+          </p>
+          <label className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-white/20 px-3 py-2 text-sm text-slate-200 hover:border-cyan-400 ${reading || saving ? "pointer-events-none opacity-50" : ""}`}>
+            <FileText className="h-4 w-4" /> {file ? "Pick another PDF" : "Pick the invoice PDF"}
+            <input type="file" accept=".pdf,application/pdf" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void pick(f); }} />
+          </label>
+          {file && <span className="ml-2 text-xs text-slate-400">{file.name}</span>}
+          {reading && <p className="text-xs text-slate-400"><Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" /> Reading the invoice…</p>}
+          {error && <p className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</p>}
+
+          {inv && (
+            <>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {[
+                  ["Invoice", inv.invoiceNo || "—"],
+                  ["Statement date", inv.statementDate ? fmtDay(inv.statementDate) : "—"],
+                  ["Billing period", inv.periodStart ? `${fmtDay(inv.periodStart)} – ${fmtDay(inv.periodEnd)}` : "—"],
+                  ["Purchases", fmtMoney(total)],
+                ].map(([k, v]) => (
+                  <div key={k} className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">{k}</div>
+                    <div className="mt-0.5 text-sm font-semibold text-white tabular-nums">{v}</div>
+                  </div>
+                ))}
+              </div>
+              <p className={`flex items-center gap-1.5 text-xs ${Math.abs(diff) < 0.005 ? "text-emerald-300" : "text-amber-300"}`}>
+                {Math.abs(diff) < 0.005 ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
+                {inv.lines.length} transactions add up to {fmtMoney(lineSum)}
+                {Math.abs(diff) < 0.005 ? " — matches the invoice." : ` — ${fmtMoney(Math.abs(diff))} ${diff > 0 ? "more" : "less"} than the invoice; check the PDF.`}
+              </p>
+              {inv.unread.length > 0 && (
+                <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  {inv.unread.length} line{inv.unread.length === 1 ? "" : "s"} couldn't be read and are left out: {inv.unread.slice(0, 3).join(" · ")}{inv.unread.length > 3 ? " …" : ""}
+                </p>
+              )}
+
+              <label className="block text-xs text-slate-300">
+                Put it under
+                <select value={target} onChange={(e) => setTarget(e.target.value)} className="mt-1 w-full rounded-lg border border-white/10 bg-slate-800 px-3 py-2 text-sm text-white">
+                  {options.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {fmtDay(r.expenseDate)} · {fmtMoney(r.amount)} · {r.category} · {r.memo || "—"}{r.account ? ` · ${r.account}` : ""}{r.breakdown.lines.length ? ` (has ${r.breakdown.lines.length} rows)` : ""}
+                    </option>
+                  ))}
+                  <option value="new">Add as a new expense — {fmtMoney(total)} · Travel · Car IQ</option>
+                </select>
+              </label>
+              {!chosen && options.length === 0 && (
+                <p className="text-[11px] text-amber-300">No Other Expense of {fmtMoney(total)} found — it will be added as a new one (Travel · Company · Car IQ).</p>
+              )}
+              {chosen && chosen.breakdown.lines.length > 0 && (
+                <p className="text-[11px] text-amber-300">This expense already has {chosen.breakdown.lines.length} breakdown rows — they'll be replaced.</p>
+              )}
+
+              {unplaced.length > 0 && (
+                <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+                  <div className="mb-1 text-xs font-semibold text-amber-200">
+                    No branch from the station or the driver&apos;s profile — pick one{missingBranch ? ` (${missingBranch} line${missingBranch === 1 ? "" : "s"} left)` : ""}
+                  </div>
+                  <div className="space-y-1">
+                    {unplaced.map(([driver, where]) => (
+                      <div key={driver} className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="min-w-[8rem] font-medium text-white">{driver}</span>
+                        <span className="flex-1 truncate text-slate-400" title={where.join(" · ")}>{[...new Set(where)].join(" · ")}</span>
+                        <select
+                          value={picks[driver] ?? ""}
+                          onChange={(e) => setPicks((p) => ({ ...p, [driver]: e.target.value }))}
+                          aria-label={`Branch for ${driver}`}
+                          className="rounded border border-white/10 bg-slate-800 px-2 py-1 text-xs text-white"
+                        >
+                          <option value="">Unassigned</option>
+                          {CAR_IQ_BRANCHES.map((b) => <option key={b} value={b}>{b}</option>)}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">By branch</div>
+                <div className="max-h-64 overflow-y-auto rounded-md border border-white/10">
+                  <table className="w-full text-xs">
+                    <tbody>
+                      {byBranch.map(([name, d]) => (
+                        <tr key={name} className="border-b border-white/5">
+                          <td className={`px-3 py-1 ${name === "Unassigned" ? "text-amber-300" : "text-slate-200"}`}>{name}</td>
+                          <td className="px-3 py-1 text-[11px] text-slate-500">
+                            {[
+                              d.station ? `${d.station} by station` : "",
+                              d.driver ? `${d.driver} by driver's branch` : "",
+                              d.picked ? `${d.picked} picked here` : "",
+                            ].filter(Boolean).join(" · ")}
+                          </td>
+                          <td className="px-3 py-1 text-right text-slate-400 tabular-nums">{d.n} txn{d.n === 1 ? "" : "s"}</td>
+                          <td className="px-3 py-1 text-right font-semibold text-white tabular-nums">{fmtMoney(d.amount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+        <div className="flex justify-end gap-2 border-t border-white/10 px-5 py-3">
+          <button type="button" onClick={onClose} disabled={saving} className="rounded-lg bg-slate-800 px-4 py-2 text-sm text-white hover:bg-slate-700 disabled:opacity-50">Cancel</button>
+          <button type="button" onClick={() => void save()} disabled={!inv || saving || reading} className="inline-flex items-center gap-2 rounded-lg bg-cyan-700 px-4 py-2 text-sm font-semibold text-white hover:bg-cyan-600 disabled:opacity-50">
+            {saving && <Loader2 className="h-4 w-4 animate-spin" />} Import {inv ? `${inv.lines.length} transactions` : ""}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
