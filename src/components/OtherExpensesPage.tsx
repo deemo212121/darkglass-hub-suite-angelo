@@ -290,7 +290,10 @@ export function OtherExpensesPage({ onEditRecord }: {
               {lines.map((l, i) => (
                 <tr key={i} className="border-t border-white/5 hover:bg-white/5">
                   <td className="px-3 py-1 tabular-nums text-slate-500">{i + 1}</td>
-                  <td className="whitespace-nowrap px-2 py-1 tabular-nums text-slate-300">{fmtDay(l.date) || "—"}</td>
+                  <td className="whitespace-nowrap px-2 py-1 tabular-nums text-slate-300">
+                    {fmtDay(l.date) || "—"}
+                    {l.posted && l.posted !== l.date && <span className="ml-1 text-[10px] text-slate-500" title="The day Car IQ posted it — the date its invoice counts it on">posted {fmtDay(l.posted)}</span>}
+                  </td>
                   {showTime && <td className="whitespace-nowrap px-2 py-1 tabular-nums text-slate-400">{l.time || "—"}</td>}
                   <td className="whitespace-nowrap px-2 py-1 font-medium text-slate-200">{l.driver}</td>
                   {showVehicle && <td className="max-w-[200px] truncate px-2 py-1 text-slate-400" title={l.vehicle}>{l.vehicle || "—"}</td>}
@@ -372,7 +375,8 @@ export function OtherExpensesPage({ onEditRecord }: {
     for (const e of rows ?? []) {
       const dated = e.lineItems.filter((l) => /^\d{4}-\d{2}-\d{2}/.test(l.date || ""));
       if (dated.length && dated.length === e.lineItems.length) {
-        const keep = e.lineItems.filter((l) => l.date.slice(0, 10) >= lo && l.date.slice(0, 10) <= hi);
+        // Car IQ swipes go by the day they posted (as on Car IQ's weekly invoice); everything else by its own date.
+        const keep = e.lineItems.filter((l) => { const d = (l.posted || l.date).slice(0, 10); return d >= lo && d <= hi; });
         if (!keep.length) continue;
         if (keep.length === e.lineItems.length) { out.push(e); continue; }
         out.push({ ...e, lineItems: keep, amount: Math.round(keep.reduce((s, l) => s + (Number(l.amount) || 0), 0) * 100) / 100 });
@@ -534,7 +538,7 @@ export function OtherExpensesPage({ onEditRecord }: {
       <div className="space-y-1">
         <DateModeBar from={dateFrom} to={dateTo} onChange={(f, t) => { setDateFrom(f); setDateTo(t); }} />
         {!viewMonth && (dateFrom || dateTo) && (
-          <p className="px-1 text-[11px] text-slate-500">{rangeLabel}: bills with transactions (Car IQ, Expense Records) count only the transactions on these dates. Bills without them (rent, utilities, payroll) count in full when their billing period or month touches these dates.</p>
+          <p className="px-1 text-[11px] text-slate-500">{rangeLabel}: bills with transactions (Car IQ, Expense Records) count only the transactions on these dates (Car IQ by the day each charge posted, like its weekly invoice). Bills without them (rent, utilities, payroll) count in full when their billing period or month touches these dates.</p>
         )}
       </div>
 
