@@ -25,7 +25,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useSmartBack } from "@/hooks/useSmartBack";
-import { AlertTriangle, ChevronLeft, ChevronRight, ChevronLeft as ChevronLeftNav, Loader2, Phone, Plus, Search, Trash2, X } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, ChevronLeft as ChevronLeftNav, Loader2, Plus, Search, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useAuth } from "@/lib/auth";
@@ -38,7 +38,9 @@ import {
   updateGhTrackerEntry,
   deleteGhTrackerEntry,
   normalizeGhPhone,
+  GH_STATUSES,
   type CsrGhTrackerEntry,
+  type GhDirection,
 } from "@/lib/supabase/csrGhTracker";
 import { todayIso } from "@/components/CSRTeamDailyReport";
 import { addDaysISO } from "@/lib/localDate";
@@ -83,49 +85,92 @@ function useServerToday(): { ready: boolean; today: () => string } {
 }
 
 
+const DIRECTION_LABEL: Record<GhDirection, string> = { inbound: "Inbound", outbound: "Outbound", gen_update: "Gen Update" };
+/** Picked button / badge colors per call type. */
+const DIRECTION_ON: Record<GhDirection, string> = { inbound: "bg-emerald-600", outbound: "bg-blue-600", gen_update: "bg-violet-600" };
+const DIRECTION_BADGE: Record<GhDirection, string> = { inbound: "bg-emerald-500/15 text-emerald-300", outbound: "bg-blue-500/15 text-blue-300", gen_update: "bg-violet-500/15 text-violet-300" };
+const DIRECTION_SHORT: Record<GhDirection, string> = { inbound: "IN", outbound: "OUT", gen_update: "GEN UPD" };
+
+/** Inbound / Outbound / Gen Update as buttons — click the picked one again to clear it. */
+function DirectionPick({ value, onChange, size = "md" }: { value: GhDirection | ""; onChange: (v: GhDirection | "") => void; size?: "sm" | "md" }) {
+  return (
+    <div role="group" aria-label="Call type" className={`inline-flex shrink-0 rounded-md border border-white/10 bg-white/5 p-0.5 ${size === "sm" ? "text-xs" : "text-sm"}`}>
+      {(["inbound", "outbound", "gen_update"] as const).map((d) => (
+        <button
+          key={d}
+          type="button"
+          aria-pressed={value === d}
+          onClick={() => onChange(value === d ? "" : d)}
+          className={`whitespace-nowrap rounded px-2.5 ${size === "sm" ? "py-0.5" : "py-1.5"} ${value === d ? `${DIRECTION_ON[d]} text-white font-semibold` : "text-muted-foreground hover:text-foreground"}`}
+        >
+          {DIRECTION_LABEL[d]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function StatusPick({ value, onChange, className = "" }: { value: string; onChange: (v: string) => void; className?: string }) {
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value)} aria-label="Status" className={`glass-input ${value ? "" : "text-muted-foreground"} ${className}`}>
+      <option value="">Status…</option>
+      {GH_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+      {value && !(GH_STATUSES as readonly string[]).includes(value) && <option value={value}>{value}</option>}
+    </select>
+  );
+}
+
 function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; sub: SubModuleDef; profileId: string; embedded?: boolean }) {
   const navigate = useNavigate();
   const goBack = useSmartBack(() => navigate({ to: "/m/$module", params: { module: mod.slug } }));
   const clock = useServerToday();
   const today = clock.today();
+  /** The day being looked at — today unless one is picked. Past days are view only. */
+  const [picked, setPicked] = useState<string | null>(null);
+  const viewDate = picked && picked < today ? picked : today;
+  const isToday = viewDate === today;
+  const pickDate = (d: string) => setPicked(!d || d >= today ? null : d);
   const [entries, setEntries] = useState<CsrGhTrackerEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [phone, setPhone] = useState("");
   const [note, setNote] = useState("");
+  const [status, setStatus] = useState("");
+  const [direction, setDirection] = useState<GhDirection | "">("");
+  const [ticket, setTicket] = useState("");
   const [adding, setAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [editPhone, setEditPhone] = useState("");
-  const [editNote, setEditNote] = useState("");
+  const [edit, setEdit] = useState<{ phone: string; note: string; status: string; direction: GhDirection | ""; ticket: string }>({ phone: "", note: "", status: "", direction: "", ticket: "" });
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      setEntries(await getMyGhTrackerEntries(profileId, today));
+      setEntries(await getMyGhTrackerEntries(profileId, viewDate));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load your GH Tracker for today.");
+      setError(err instanceof Error ? err.message : "Failed to load your GH Tracker.");
     } finally {
       setLoading(false);
     }
-  }, [profileId, today]);
+  }, [profileId, viewDate]);
 
   // Wait for the server clock so the first load is already the right day.
   useEffect(() => { if (clock.ready) void load(); }, [load, clock.ready]);
+  useEffect(() => { setEditingId(null); }, [viewDate]);
 
-  // How many times each number appears in today's list (2+ = duplicate).
+  // How many times each number appears in the day's list (2+ = duplicate).
   const keyCounts = useMemo(() => {
     const m = new Map<string, number>();
     for (const e of entries) m.set(phoneKey(e.phoneNumber), (m.get(phoneKey(e.phoneNumber)) ?? 0) + 1);
     return m;
   }, [entries]);
-  const typedIsDuplicate = phone.trim() !== "" && (keyCounts.get(phoneKey(phone)) ?? 0) > 0;
+  const typedIsDuplicate = isToday && phone.trim() !== "" && (keyCounts.get(phoneKey(phone)) ?? 0) > 0;
   const typedEarlier = useMemo(
     () => (typedIsDuplicate ? entries.filter((e) => phoneKey(e.phoneNumber) === phoneKey(phone)) : []),
     [typedIsDuplicate, entries, phone]
   );
-  // Which call this entry is for its number today (1 = first, 2 = 2nd …), by list order.
+  // Which call this entry is for its number that day (1 = first, 2 = 2nd …), by list order.
   const callNo = useMemo(() => {
     const seen = new Map<string, number>();
     const m = new Map<string, number>();
@@ -140,18 +185,25 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
 
   const handleAdd = async () => {
     const trimmed = phone.trim();
-    if (!trimmed) return;
+    if (!trimmed || !isToday) return;
     setAdding(true);
     setError(null);
     try {
       // The date at the moment of adding (server clock), not when the page last drew.
       const entryDate = clock.today();
-      const created = await addGhTrackerEntry(profileId, entryDate, trimmed, note.trim() || null);
-      if (entryDate === today) setEntries((prev) => [...prev, created]);
+      const created = await addGhTrackerEntry(profileId, entryDate, trimmed, note.trim() || null, {
+        status: status || null,
+        direction: direction || null,
+        ticketNumber: ticket.trim() || null,
+      });
+      if (entryDate === viewDate) setEntries((prev) => [...prev, created]);
       else void load();
       if (typedIsDuplicate) toast.warning(`Added — you already logged ${trimmed} today, so it shows as a repeat (call back).`);
       setPhone("");
       setNote("");
+      setStatus("");
+      setDirection("");
+      setTicket("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add.");
     } finally {
@@ -161,18 +213,18 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
 
   const startEdit = (e: CsrGhTrackerEntry) => {
     setEditingId(e.id);
-    setEditPhone(e.phoneNumber);
-    setEditNote(e.note ?? "");
+    setEdit({ phone: e.phoneNumber, note: e.note ?? "", status: e.status ?? "", direction: e.direction ?? "", ticket: e.ticketNumber ?? "" });
   };
 
   const saveEdit = async (id: string) => {
-    const trimmed = editPhone.trim();
+    const trimmed = edit.phone.trim();
     if (!trimmed) return;
     setBusyId(id);
     setError(null);
     try {
-      await updateGhTrackerEntry(id, { phoneNumber: trimmed, note: editNote.trim() || null });
-      setEntries((prev) => prev.map((e) => (e.id === id ? { ...e, phoneNumber: trimmed, note: editNote.trim() || null } : e)));
+      const fields = { phoneNumber: trimmed, note: edit.note.trim() || null, status: edit.status || null, direction: edit.direction || null, ticketNumber: edit.ticket.trim() || null };
+      await updateGhTrackerEntry(id, fields);
+      setEntries((prev) => prev.map((e) => (e.id === id ? { ...e, ...fields } : e)));
       setEditingId(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save.");
@@ -193,8 +245,10 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
     }
   };
 
+  const enterAdds = (e: React.KeyboardEvent) => { if (e.key === "Enter") void handleAdd(); };
+
   return (
-    <main className={embedded ? "max-w-160 mx-auto" :"max-w-160 mx-auto px-4 py-6"}>
+    <main className={embedded ? "max-w-5xl mx-auto" : "max-w-5xl mx-auto px-4 py-6"}>
       {!embedded && (
         <div className="flex items-center gap-3 mb-1">
           <button type="button" onClick={goBack} className="btn"><ChevronLeft className="h-4 w-4" /></button>
@@ -209,53 +263,55 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
         <div className="panel mb-4 border-red-500/30 bg-red-500/5 text-sm text-red-300 px-4 py-3">{error}</div>
       )}
 
-      <div className="panel p-4 mb-5">
-        <div className="flex flex-col sm:flex-row gap-2">
-          <input
-            type="tel"
-            value={phone}
-            onChange={(e) => setPhone(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") void handleAdd(); }}
-            placeholder="Phone number"
-            className={`glass-input flex-1 ${typedIsDuplicate ? "border-amber-500 ring-1 ring-amber-500/60" : ""}`}
-          />
-          <input
-            type="text"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") void handleAdd(); }}
-            placeholder="Note (optional)"
-            className="glass-input flex-1"
-          />
-          <button
-            type="button"
-            disabled={adding || !phone.trim()}
-            onClick={() => void handleAdd()}
-            className="btn btn-primary inline-flex items-center justify-center gap-1.5 disabled:opacity-50 px-4"
-          >
-            {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} {typedIsDuplicate ? "Add call back" : "Add"}
-          </button>
-        </div>
-        {typedIsDuplicate && (
-          <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-200 flex items-start gap-2">
-            <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-400" />
-            <div>
-              <div className="font-semibold">
-                You already logged this number today{" "}
-                {typedEarlier.length === 1 ? "" : `(${typedEarlier.length} times) `}
-                at {typedEarlier.map((e) => timeOf(e.createdAt)).filter(Boolean).join(", ")}.
-              </div>
-              <div className="text-xs text-amber-200/80">
-                If this is a call back, add it — it shows as a repeat and your manager sees it flagged. If not, clear the box.
+      {isToday && (
+        <div className="panel p-4 mb-5">
+          <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
+            <input
+              type="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              onKeyDown={enterAdds}
+              placeholder="Phone number"
+              aria-label="Phone number"
+              className={`glass-input ${typedIsDuplicate ? "border-amber-500 ring-1 ring-amber-500/60" : ""}`}
+            />
+            <DirectionPick value={direction} onChange={setDirection} />
+            <StatusPick value={status} onChange={setStatus} />
+          </div>
+          <div className="mt-2 grid gap-2 sm:grid-cols-[12rem_minmax(0,1fr)_auto]">
+            <input type="text" value={ticket} onChange={(e) => setTicket(e.target.value)} onKeyDown={enterAdds} placeholder="Ticket # (optional)" aria-label="Ticket number" className="glass-input" />
+            <input type="text" value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={enterAdds} placeholder="Notes (optional)" aria-label="Notes" className="glass-input" />
+            <button
+              type="button"
+              disabled={adding || !phone.trim()}
+              onClick={() => void handleAdd()}
+              className="btn btn-primary inline-flex items-center justify-center gap-1.5 disabled:opacity-50 px-4"
+            >
+              {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} {typedIsDuplicate ? "Add call back" : "Add"}
+            </button>
+          </div>
+          {typedIsDuplicate && (
+            <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-400" />
+              <div>
+                <div className="font-semibold">
+                  You already logged this number today{" "}
+                  {typedEarlier.length === 1 ? "" : `(${typedEarlier.length} times) `}
+                  at {typedEarlier.map((e) => timeOf(e.createdAt)).filter(Boolean).join(", ")}.
+                </div>
+                <div className="text-xs text-amber-200/80">
+                  If this is a call back, add it — it shows as a repeat and your manager sees it flagged. If not, clear the box.
+                </div>
               </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       <div className="panel p-0 overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-white/10 bg-white/5 flex items-center justify-between">
-          <h2 className="text-sm font-semibold">Today's Numbers</h2>
+        <div className="px-4 py-2.5 border-b border-white/10 bg-white/5 flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-semibold">{isToday ? "Today's Numbers" : `Numbers · ${viewDate}`}</h2>
+          {!isToday && <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-muted-foreground">View only</span>}
           <span className="text-xs text-muted-foreground">
             {entries.length} logged
             {entries.length > keyCounts.size && (
@@ -264,50 +320,92 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
               </span>
             )}
           </span>
+          <div className="ml-auto flex items-center gap-1.5">
+            <button type="button" onClick={() => pickDate(addDaysISO(viewDate, -1))} className="btn px-2 py-1" title="Previous day"><ChevronLeftNav className="h-4 w-4" /></button>
+            <input type="date" value={viewDate} max={today} onChange={(e) => pickDate(e.target.value)} aria-label="Day" className="glass-input text-sm py-1 px-2 rounded-md" />
+            <button type="button" disabled={isToday} onClick={() => pickDate(addDaysISO(viewDate, 1))} className="btn px-2 py-1 disabled:opacity-40" title="Next day"><ChevronRight className="h-4 w-4" /></button>
+            {!isToday && <button type="button" onClick={() => setPicked(null)} className="btn text-xs px-2 py-1">Today</button>}
+          </div>
         </div>
         {loading ? (
           <div className="px-4 py-10 text-center text-muted-foreground text-sm"><Loader2 className="h-4 w-4 animate-spin inline mr-2" />Loading…</div>
         ) : entries.length === 0 ? (
-          <div className="px-4 py-10 text-center text-muted-foreground text-sm">No numbers logged yet today.</div>
+          <div className="px-4 py-10 text-center text-muted-foreground text-sm">{isToday ? "No numbers logged yet today." : `No numbers logged on ${viewDate}.`}</div>
         ) : (
-          <ul className="divide-y divide-white/5">
-            {entries.map((e) => (
-              <li key={e.id} className={`px-4 py-2.5 flex items-center gap-3 ${(keyCounts.get(phoneKey(e.phoneNumber)) ?? 0) > 1 ? "bg-amber-500/5" : ""}`}>
-                <Phone className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                {editingId === e.id ? (
-                  <>
-                    <input value={editPhone} onChange={(ev) => setEditPhone(ev.target.value)} className="glass-input flex-1 text-sm py-1" />
-                    <input value={editNote} onChange={(ev) => setEditNote(ev.target.value)} placeholder="Note" className="glass-input flex-1 text-sm py-1" />
-                    <button type="button" disabled={busyId === e.id} onClick={() => void saveEdit(e.id)} className="btn text-xs px-2 py-1">Save</button>
-                    <button type="button" onClick={() => setEditingId(null)} className="btn text-xs px-2 py-1">Cancel</button>
-                  </>
-                ) : (
-                  <>
-                    <span className="flex-1 text-sm">
-                      {e.phoneNumber}
-                      {(keyCounts.get(phoneKey(e.phoneNumber)) ?? 0) > 1 && (
-                        (callNo.get(e.id) ?? 1) > 1 ? (
-                          <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-400" title="Same number logged earlier today">
-                            Repeat · {ordinal(callNo.get(e.id) ?? 2)} call
-                          </span>
-                        ) : (
-                          <span className="ml-2 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground" title="This number was logged again later today">
-                            Logged {keyCounts.get(phoneKey(e.phoneNumber))}×
-                          </span>
-                        )
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-[10px] uppercase tracking-wide text-muted-foreground border-b border-white/10">
+                  <th className="px-3 py-2 w-8">#</th>
+                  <th className="px-2 py-2">Time</th>
+                  <th className="px-2 py-2">Phone number</th>
+                  <th className="px-2 py-2">Type</th>
+                  <th className="px-2 py-2">Status</th>
+                  <th className="px-2 py-2">Ticket #</th>
+                  <th className="px-2 py-2">Notes</th>
+                  {isToday && <th className="px-3 py-2 w-24" />}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5">
+                {entries.map((e, idx) => {
+                  const repeat = (keyCounts.get(phoneKey(e.phoneNumber)) ?? 0) > 1;
+                  if (isToday && editingId === e.id) {
+                    return (
+                      <tr key={e.id} className="bg-white/5">
+                        <td className="px-3 py-1.5 tabular-nums text-muted-foreground">{idx + 1}</td>
+                        <td className="px-2 py-1.5 whitespace-nowrap text-xs text-muted-foreground">{timeOf(e.createdAt)}</td>
+                        <td className="px-2 py-1.5"><input value={edit.phone} onChange={(ev) => setEdit((s) => ({ ...s, phone: ev.target.value }))} aria-label="Phone number" className="glass-input w-full text-sm py-1" /></td>
+                        <td className="px-2 py-1.5"><DirectionPick size="sm" value={edit.direction} onChange={(v) => setEdit((s) => ({ ...s, direction: v }))} /></td>
+                        <td className="px-2 py-1.5"><StatusPick value={edit.status} onChange={(v) => setEdit((s) => ({ ...s, status: v }))} className="w-full text-sm py-1" /></td>
+                        <td className="px-2 py-1.5"><input value={edit.ticket} onChange={(ev) => setEdit((s) => ({ ...s, ticket: ev.target.value }))} placeholder="Ticket #" aria-label="Ticket number" className="glass-input w-full text-sm py-1" /></td>
+                        <td className="px-2 py-1.5"><input value={edit.note} onChange={(ev) => setEdit((s) => ({ ...s, note: ev.target.value }))} placeholder="Notes" aria-label="Notes" className="glass-input w-full text-sm py-1" /></td>
+                        <td className="px-3 py-1.5 whitespace-nowrap">
+                          <button type="button" disabled={busyId === e.id} onClick={() => void saveEdit(e.id)} className="btn text-xs px-2 py-1">Save</button>{" "}
+                          <button type="button" onClick={() => setEditingId(null)} className="btn text-xs px-2 py-1">Cancel</button>
+                        </td>
+                      </tr>
+                    );
+                  }
+                  return (
+                    <tr key={e.id} className={repeat ? "bg-amber-500/5" : ""}>
+                      <td className="px-3 py-2 tabular-nums text-muted-foreground">{idx + 1}</td>
+                      <td className="px-2 py-2 whitespace-nowrap text-xs text-muted-foreground">{timeOf(e.createdAt)}</td>
+                      <td className="px-2 py-2 whitespace-nowrap">
+                        {e.phoneNumber}
+                        {repeat && (
+                          (callNo.get(e.id) ?? 1) > 1 ? (
+                            <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-400" title="Same number logged earlier that day">
+                              Repeat · {ordinal(callNo.get(e.id) ?? 2)} call
+                            </span>
+                          ) : (
+                            <span className="ml-2 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground" title="This number was logged again later that day">
+                              Logged {keyCounts.get(phoneKey(e.phoneNumber))}×
+                            </span>
+                          )
+                        )}
+                      </td>
+                      <td className="px-2 py-2 whitespace-nowrap">
+                        {e.direction ? (
+                          <span className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-semibold ${DIRECTION_BADGE[e.direction]}`}>{DIRECTION_LABEL[e.direction]}</span>
+                        ) : <span className="text-muted-foreground/50">—</span>}
+                      </td>
+                      <td className="px-2 py-2 whitespace-nowrap text-xs">{e.status || <span className="text-muted-foreground/50">—</span>}</td>
+                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">{e.ticketNumber || <span className="text-muted-foreground/50">—</span>}</td>
+                      <td className="px-2 py-2 text-xs text-muted-foreground">{e.note || <span className="text-muted-foreground/50">—</span>}</td>
+                      {isToday && (
+                        <td className="px-3 py-2 whitespace-nowrap text-right">
+                          <button type="button" onClick={() => startEdit(e)} className="text-xs text-blue-400 hover:text-blue-300">Edit</button>
+                          <button type="button" disabled={busyId === e.id} onClick={() => void handleDelete(e.id)} className="ml-2 text-red-400 hover:text-red-300 p-1 align-middle" title="Remove">
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
                       )}
-                      <span className="ml-2 text-[11px] text-muted-foreground/70">{timeOf(e.createdAt)}</span>
-                      {e.note && <span className="text-muted-foreground ml-2 text-xs">— {e.note}</span>}
-                    </span>
-                    <button type="button" onClick={() => startEdit(e)} className="text-xs text-blue-400 hover:text-blue-300">Edit</button>
-                    <button type="button" disabled={busyId === e.id} onClick={() => void handleDelete(e.id)} className="text-red-400 hover:text-red-300 p-1" title="Remove">
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </>
-                )}
-              </li>
-            ))}
-          </ul>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     </main>
@@ -388,7 +486,10 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
         const rows = c.rows.filter((r) =>
           (qDigits.length >= 3 && phoneKey(r.phoneNumber).includes(qDigits)) ||
           r.phoneNumber.toLowerCase().includes(q) ||
-          (r.note ?? "").toLowerCase().includes(q)
+          (r.note ?? "").toLowerCase().includes(q) ||
+          (r.status ?? "").toLowerCase().includes(q) ||
+          (r.ticketNumber ?? "").toLowerCase().includes(q) ||
+          (r.direction ? DIRECTION_LABEL[r.direction].toLowerCase().includes(q) : false)
         );
         return { ...c, rows };
       })
@@ -471,7 +572,7 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search number, note or CSR"
+                placeholder="Search number, ticket #, status, note or CSR"
                 className="glass-input w-full text-sm py-1.5 pl-8 pr-8 rounded-md"
               />
               {search && (
@@ -547,6 +648,13 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
                           {row ? (
                             <>
                               {row.phoneNumber}
+                              {row.direction && (
+                                <span className={`ml-1.5 rounded px-1 py-px text-[10px] font-semibold ${DIRECTION_BADGE[row.direction]}`}>
+                                  {DIRECTION_SHORT[row.direction]}
+                                </span>
+                              )}
+                              {row.ticketNumber && <span className="ml-1.5 text-xs text-muted-foreground">#{row.ticketNumber}</span>}
+                              {row.status && <div className="text-[11px] text-sky-300/90">{row.status}</div>}
                               {row.note && <span className="text-muted-foreground text-xs ml-1.5">- {row.note}</span>}
                             </>
                           ) : ""}
