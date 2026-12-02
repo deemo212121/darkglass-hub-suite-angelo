@@ -21,6 +21,7 @@ import { CarIqImportModal } from "@/components/CarIqImportModal";
 import { ExpenseRecordsSyncModal, newSyncedBills } from "@/components/ExpenseRecordsSyncModal";
 import { autoSyncExpenseRecords, type AutoSyncResult } from "@/lib/supabase/expenseRecordSync";
 import { autoSyncDailyMileage, type MileageSyncResult } from "@/lib/supabase/mileageExpenseSync";
+import { autoSyncPayroll, type PayrollSyncResult } from "@/lib/supabase/payrollExpenseSync";
 import { TicketColumnFilter } from "@/components/TicketColumnFilter";
 import { DateModeBar } from "@/components/DateModeBar";
 import { getCompanyExpenses } from "@/lib/supabase/expenses";
@@ -184,6 +185,8 @@ export function OtherExpensesPage({ onEditRecord }: {
   const [syncResult, setSyncResult] = useState<AutoSyncResult | null>(null);
   /** Daily Mileage (approved trips) → CarIQ / NON CarIQ Mileage Reimbursement bills. */
   const [mileageResult, setMileageResult] = useState<MileageSyncResult | null>(null);
+  /** Payroll runs → Tech / US Office / PH Office Payroll bills, one per branch per cut-off. */
+  const [payrollResult, setPayrollResult] = useState<PayrollSyncResult | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   /** This viewer's last look at What's new (this browser) — default: the last 7 days count as new. */
   const [seenAt, setSeenAt] = useState<string>(() => {
@@ -332,17 +335,19 @@ export function OtherExpensesPage({ onEditRecord }: {
     setAutoSyncing(true);
     setSyncError(null);
     // Expense Records and Daily Mileage fill different lines, so they run side by side; one failing doesn't stop the other.
-    Promise.allSettled([autoSyncExpenseRecords(KNOWN_BRANCHES), autoSyncDailyMileage(KNOWN_BRANCHES)])
-      .then(([records, mileage]) => {
+    Promise.allSettled([autoSyncExpenseRecords(KNOWN_BRANCHES), autoSyncDailyMileage(KNOWN_BRANCHES), autoSyncPayroll()])
+      .then(([records, mileage, payroll]) => {
         if (records.status === "fulfilled") setSyncResult(records.value);
         if (mileage.status === "fulfilled") setMileageResult(mileage.value);
+        if (payroll.status === "fulfilled") setPayrollResult(payroll.value);
         const msg = (r: PromiseRejectedResult) => (r.reason instanceof Error ? r.reason.message : String(r.reason));
         const errors = [
           records.status === "rejected" ? `Expense Records: ${msg(records)}` : "",
           mileage.status === "rejected" ? `Daily Mileage: ${msg(mileage)}` : "",
+          payroll.status === "rejected" ? `Payroll: ${msg(payroll)}` : "",
         ].filter(Boolean);
         setSyncError(errors.length ? errors.join(" · ") : null);
-        if ((records.status === "fulfilled" && records.value.saved) || (mileage.status === "fulfilled" && mileage.value.saved)) load();
+        if ([records, mileage, payroll].some((r) => r.status === "fulfilled" && r.value.saved)) load();
       })
       .finally(() => setAutoSyncing(false));
   }, [load]);
@@ -688,7 +693,10 @@ export function OtherExpensesPage({ onEditRecord }: {
             type="button"
             onClick={() => setSyncView("synced")}
             disabled={!rows}
-            title="Expense Records (Hotel, Food, Car Rental, Gas, Supplies) and Daily Mileage (approved trips → CarIQ / NON CarIQ Mileage) sync into Branch Bills automatically — see what was added"
+            title={`Expense Records (Hotel, Food, Car Rental, Gas, Supplies), Daily Mileage (approved trips → CarIQ / NON CarIQ Mileage) and payroll runs (Tech / US Office / PH Office Payroll, one bill per branch per cut-off) sync into Branch Bills automatically — see what was added${payrollResult?.manual.length ? `
+
+Payroll: ${payrollResult.manual.length} cut-off(s) already entered by hand — left as they are` : ""}${payrollResult?.noBranch.length ? `
+Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have no branch on their profile — their pay isn't in any bill` : ""}`}
             className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-600 disabled:opacity-50"
           >
             {autoSyncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
