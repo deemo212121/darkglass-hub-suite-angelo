@@ -4,11 +4,13 @@
  * the Password Check "Truck Stock → Delete branch stock" (Every time by
  * default). Shows what's there and what's still connected (open pulls /
  * transfers / eBay listings — warned, not blocked), downloads a backup, then
- * deletes. Each branch gets its own History entry with Revert.
+ * deletes. Each branch gets its own History entry with Revert and Download.
+ * A backup (Excel: Truck Stock, Used, Missing — src/lib/truckStockBackup.ts)
+ * can also be downloaded any time for the picked branches or all of them.
  */
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, History, Loader2, Search, Trash2, Undo2, X } from "lucide-react";
+import { AlertTriangle, Download, History, Loader2, Search, Trash2, Undo2, X } from "lucide-react";
 import { PasswordGateModal } from "@/components/PasswordGateModal";
 import { needsPassword } from "@/lib/passwordChecks";
 import {
@@ -16,6 +18,7 @@ import {
   getBranchDeleteHistory,
   isBranchDeleteMigrationMissing,
   previewBranchesDelete,
+  readTruckStockForBackup,
   revertBranchDelete,
   type BranchDeleteMode,
   type BranchDeletePreview,
@@ -23,6 +26,7 @@ import {
 } from "@/lib/supabase/truckStockBranchDelete";
 import { logModuleActivity } from "@/lib/supabase/moduleActivityLog";
 import { notifyBranchStockReset } from "@/lib/truckStockNotify";
+import { downloadTruckStockBackup } from "@/lib/truckStockBackup";
 
 // Set up on Password and Email Management → Password Checks (own login password or a set one; Every time by default).
 const GATE_KEY = "truck-stock-branch-delete";
@@ -31,14 +35,11 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString
 export function TruckStockBranchDeleteModal({
   branchOptions,
   actorName,
-  downloadBackup,
   onChanged,
   onClose,
 }: {
   branchOptions: string[];
   actorName: string;
-  /** Downloads these branches' current stock as one Excel file (the page's own export). */
-  downloadBackup: (branches: string[]) => Promise<void>;
   /** Reload the page's lists after a delete or revert. */
   onChanged: () => Promise<void> | void;
   onClose: () => void;
@@ -57,6 +58,8 @@ export function TruckStockBranchDeleteModal({
   const [notice, setNotice] = useState<string | null>(null);
   const [history, setHistory] = useState<BranchDeleteRecord[] | null>(null);
   const [migrationMissing, setMigrationMissing] = useState(false);
+  // Which backup is downloading: the picked branches, all of them, or a History entry's id.
+  const [backingUp, setBackingUp] = useState<string | null>(null);
 
   const loadHistory = () =>
     getBranchDeleteHistory()
@@ -111,11 +114,17 @@ export function TruckStockBranchDeleteModal({
       // Fresh look right before deleting, so the copy saved is exactly what's removed.
       setProgress("Checking again…");
       const fresh = (await previewBranchesDelete(toDelete.map((p) => p.branch))).filter(hasRows);
-      const withStock = fresh.filter((p) => p.stockRows.length > 0).map((p) => p.branch);
-      if (withStock.length > 0) {
-        setProgress("Downloading the backup…");
-        await downloadBackup(withStock);
+      if (fresh.length === 0) {
+        setNotice("Nothing is left to delete at the picked branches.");
+        return;
       }
+      // The backup is exactly what was just read (stock, Used and Missing of these branches).
+      setProgress("Downloading the backup…");
+      await downloadTruckStockBackup(
+        { stock: fresh.flatMap((p) => p.stockRows), used: fresh.flatMap((p) => p.usedRows), missing: fresh.flatMap((p) => p.missingRows) },
+        fresh.map((p) => p.branch),
+        "truck_stock_before_delete",
+      );
       for (const [i, p] of fresh.entries()) {
         setProgress(`Deleting ${p.branch} (${i + 1} of ${fresh.length})…`);
         await deleteBranchStock(p, mode, actorName);
@@ -144,6 +153,51 @@ export function TruckStockBranchDeleteModal({
       setWorking(false);
       await onChanged();
       await loadHistory();
+    }
+  };
+
+  // A backup any time: the picked branches, or every branch ("all"). Read fresh, not the page's list.
+  const downloadBackup = async (which: "picked" | "all") => {
+    setBackingUp(which);
+    setError(null);
+    setNotice(null);
+    try {
+      const branches = which === "all" ? undefined : [...picked].sort();
+      const rows = await readTruckStockForBackup(branches);
+      if (rows.stock.length + rows.used.length + rows.missing.length === 0) {
+        setNotice("Nothing to back up — the picked branches have no Truck Stock, Used or Missing rows.");
+        return;
+      }
+      await downloadTruckStockBackup(rows, branches);
+      const where = !branches ? "all branches" : branches.length === 1 ? branches[0] : `${branches.length} branches`;
+      setNotice(
+        `Backup downloaded (${where}): ${plural(rows.stock.length, "Truck Stock row")}, ${rows.used.length.toLocaleString()} used, ${rows.missing.length.toLocaleString()} missing.`,
+      );
+    } catch (err) {
+      setError(`The backup didn't download: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBackingUp(null);
+    }
+  };
+
+  // What a delete removed, from the copy History keeps.
+  const downloadDeleted = async (rec: BranchDeleteRecord) => {
+    setBackingUp(rec.id);
+    setError(null);
+    try {
+      const on = new Date(rec.deletedAt).toLocaleDateString("en-CA");
+      // A row kept for eBay (_ebay_kept units stayed in stock): only the units removed; all kept = not removed.
+      const stock = rec.stockRows.flatMap((r) => {
+        const kept = Math.max(0, Number(r._ebay_kept) || 0);
+        if (!kept) return [r];
+        const removed = Math.max(0, (Number(r.quantity) || 0) - kept);
+        return removed > 0 ? [{ ...r, quantity: removed }] : [];
+      });
+      await downloadTruckStockBackup({ stock, used: rec.usedRows, missing: rec.missingRows }, [rec.branch], `truck_stock_deleted_${on}`);
+    } catch (err) {
+      setError(`The download didn't work: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBackingUp(null);
     }
   };
 
@@ -208,6 +262,33 @@ export function TruckStockBranchDeleteModal({
 
           {tab === "delete" ? (
             <>
+              <div className="flex flex-wrap items-center gap-2 rounded-md border border-sky-500/25 bg-sky-500/5 px-3 py-2">
+                <Download className="h-4 w-4 shrink-0 text-sky-300" />
+                <p className="mr-auto min-w-[12rem] flex-1 text-xs text-sky-100">
+                  <span className="font-semibold">Download a backup</span> — an Excel copy of the Truck Stock, Used and Missing lists as they are now.
+                  One also downloads by itself right before a delete.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void downloadBackup("picked")}
+                  disabled={working || backingUp !== null || picked.length === 0}
+                  title={picked.length === 0 ? "Pick branches below first" : undefined}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+                >
+                  {backingUp === "picked" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                  Picked branches{picked.length > 0 ? ` (${picked.length})` : ""}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void downloadBackup("all")}
+                  disabled={working || backingUp !== null}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+                >
+                  {backingUp === "all" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                  All branches
+                </button>
+              </div>
+
               <div className="grid gap-4 sm:grid-cols-[1fr_auto]">
                 <div>
                   <div className="flex items-center justify-between">
@@ -385,6 +466,16 @@ export function TruckStockBranchDeleteModal({
                         <div className="text-[10px] text-slate-500">{new Date(h.deletedAt).toLocaleString()}</div>
                       </td>
                       <td className="px-2 py-2 text-right">
+                        <button
+                          type="button"
+                          disabled={working || backingUp !== null}
+                          onClick={() => void downloadDeleted(h)}
+                          title="Download what this delete removed (Excel: Truck Stock, Used, Missing)"
+                          className="mb-1 inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/10 disabled:opacity-40"
+                        >
+                          {backingUp === h.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />} Download
+                        </button>
+                        <br />
                         {h.revertedAt ? (
                           <span className="text-[11px] text-emerald-300" title={h.revertNote || undefined}>
                             Reverted by {h.revertedByName || "—"}

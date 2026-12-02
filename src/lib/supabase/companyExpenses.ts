@@ -4,7 +4,7 @@ import { parseBreakdown, type CompanyExpense, type CompanyExpenseBreakdown, type
 
 const COLUMNS_0483 = "id, amount, expense_date, category, branch, memo, account, receipts, import_source, created_by_name, created_at, updated_by_name";
 const COLUMNS = `${COLUMNS_0483}, breakdown`;
-/** False once a read shows migration 0490 (breakdown) isn't in yet. */
+/** False once a read shows migration 0494 (breakdown) isn't in yet. */
 let hasBreakdown = true;
 const breakdownMissing = (msg: string) => /breakdown/i.test(msg) && /does not exist|schema cache|could not find/i.test(msg);
 const PAGE = 1000;
@@ -87,17 +87,18 @@ export async function setCompanyExpenseReceipts(id: string, receipts: CompanyExp
   }
 }
 
-/** Saves the lines under one expense (migration 0490). */
+/** Saves the lines under one expense (migration 0494). */
 export async function setCompanyExpenseBreakdown(id: string, b: CompanyExpenseBreakdown): Promise<void> {
   const clean = {
     columns: b.columns.map((c) => c.trim()),
     amountLabel: b.amountLabel.trim() || "Amount",
     lines: b.lines.map((l) => ({ cells: b.columns.map((_, i) => (l.cells[i] ?? "").trim()), amount: Math.round((Number(l.amount) || 0) * 100) / 100 })),
+    ...(b.source && b.lines.length > 0 ? { source: b.source } : {}),
   };
   const { error } = await supabase.from("company_expenses").update({ breakdown: clean }).eq("id", id);
   if (error) {
     throw new Error(breakdownMissing(error.message)
-      ? "The breakdown needs migration 0490_company_expense_breakdown.sql — run it in the Supabase SQL Editor first."
+      ? "The breakdown needs migration 0494_company_expense_breakdown.sql — run it in the Supabase SQL Editor first."
       : needs0483(error.message));
   }
 }

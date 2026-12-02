@@ -1,5 +1,6 @@
 -- ============================================================================
--- 0485 — History + Revert for bulk deletes and imports.
+-- 0487 — History + Revert for bulk deletes and imports.
+-- (Angelo's 0485, renumbered: 0485 here is payroll_lock_scoped_reopen.)
 --
 -- bulk_change_history: one row per bulk change, with a copy of every row it
 --   touched (before and after), so Revert can undo it:

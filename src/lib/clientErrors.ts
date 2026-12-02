@@ -1,5 +1,5 @@
 /**
- * Screen errors (migration 0486, AHS Server Status → Screen Errors): records
+ * Screen errors (migration 0488, AHS Server Status → Screen Errors): records
  * what goes wrong on people's screens, quietly — nothing is shown to them.
  *
  *   crash   — a page that failed to show (reportPageCrash, from the root ErrorComponent)
@@ -11,7 +11,7 @@
  * The same error is sent at most once every 5 minutes per tab, and at most 30
  * per tab, batched every few seconds. Requests the app expects to fail and
  * handles itself (a migration not run yet, a cancelled request) are left out.
- * If the table isn't there yet (0486 not run), it stops trying.
+ * If the table isn't there yet (0488 not run), it stops trying.
  */
 import { toast } from "sonner";
 import { supabase } from "./supabase/client";
@@ -61,7 +61,7 @@ function flush() {
     .insert(batch)
     .then(({ error }) => {
       if (!error) return;
-      // Table not there yet (0486 not run): stop for this tab. Anything else: drop this batch only.
+      // Table not there yet (0488 not run): stop for this tab. Anything else: drop this batch only.
       if (/client_errors/i.test(error.message) && /does not exist|schema cache|could not find/i.test(error.message)) disabled = true;
       console.warn("Screen errors not recorded:", error.message);
     });

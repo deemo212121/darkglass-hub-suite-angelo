@@ -2226,6 +2226,34 @@ export async function updateTicketPart(partId: string, part: Partial<UIPartRow>)
   }
 }
 
+/**
+ * Change ONLY a part's status and add a line to its note — unlike
+ * updateTicketPart, which rewrites every column from the caller's copy (a
+ * copy that can be older than the row, e.g. Part Receive just stamped it).
+ * Re-reads the part first and writes only while its status is still
+ * `expectedStatus`: "changed" when someone moved it in the meantime (nothing
+ * written), "missing" when the part is gone. Used by the cancelled-ticket
+ * parts review (cancelledTicketParts.ts).
+ */
+export async function setPartStatusWithNote(
+  partId: string,
+  expectedStatus: string,
+  nextStatus: string,
+  noteLine: string,
+): Promise<"updated" | "changed" | "missing"> {
+  const { data: row, error: readErr } = await supabase.from("parts").select("id, status, note").eq("id", partId).maybeSingle();
+  if (readErr) throw new Error(readErr.message);
+  if (!row) return "missing";
+  const current = String(row.status ?? "");
+  if (current.trim() !== expectedStatus.trim()) return "changed";
+  const note = row.note ? `${row.note}\n${noteLine}` : noteLine;
+  let q = supabase.from("parts").update({ status: nextStatus, note }).eq("id", partId);
+  q = current === "" ? q.or("status.is.null,status.eq.") : q.eq("status", current);
+  const { data, error } = await q.select("id");
+  if (error) throw new Error(error.message);
+  return (data ?? []).length > 0 ? "updated" : "changed";
+}
+
 /** Delete a part by id. */
 export async function deleteTicketPart(partId: string): Promise<void> {
   const { error } = await supabase.from("parts").delete().eq("id", partId);

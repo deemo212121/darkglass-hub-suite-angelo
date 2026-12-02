@@ -1,5 +1,6 @@
 -- ============================================================================
--- 0488 — Branch Commission: one person, two branches in the same week.
+-- 0490 — Branch Commission: one person, two branches in the same week.
+-- (Angelo's 0488, renumbered: 0488 here is client_errors.)
 --
 -- branch_commission_tech_tally gets branch_key:
 --   ''        = the person's own branch that week (every row there today)
@@ -10,7 +11,7 @@
 -- The one-row-per-person-per-week rule becomes one row per person per week
 -- per branch. Existing rows become '' (their own branch) — nothing moves.
 --
--- Run once in the Supabase SQL Editor, after 0487. Safe to rerun.
+-- Run once in the Supabase SQL Editor, after 0489. Safe to rerun.
 -- ============================================================================
 
 alter table branch_commission_tech_tally add column if not exists branch_key text not null default '';

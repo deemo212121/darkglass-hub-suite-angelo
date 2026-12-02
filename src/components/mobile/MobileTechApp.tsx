@@ -3919,11 +3919,14 @@ function RepairTab({ ticket, authorName }: { ticket: Ticket; authorName: string 
       } as any);
       // Push the same status to the ticket so it lands on the CSR/dispatch
       // "Ready to Complete" bucket. If this fails we still keep the visit
-      // update so the tech's work isn't lost.
+      // update so the tech's work isn't lost — but we say so (below)
+      // instead of reporting success.
+      let ticketStatusSaved = true;
       try {
         await updateTicketStatus(ticket.ticketNo, readyStatus);
       } catch (err) {
         console.warn("Ticket status update failed after complete", err);
+        ticketStatusSaved = false;
       }
       setVisits((prev) =>
         prev.map((row) =>
@@ -3938,6 +3941,16 @@ function RepairTab({ ticket, authorName }: { ticket: Ticket; authorName: string 
             : row,
         ),
       );
+      if (!ticketStatusSaved) {
+        // The editor stays open so pressing Complete again retries (saving
+        // the visit again is harmless). Until the ticket itself is Ready to
+        // Complete, dispatch and Claims don't see the job as done.
+        alert(
+          "The visit was saved, but the ticket didn't change to Ready to Complete (connection problem?). " +
+          "Press Complete again. If it keeps failing, ask dispatch to set the ticket to CL-Ready to Complete.",
+        );
+        return;
+      }
       cancelEdit();
       alert("Ticket marked Ready to Complete.");
     } catch (err) {

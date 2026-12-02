@@ -1,5 +1,6 @@
 -- =====================================================================
--- 0486 — Screen errors: what went wrong on people's screens
+-- 0488 — Screen errors: what went wrong on people's screens
+-- (Angelo's 0486, renumbered: 0486 here is oow_payments.)
 -- (AHS Server Status → Screen Errors).
 --
 -- Recorded quietly in the browser (src/lib/clientErrors.ts), nothing shown

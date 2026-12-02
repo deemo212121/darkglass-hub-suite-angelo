@@ -1,5 +1,6 @@
 -- ============================================================================
--- 0489 — Branch Commission: a branch's BM is picked per week.
+-- 0493 — Branch Commission: a branch's BM is picked per week.
+-- (Angelo's 0489, renumbered: 0489 here is branch_commission_tech_branch_weeks.)
 --
 -- branch_commission_branch_manager_weeks: one row per branch per week (Sunday
 --   date) where its BM was set on Accounting → Branch Commission. A week uses

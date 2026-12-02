@@ -608,3 +608,74 @@ export async function incrementTruckStock(args: {
   if (updErr) throw new Error(updErr.message);
   return { newQuantity: next };
 }
+
+/** For .ilike(): a part # or branch matched as written, not as a pattern ("_" / "%" are wildcards there). */
+const likeLiteral = (s: string) => s.trim().replace(/[%_\\]/g, (c) => `\\${c}`);
+
+/** A branch's Truck Stock row for one part # (one per branch + part #), or null when there's none. */
+export async function truckStockRowFor(
+  branch: string,
+  partNo: string,
+): Promise<{ id: string; quantity: number; status: TruckStockStatus; storageLocation: string } | null> {
+  const { data, error } = await supabase
+    .from("truck_stock")
+    .select("id, quantity, status, storage_location")
+    .ilike("branch", likeLiteral(branch))
+    .ilike("part_no", likeLiteral(partNo))
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data
+    ? { id: data.id, quantity: Number(data.quantity ?? 0), status: toTruckStockStatus(data.status), storageLocation: data.storage_location ?? "" }
+    : null;
+}
+
+/**
+ * Put `qty` units of a part that came back unused (a cancelled ticket's
+ * part, CancelledTicketPartsModal) into a branch's Truck Stock. A branch has
+ * one row per part # (unique on company + branch + part #):
+ *   - none yet     → a new IN STOCK row ("created")
+ *   - IN STOCK row → its quantity goes up ("added"); its storage location is
+ *                    filled only when it has none
+ *   - any other status (SOLD, EBAY, USED, MISSING, …) → nothing is written
+ *     ("blocked"): that row's quantity counts something else, so adding an
+ *     in-stock unit to it would be wrong. Callers check truckStockRowFor
+ *     first so they can refuse before changing anything else.
+ * The quantity is only raised from the value just read (retried if someone
+ * changed it in between), so two people adding at once don't lose one.
+ */
+export async function addPartToTruckStock(args: {
+  branch: string;
+  partNo: string;
+  qty: number;
+  description?: string;
+  storageLocation?: string;
+  notes?: string;
+}): Promise<{ outcome: "created" | "added"; quantity: number } | { outcome: "blocked"; status: TruckStockStatus }> {
+  const qty = Math.max(1, Math.trunc(args.qty || 1));
+  const storage = args.storageLocation?.trim() || "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const row = await truckStockRowFor(args.branch, args.partNo);
+    if (row && row.status !== "in_stock") return { outcome: "blocked", status: row.status };
+    if (row) {
+      const patch: Record<string, unknown> = { quantity: row.quantity + qty };
+      if (!row.storageLocation.trim() && storage) patch.storage_location = storage;
+      const { data, error } = await supabase.from("truck_stock").update(patch).eq("id", row.id).eq("quantity", row.quantity).select("id");
+      if (error) throw new Error(error.message);
+      if ((data ?? []).length > 0) return { outcome: "added", quantity: row.quantity + qty };
+      continue; // someone changed the quantity just now — read it again
+    }
+    const { error } = await supabase.from("truck_stock").insert({
+      branch: args.branch.trim(),
+      part_no: args.partNo.trim(),
+      description: args.description?.trim() || null,
+      quantity: qty,
+      storage_location: storage || null,
+      notes: args.notes?.trim() || null,
+      status: "in_stock",
+    });
+    if (!error) return { outcome: "created", quantity: qty };
+    if (error.code !== "23505") throw new Error(error.message);
+    // Someone created the row just now — add to it instead.
+  }
+  throw new Error("Truck Stock kept changing while adding the part. Try again.");
+}

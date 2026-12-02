@@ -1,5 +1,5 @@
 /**
- * History of bulk deletes / imports on one page (migration 0485), each with
+ * History of bulk deletes / imports on one page (migration 0487), each with
  * Revert. Used by Daily Mileage (Delete ticked trips, Import) and Truck Stock
  * (Import). Revert only puts back rows still exactly as the change left
  * them; anything edited since is skipped and listed.
@@ -101,7 +101,7 @@ export function BulkChangeHistoryModal({
         <div className="space-y-3 px-5 py-4 text-sm">
           {migrationMissing && (
             <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-              Run migration <code>0485_bulk_change_history.sql</code> in Supabase first. Until then deletes and imports still work, but aren't kept here.
+              Run migration <code>0487_bulk_change_history.sql</code> in Supabase first. Until then deletes and imports still work, but aren't kept here.
             </p>
           )}
           {error && <p className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</p>}

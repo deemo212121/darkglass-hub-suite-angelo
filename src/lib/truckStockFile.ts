@@ -1006,12 +1006,21 @@ export const usedDateText = (iso: string) => (/^\d{4}-\d{2}-\d{2}$/.test(iso) ? 
 
 /** Excel download with Part No kept as text, so 140225820228 and 00010664460001 survive a round trip through Excel. */
 export async function downloadTruckStockXlsx(filename: string, rows: (string | number)[][], headers = TRUCK_STOCK_EXPORT_HEADERS, sheetName = "Truck Stock") {
+  await downloadTruckStockWorkbook(filename, [{ name: sheetName, headers, rows }]);
+}
+
+export type WorkbookSheet = { name: string; headers: string[]; rows: (string | number)[][] };
+
+/** Same as downloadTruckStockXlsx with several tabs in one file (the Delete branch stock backup). */
+export async function downloadTruckStockWorkbook(filename: string, sheets: WorkbookSheet[]) {
   const XLSX = await import("xlsx");
-  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-  ws["!cols"] = headers.map((h, i) => ({
-    wch: Math.min(40, rows.slice(0, 500).reduce((w, r) => Math.max(w, String(r[i] ?? "").length), h.length) + 2),
-  }));
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, sheetName);
+  for (const { name, headers, rows } of sheets) {
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+    ws["!cols"] = headers.map((h, i) => ({
+      wch: Math.min(40, rows.slice(0, 500).reduce((w, r) => Math.max(w, String(r[i] ?? "").length), h.length) + 2),
+    }));
+    XLSX.utils.book_append_sheet(wb, ws, name);
+  }
   XLSX.writeFile(wb, `${filename}_${todayISO()}.xlsx`);
 }

@@ -17,14 +17,14 @@ export interface TechCommissionRow {
   completedTickets: number;
   isTrainee: boolean;
   updatedAt: string;
-  /** "" = the person's own branch that week; otherwise a second branch that week (migration 0488). */
+  /** "" = the person's own branch that week; otherwise a second branch that week (migration 0490). */
   branchKey: string;
 }
 
 const COLUMNS_0417 = "id, profile_id, period_start, period_end, completion_pct, ltp_pct, completed_tickets, is_trainee, updated_at";
 const COLUMNS = `${COLUMNS_0417}, branch_key`;
 
-/** False once a read shows migration 0488 isn't in yet — then only own-branch rows are read / written. */
+/** False once a read shows migration 0490 isn't in yet — then only own-branch rows are read / written. */
 let hasBranchColumn = true;
 const isBranchColumnMissing = (message: string) => /branch_key/i.test(message) && /does not exist|schema cache|could not find/i.test(message);
 export function tallyHasBranchColumn(): boolean {
@@ -95,7 +95,7 @@ export async function upsertTechCommissionTally(
   fields: TechCommissionFields,
   branchKey = ""
 ): Promise<string> {
-  if (branchKey && !hasBranchColumn) throw new Error("Run migration 0488_branch_commission_tech_tally_branch.sql in Supabase first — a second branch in the same week needs it.");
+  if (branchKey && !hasBranchColumn) throw new Error("Run migration 0490_branch_commission_tech_tally_branch.sql in Supabase first — a second branch in the same week needs it.");
   const patch: Record<string, unknown> = { profile_id: profileId, period_start: periodStart, period_end: periodEnd };
   if (hasBranchColumn) patch.branch_key = branchKey;
   if ("completionPct" in fields) patch.completion_pct = fields.completionPct;
@@ -107,7 +107,7 @@ export async function upsertTechCommissionTally(
     .upsert(patch, { onConflict: hasBranchColumn ? "company_id,profile_id,period_start,period_end,branch_key" : "company_id,profile_id,period_start,period_end" })
     .select("id")
     .single();
-  // 0488 not run yet: the column or the new unique rule is missing — save the own-branch row the old way.
+  // 0490 not run yet: the column or the new unique rule is missing — save the own-branch row the old way.
   if (error && hasBranchColumn && !branchKey && (isBranchColumnMissing(error.message) || /no unique or exclusion constraint/i.test(error.message))) {
     hasBranchColumn = false;
     delete patch.branch_key;

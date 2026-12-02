@@ -1,5 +1,5 @@
 /**
- * AHS Server Status → Screen Errors (migration 0486): what went wrong on
+ * AHS Server Status → Screen Errors (migration 0488): what went wrong on
  * people's screens — page crashes, failed saves / loads, red error messages
  * — recorded quietly by src/lib/clientErrors.ts. The same error is grouped
  * (how many times, who, which pages, first / last seen); each group can be
@@ -107,7 +107,7 @@ export function ScreenErrorsPage() {
       .catch((err) => {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : String(err);
-        setError(isMissingTable(msg) ? "Screen Errors isn't set up yet — run migration 0486 in Supabase. Errors start being recorded from then on." : msg);
+        setError(isMissingTable(msg) ? "Screen Errors isn't set up yet — run migration 0488 in Supabase. Errors start being recorded from then on." : msg);
       })
       .finally(() => !cancelled && setLoading(false));
     return () => { cancelled = true; };

@@ -1,5 +1,6 @@
 -- ============================================================================
--- 0487 — Branch Commission: a technician's branch is picked per week.
+-- 0489 — Branch Commission: a technician's branch is picked per week.
+-- (Angelo's 0487, renumbered: 0487 here is bulk_change_history.)
 --
 -- branch_commission_tech_branch_weeks: one row per person per week (Sunday
 --   date) where their branch was set on Accounting → Branch Commission. A

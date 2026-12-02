@@ -619,7 +619,7 @@ export function TruckStockPanel() {
       const where = save.backup.branches.length === 1 ? `_${save.backup.branches[0].replace(/[^A-Za-z0-9]+/g, "_")}` : "";
       await downloadTruckStockXlsx(`truck_stock_before_import${where}`, exportData(save.backup.rows));
     }
-    // History (migration 0485): copy every row the import can touch now, so it can be Reverted.
+    // History (migration 0487): copy every row the import can touch now, so it can be Reverted.
     const stockKey = (b: string, pn: string) => `${b.trim()}|${pn.trim()}`;
     const usedKey = (b: string, pn: string, t: string) => `${b.trim()}|${pn.trim()}|${t.trim()}`;
     const upsertKeys = new Set(save.upserts.map((u) => stockKey(u.branch, u.partNo)));
@@ -1169,14 +1169,6 @@ export function TruckStockPanel() {
           <TruckStockBranchDeleteModal
             branchOptions={branchOptions}
             actorName={displayName || "Admin"}
-            downloadBackup={async (branches) => {
-              const keys = new Set(branches.map((b) => normBranch(b)));
-              const label = branches.length === 1 ? branches[0] : `${branches.length}_branches`;
-              await downloadTruckStockXlsx(
-                `truck_stock_${label.replace(/[^A-Za-z0-9]+/g, "_")}_before_delete`,
-                exportData(rows.filter((r) => keys.has(normBranch(r.branch)))),
-              );
-            }}
             onChanged={async () => {
               setRows(await getTruckStock());
               getTruckStockUsed().then(setUsedRows).catch(() => {});

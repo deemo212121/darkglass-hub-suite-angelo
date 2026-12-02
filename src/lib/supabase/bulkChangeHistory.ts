@@ -1,5 +1,5 @@
 /**
- * History + Revert for bulk deletes and imports (migration 0485):
+ * History + Revert for bulk deletes and imports (migration 0487):
  * Daily Mileage (Delete ticked trips, Import) and Truck Stock (Import).
  *
  * Before a bulk change, read the rows it will touch (readRows); after it,
@@ -83,14 +83,14 @@ export async function saveBulkChange(input: { module: BulkModule; action: BulkAc
   return true;
 }
 
-/** Fails quietly (false) when migration 0485 hasn't been run — so the change itself still goes through. */
+/** Fails quietly (false) when migration 0487 hasn't been run — so the change itself still goes through. */
 export async function trySaveBulkChange(input: Parameters<typeof saveBulkChange>[0]): Promise<{ saved: boolean; error?: string }> {
   try {
     return { saved: await saveBulkChange(input) };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn("Bulk change history not saved:", msg);
-    return { saved: false, error: isBulkHistoryMigrationMissing(msg) ? "run migration 0485 in Supabase to keep History" : msg };
+    return { saved: false, error: isBulkHistoryMigrationMissing(msg) ? "run migration 0487 in Supabase to keep History" : msg };
   }
 }
 

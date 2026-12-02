@@ -9,7 +9,7 @@ import { PartInfoModal, type PartInfoVendor } from "@/components/PartInfoModal";
 import { DistBrandSelect } from "@/components/DistBrandSelect";
 import type { MarconePartInfo } from "@/lib/marconeApi";
 import type { EncompassPartInfo } from "@/lib/encompassApi";
-import { savePartOrder, createPartOrderFromTicket, placeMarconeOrder, isMarconeDist, placeEncompassOrder, isEncompassDist, type MarconeOrderPayload, type ShipToAddress } from "@/lib/supabase/partOrders";
+import { savePartOrder, createPartOrderFromTicket, placeMarconeOrder, isMarconeDist, placeEncompassOrder, isEncompassDist, OrderPlacedNotSavedError, type MarconeOrderPayload, type ShipToAddress } from "@/lib/supabase/partOrders";
 import { getPartAddresses, getLocations } from "@/lib/supabase/locationManagement";
 import { PART_STATUS_OPTIONS } from "@/lib/partStatuses";
 import { Copy, Compass, Map as MapIcon, CalendarDays, Send, ExternalLink, Pencil, Lock, Smartphone, ClipboardCheck, RotateCcw, ChevronDown, X, Search, Settings } from "lucide-react";
@@ -22,6 +22,10 @@ import { useIsPhone } from "@/lib/device";
 import { TicketPhotos } from "@/components/TicketPhotos";
 import { MarconePartsOrderModal, type AddressBookEntry, type MarconePartLine } from "@/components/MarconePartsOrderModal";
 import { TruckStockBatchModal, type TruckStockBatchSelection } from "@/components/TruckStockBatchModal";
+import { CancelledTicketPartsModal, type CancelledPartChoice, type CancelledPartRow } from "@/components/CancelledTicketPartsModal";
+import { cancelledPartChange, cancelledPartGroup, needsCancelledPartReview } from "@/lib/cancelledTicketParts";
+import { ACTIVE_LOCATIONS, normalizeLocationName } from "@/lib/locations";
+import { truckStockStatusOption } from "@/lib/truckStockOptions";
 import { TicketSidebar } from "@/components/TicketSidebar";
 import { TechTipsPanel } from "@/components/TechTipsPanel";
 import { TIME_FRAMES } from "@/lib/timeframes";
@@ -63,6 +67,7 @@ import {
   getTicketParts as sbGetTicketParts,
   addTicketPart as sbAddTicketPart,
   updateTicketPart as sbUpdateTicketPart,
+  setPartStatusWithNote as sbSetPartStatusWithNote,
   deleteTicketPart as sbDeleteTicketPart,
   getPartSuggestions,
   partMarkupTotal,
@@ -803,6 +808,9 @@ function createAuditEntry(params: Omit<AuditLogEntry, "id" | "timestamp">): Audi
   };
 }
 
+// Branches a cancelled ticket's part can be moved to on Truck Stock (CancelledTicketPartsModal).
+const TRUCK_STOCK_TARGET_BRANCHES: string[] = ACTIVE_LOCATIONS.filter((l) => l !== "Philippines");
+
 const PART_FIELD_LABELS: Record<keyof Omit<PartTransactionRow, "id" | "createdBy" | "lastModifiedBy" | "creditedAt" | "creditSource" | "returnRejectReason" | "creditQty" | "creditAmount">, string> = {
   partNo: "Part No",
   partDist: "Part Dist.",
@@ -1458,6 +1466,10 @@ function TicketDetailsPage() {
   // to Submit POs. Lets the user fulfill Need PO parts from an in-house
   // branch with one confirmation, instead of placing distributor POs.
   const [truckStockModal, setTruckStockModal] = useState<{ open: boolean; parts: PartTransactionRow[] }>({ open: false, parts: [] });
+  // "Parts on a cancelled ticket" window — a snapshot of the parts taken when it opens.
+  const [cancelPartsReview, setCancelPartsReview] = useState<{ open: boolean; parts: CancelledPartRow[]; settledCount: number; justCancelled: boolean }>(
+    { open: false, parts: [], settledCount: 0, justCancelled: false },
+  );
   const [partAddressBook, setPartAddressBook] = useState<AddressBookEntry[]>([]);
   const [defaultShipTo, setDefaultShipTo] = useState<ShipToAddress>({
     name: "", street1: "", street2: "", city: "", state: "", zip: "", phone: "", email: "",
@@ -3204,6 +3216,8 @@ function TicketDetailsPage() {
       ? { ...previousLatestVisit, repairStatus: "OP-Reschedule Follow up", locked: true }
       : null;
 
+    // Set once the ticket's status really changed to CL-Cancelled below.
+    let cancelledNow = false;
     // Persist the visit to Supabase
     try {
       if (editingVisitId) {
@@ -3237,8 +3251,9 @@ function TicketDetailsPage() {
         }).catch((e) => console.warn("assignment sync skipped:", e));
         // Set the ticket's status from the visit's REPAIR STATUS (not the visit status).
         if (newVisitRepairStatus) {
-          await sbUpdateTicketStatus(ticketNo, newVisitRepairStatus).catch((e) =>
-            console.warn("status update skipped:", e)
+          await sbUpdateTicketStatus(ticketNo, newVisitRepairStatus).then(
+            () => { if (newVisitRepairStatus === "CL-Cancelled") cancelledNow = true; },
+            (e) => console.warn("status update skipped:", e),
           );
         }
         // A CL-Cancelled status requires a reason — recorded in its own
@@ -3253,7 +3268,8 @@ function TicketDetailsPage() {
           }
         }
         // Newly cancelled with Truck Stock pulls still open → the Parts Manager's bell.
-        if (newVisitRepairStatus === "CL-Cancelled" && ticket?.status !== "CL-Cancelled" && ticketDbId) {
+        // Only once the status really changed (cancelledNow) — not when that save failed.
+        if (cancelledNow && ticket?.status !== "CL-Cancelled" && ticketDbId) {
           void (async () => {
             try {
               const { getOpenPullsForTicket } = await import("@/lib/supabase/truckStockRequests");
@@ -3303,6 +3319,11 @@ function TicketDetailsPage() {
 
     clearVisitForm();
     setIsVisitModalOpen(false);
+    // Just cancelled here (not an edit of an already-cancelled ticket's
+    // visit) → what happens to its parts. Opens only if some need a decision.
+    if (cancelledNow && String(ticket?.status ?? "").trim().toLowerCase() !== "cl-cancelled") {
+      void openCancelledPartsReview(true);
+    }
   };
 
   const clearVisitForm = () => {
@@ -3859,11 +3880,42 @@ function TicketDetailsPage() {
     }
   };
 
+  // The distributor took the order but AHS couldn't fully record it
+  // (OrderPlacedNotSavedError). Close the order window instead of leaving
+  // Place Order clickable (a retry would order the parts twice), reload
+  // the parts so the grid shows what did save, and say what to fix by hand.
+  const handleOrderPlacedNotSaved = async (err: OrderPlacedNotSavedError, distributor: string, close: () => void) => {
+    appendAuditEntry({
+      by: currentEditor,
+      action: `Submitted PO (${distributor} Modal) - not fully saved`,
+      field: "Part Transaction",
+      before: `PO #: ${err.poNo}`,
+      after: err.message,
+    });
+    try {
+      const parts = await sbGetTicketParts(ticketNo);
+      setPartRows(parts as any);
+    } catch (refreshErr) {
+      console.warn(`Failed to refresh parts after ${distributor} order:`, refreshErr);
+    }
+    close();
+    alert(err.message);
+  };
+
   // Handler the Marcone Parts Order modal calls when the user clicks Place
   // Order. Routes to placeMarconeOrder, reloads parts from Supabase so the
   // grid reflects the canonical state, then closes the modal.
   const handleMarconePlaceOrder = async (payload: MarconeOrderPayload) => {
-    const result = await placeMarconeOrder(payload);
+    let result: Awaited<ReturnType<typeof placeMarconeOrder>>;
+    try {
+      result = await placeMarconeOrder(payload);
+    } catch (err) {
+      if (err instanceof OrderPlacedNotSavedError) {
+        await handleOrderPlacedNotSaved(err, "Marcone", () => setMarconeModal({ open: false, parts: [] }));
+        return;
+      }
+      throw err; // nothing was ordered — the modal shows it and the user can retry
+    }
     const { poNo, marconeOrderNo } = result;
     // Audit log every line so reviewers can see who did what.
     for (const line of payload.lineItems) {
@@ -3904,7 +3956,16 @@ function TicketDetailsPage() {
   // Place Order. Mirrors handleMarconePlaceOrder exactly — same modal
   // component, different vendor call underneath.
   const handleEncompassPlaceOrder = async (payload: MarconeOrderPayload) => {
-    const result = await placeEncompassOrder(payload);
+    let result: Awaited<ReturnType<typeof placeEncompassOrder>>;
+    try {
+      result = await placeEncompassOrder(payload);
+    } catch (err) {
+      if (err instanceof OrderPlacedNotSavedError) {
+        await handleOrderPlacedNotSaved(err, "Encompass", () => setEncompassModal({ open: false, parts: [] }));
+        return;
+      }
+      throw err; // nothing was ordered — the modal shows it and the user can retry
+    }
     const { poNo, encompassOrderNo } = result;
     for (const line of payload.lineItems) {
       const after = [
@@ -4849,6 +4910,127 @@ function TicketDetailsPage() {
     () => canSetCancelledStatus(currentUserRole, currentUserExtraRoles, currentUserIsTrainee, onClCancelList),
     [currentUserRole, currentUserExtraRoles, currentUserIsTrainee, onClCancelList],
   );
+
+  // ── Parts on a cancelled ticket (src/lib/cancelledTicketParts.ts) ──
+  // Cancelling doesn't touch the parts, so a cancelled ticket's Need PO part
+  // stays on the Part Order queue and a part in hand never reaches Part
+  // Return. The window opens right after a cancel on this page; the banner
+  // over Part Transaction covers tickets cancelled anywhere else (bulk
+  // import, mobile app, Work Planner, No-Coverage Tickets).
+  const isCancelledTicket = String(ticket?.status ?? "").trim().toLowerCase() === "cl-cancelled";
+  const cancelReviewCount = useMemo(
+    () => (isCancelledTicket ? partRows.filter((p) => needsCancelledPartReview(p)).length : 0),
+    [isCancelledTicket, partRows],
+  );
+
+  // Opens the window with the parts that still need a decision (none → it
+  // doesn't open). Pending Truck Stock pulls are looked up so those parts
+  // aren't offered "Cancelled" while their stock is still reserved.
+  const openCancelledPartsReview = async (justCancelled: boolean) => {
+    if (!canEditParts) return;
+    const pendingPullPartIds = new Set<string>();
+    if (ticketDbId) {
+      try {
+        const { getTruckStockPullRequests } = await import("@/lib/supabase/truckStockRequests");
+        for (const r of await getTruckStockPullRequests("pending")) if (r.ticketId === ticketDbId) pendingPullPartIds.add(r.partId);
+      } catch (err) {
+        console.warn("pending Truck Stock pulls not checked:", err);
+      }
+    }
+    const rows: CancelledPartRow[] = partRows
+      .filter((p) => needsCancelledPartReview(p))
+      .map((p) => ({
+        id: p.id,
+        partNo: p.partNo,
+        partDesc: p.partDesc,
+        partDist: p.partDist,
+        status: p.status ?? "",
+        poNo: p.poNo,
+        note: p.note ?? "",
+        quantity: Number(p.quantity) || 1,
+        pendingTruckStockPull: pendingPullPartIds.has(p.id),
+      }));
+    if (rows.length === 0) return;
+    setCancelPartsReview({ open: true, parts: rows, settledCount: partRows.length - rows.length, justCancelled });
+  };
+
+  // Writes only status + a note line per part, and only while the part is
+  // still in the status the window showed (setPartStatusWithNote) — a part
+  // someone moved in the meantime is skipped and named, not overwritten.
+  // Move to Truck Stock: the branch's row for that part # is checked first
+  // (a SOLD / EBAY / USED … row is refused before the part is touched —
+  // addPartToTruckStock), then the part, then the stock is added.
+  const applyCancelledPartsReview = async (changes: CancelledPartChoice[]) => {
+    const today = todayISO();
+    const done: string[] = [];
+    const skipped: string[] = [];
+    const failed: string[] = [];
+    for (const { part, action, branch, storageLocation } of changes) {
+      const label = part.partNo || "(no part #)";
+      const change = cancelledPartChange(action, part.status, today, currentUserName || currentEditor, { branch, storageLocation });
+      if (!change) continue;
+      const toTruckStock = action === "truck-stock" && !!branch;
+      try {
+        if (toTruckStock) {
+          const { truckStockRowFor } = await import("@/lib/supabase/truckStock");
+          const row = await truckStockRowFor(branch!, part.partNo);
+          if (row && row.status !== "in_stock") {
+            failed.push(`${label}: its Truck Stock row at ${branch} is ${truckStockStatusOption(row.status).label}, so it wasn't moved. Change that row on the Truck Stock page, then try again`);
+            continue;
+          }
+        }
+        const outcome = await sbSetPartStatusWithNote(part.id, part.status, change.status, change.noteLine);
+        if (outcome !== "updated") {
+          skipped.push(label);
+          continue;
+        }
+        let stockNote = "";
+        if (toTruckStock) {
+          try {
+            const { addPartToTruckStock } = await import("@/lib/supabase/truckStock");
+            const r = await addPartToTruckStock({
+              branch: branch!,
+              partNo: part.partNo,
+              qty: part.quantity,
+              description: part.partDesc,
+              storageLocation,
+              notes: `From cancelled ticket ${ticketNo}`,
+            });
+            if (r.outcome === "blocked") {
+              failed.push(`${label} is Not Used & Stocked, but its Truck Stock row at ${branch} just became ${truckStockStatusOption(r.status).label}, so it wasn't added. Add ${part.quantity} on the Truck Stock page`);
+            } else {
+              stockNote = ` - Truck Stock ${branch}: ${r.outcome === "created" ? "new row" : "now"} ${r.quantity}`;
+            }
+          } catch (err) {
+            failed.push(`${label} is Not Used & Stocked, but adding it to Truck Stock at ${branch} failed (${err instanceof Error ? err.message : String(err)}). Add ${part.quantity} on the Truck Stock page`);
+          }
+        }
+        done.push(toTruckStock && stockNote ? `${label} → Truck Stock ${branch}` : label);
+        appendAuditEntry({
+          by: currentEditor,
+          action: "Cancelled ticket - part reviewed",
+          field: PART_FIELD_LABELS.status,
+          before: `${part.partNo} - ${part.status || "(blank)"}`,
+          after: `${part.partNo} - ${change.status || "(blank)"}${cancelledPartGroup(part.status) === "ordered" && change.status === part.status ? " - return when it arrives" : ""}${stockNote}`,
+        });
+      } catch (err) {
+        failed.push(`${label} (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
+    try {
+      setPartRows((await sbGetTicketParts(ticketNo)) as any);
+    } catch (err) {
+      console.warn("Failed to refresh parts after the cancelled-ticket review:", err);
+    }
+    setCancelPartsReview((s) => ({ ...s, open: false }));
+    alert(
+      [
+        done.length > 0 ? `Updated ${done.length} part${done.length === 1 ? "" : "s"}: ${done.join(", ")}.` : "No parts were updated.",
+        skipped.length > 0 ? `Not changed, someone changed ${skipped.length === 1 ? "it" : "them"} in the meantime: ${skipped.join(", ")}. Check ${skipped.length === 1 ? "it" : "them"} on the ticket.` : null,
+        failed.length > 0 ? `Not done:\n- ${failed.join(".\n- ")}.` : null,
+      ].filter(Boolean).join("\n"),
+    );
+  };
 
   const notifyUnauthorizedPartEdit = useCallback(async (attemptedRow: PartTransactionRow | null) => {
     if (!currentCompanyId) return;
@@ -7931,6 +8113,26 @@ function TicketDetailsPage() {
                   Only Parts / Claims / Admin / Manager / Branch Manager roles can edit them. Any attempt will alert Naveen, Ian, and Tina.
                 </div>
               ) : null}
+              {cancelReviewCount > 0 ? (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  <span>
+                    This ticket is <span className="font-semibold">cancelled</span>, but {cancelReviewCount} part
+                    {cancelReviewCount === 1 ? " still needs" : "s still need"} a decision. Until then, parts not ordered stay on the Part
+                    Order queue and parts in hand never reach Part Return.
+                  </span>
+                  {canEditParts ? (
+                    <button
+                      type="button"
+                      onClick={() => void openCancelledPartsReview(false)}
+                      className="rounded border border-amber-400/40 bg-amber-600/30 px-3 py-1 font-semibold text-amber-100 hover:bg-amber-600/50"
+                    >
+                      Review parts
+                    </button>
+                  ) : (
+                    <span className="text-amber-300/80">Parts, BizOps and Manager roles can sort these out.</span>
+                  )}
+                </div>
+              ) : null}
 
               <div className="overflow-x-auto border border-white/10 rounded-lg">
                 <table className="w-full text-xs pt-compact" style={{ minWidth: "1180px" }}>
@@ -10198,6 +10400,21 @@ function TicketDetailsPage() {
         addressBook={partAddressBook}
         onPlaceOrder={handleEncompassPlaceOrder}
         vendor="Encompass"
+      />
+
+      {/* Parts on a cancelled ticket — see openCancelledPartsReview. */}
+      <CancelledTicketPartsModal
+        open={cancelPartsReview.open}
+        ticketNo={ticketNo}
+        parts={cancelPartsReview.parts}
+        settledCount={cancelPartsReview.settledCount}
+        justCancelled={cancelPartsReview.justCancelled}
+        truckStockBranches={TRUCK_STOCK_TARGET_BRANCHES}
+        defaultBranch={
+          TRUCK_STOCK_TARGET_BRANCHES.find((b) => b.toLowerCase() === normalizeLocationName(ticket?.location ?? "").toLowerCase()) ?? ""
+        }
+        onClose={() => setCancelPartsReview((s) => ({ ...s, open: false }))}
+        onApply={applyCancelledPartsReview}
       />
 
       {/* Truck Stock batch modal — opens from the Truck Stock button next

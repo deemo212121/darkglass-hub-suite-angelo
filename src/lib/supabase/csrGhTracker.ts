@@ -20,7 +20,7 @@ export interface CsrGhTrackerEntry {
   entryDate: string; // "YYYY-MM-DD"
   phoneNumber: string;
   note: string | null;
-  /** One of GH_STATUSES (migration 0491); null on older rows. */
+  /** One of GH_STATUSES (migration 0495); null on older rows. */
   status: string | null;
   direction: GhDirection | null;
   ticketNumber: string | null;
@@ -47,17 +47,17 @@ export const GH_STATUSES = [
 
 const SELECT_OLD = "id, profile_id, entry_date, phone_number, note, created_at";
 const SELECT = `${SELECT_OLD}, status, direction, ticket_number`;
-/** True once migration 0491 is known to be missing — reads fall back to the old columns. */
+/** True once migration 0495 is known to be missing — reads fall back to the old columns. */
 let noStatusColumns = false;
-const missing0491 = (msg: string) => /status|direction|ticket_number/i.test(msg) && /column|schema/i.test(msg);
-export const GH_STATUS_MIGRATION_MSG = "Run migration 0491 in Supabase first (it adds Status, Inbound / Outbound and Ticket #).";
+const missing0495 = (msg: string) => /status|direction|ticket_number/i.test(msg) && /column|schema/i.test(msg);
+export const GH_STATUS_MIGRATION_MSG = "Run migration 0495 in Supabase first (it adds Status, Inbound / Outbound and Ticket #).";
 
-/** Runs a read with the new columns, or the old ones when 0491 isn't in yet. */
+/** Runs a read with the new columns, or the old ones when 0495 isn't in yet. */
 async function readRows(run: (cols: string) => PromiseLike<{ data: unknown[] | null; error: { message: string } | null }>): Promise<CsrGhTrackerEntry[]> {
   if (!noStatusColumns) {
     const { data, error } = await run(SELECT);
     if (!error) return (data ?? []).map(fromRow);
-    if (!missing0491(error.message)) throw new Error(error.message);
+    if (!missing0495(error.message)) throw new Error(error.message);
     noStatusColumns = true;
   }
   const { data, error } = await run(SELECT_OLD);
@@ -141,7 +141,7 @@ export async function addGhTrackerEntry(profileId: string, entryDate: string, ph
   if (!noStatusColumns) {
     const { data, error } = await supabase.from("csr_gh_tracker_entries").insert({ ...base, ...extrasRow(extras) }).select(SELECT).single();
     if (!error) return fromRow(data);
-    if (!missing0491(error.message)) throw new Error(error.message);
+    if (!missing0495(error.message)) throw new Error(error.message);
     noStatusColumns = true;
   }
   if (hasExtras(extras)) throw new Error(GH_STATUS_MIGRATION_MSG);
@@ -156,7 +156,7 @@ export async function updateGhTrackerEntry(id: string, fields: { phoneNumber?: s
   if ("note" in fields) patch.note = fields.note;
   const extras = noStatusColumns ? {} : extrasRow(fields);
   const { error } = await supabase.from("csr_gh_tracker_entries").update({ ...patch, ...extras }).eq("id", id);
-  if (error && missing0491(error.message)) {
+  if (error && missing0495(error.message)) {
     noStatusColumns = true;
     if (hasExtras(fields)) throw new Error(GH_STATUS_MIGRATION_MSG);
     const r = await supabase.from("csr_gh_tracker_entries").update(patch).eq("id", id);

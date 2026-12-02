@@ -201,7 +201,7 @@ export function BranchManagerCommissionTab() {
   const [separations, setSeparations] = useState<Map<string, string | null>>(new Map());
   /** BMs' first day (Hire Date / HR Hiring start; else when their account was made) — they aren't a branch's BM before it. */
   const [startDates, setStartDates] = useState<Map<string, string>>(new Map());
-  // Per-week branch picks (0487): person → rows oldest first.
+  // Per-week branch picks (0489): person → rows oldest first.
   const [weekPicks, setWeekPicks] = useState<Map<string, TechBranchWeek[]>>(new Map());
   const [weekPicksMissing, setWeekPicksMissing] = useState(false);
   // The Add / Move pop-up.
@@ -218,7 +218,7 @@ export function BranchManagerCommissionTab() {
   const [migrationMissing, setMigrationMissing] = useState(false);
   // Branch Commission-only picks (0476): branch key → manager id, and technician id → branch.
   const [managerPicks, setManagerPicks] = useState<Map<string, { profileId: string; branch: string }>>(new Map());
-  // Per-week BM picks (0489): branch key → rows by week, oldest first.
+  // Per-week BM picks (0493): branch key → rows by week, oldest first.
   const [bmWeeks, setBmWeeks] = useState<Map<string, BranchManagerWeek[]>>(new Map());
   const [bmWeeksMissing, setBmWeeksMissing] = useState(false);
   const [bmModal, setBmModal] = useState<{ key: string; to: string } | null>(null);
@@ -1086,7 +1086,7 @@ export function BranchManagerCommissionTab() {
       const message = err instanceof Error ? err.message : String(err);
       if (isBranchManagerWeeksMissing(message)) {
         setBmWeeksMissing(true);
-        setError("Run migration 0489_branch_commission_branch_manager_weeks.sql in Supabase so a branch's BM can be picked per week.");
+        setError("Run migration 0493_branch_commission_branch_manager_weeks.sql in Supabase so a branch's BM can be picked per week.");
       } else assignmentsError(err);
     } finally {
       setSavingAssign(null);
@@ -1136,13 +1136,13 @@ export function BranchManagerCommissionTab() {
       const message = err instanceof Error ? err.message : String(err);
       if (isTechBranchWeeksMissing(message)) {
         setWeekPicksMissing(true);
-        setError("Run migration 0487_branch_commission_tech_branch_weeks.sql in Supabase so a branch can be picked per week.");
+        setError("Run migration 0489_branch_commission_tech_branch_weeks.sql in Supabase so a branch can be picked per week.");
       } else assignmentsError(err);
     } finally {
       setSavingAssign(null);
     }
   };
-  // Before 0487: one pick for every week.
+  // Before 0489: one pick for every week.
   const saveTechBranchAllWeeks = async (tech: ProfileRow, key: string) => {
     if ((techPicks.get(tech.id)?.branchKey ?? "") === key) return;
     const assigned = `Assigned Branch (${tech.assigned_branch || "none"})`;
@@ -1287,7 +1287,7 @@ export function BranchManagerCommissionTab() {
   // A second branch this week, added by hand (saved as that branch's row, blank numbers).
   const addSecondBranch = async (tech: ProfileRow, key: string) => {
     if (!tallyHasBranchColumn()) {
-      setError("Run migration 0488_branch_commission_tech_tally_branch.sql in Supabase first — a second branch in the same week needs it.");
+      setError("Run migration 0490_branch_commission_tech_tally_branch.sql in Supabase first — a second branch in the same week needs it.");
       return;
     }
     setSavingAssign(`tech:${tech.id}`);

@@ -170,7 +170,7 @@ export function DailyMileageImportModal({
           toInsert.push({ ...fields, profileId: d.profileId, workDate: date });
         }
       }
-      // History (migration 0485): a copy of the trips this swaps out, so the import can be Reverted.
+      // History (migration 0487): a copy of the trips this swaps out, so the import can be Reverted.
       const before = await readRows("tech_daily_mileage", toDelete).catch(() => null);
       // New trips first, so a failure never leaves a day emptied.
       const inserted = await insertTrips(toInsert);

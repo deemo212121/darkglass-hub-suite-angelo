@@ -16,7 +16,7 @@ export interface ImportSnapshot {
   periods: Array<{ start: string; end: string }>;
   techs: Array<{ profileId: string; start: string; end: string; before: TechBefore | null }>;
   branches: Array<{ branch: string; start: string; end: string; before: BranchBefore | null }>;
-  /** Weekly BM rows (0489) the import set: before = that week's own row (null = there was none). */
+  /** Weekly BM rows (0493) the import set: before = that week's own row (null = there was none). */
   bms?: Array<{ branch: string; weekStart: string; before: { profileId: string | null } | null }>;
 }
 

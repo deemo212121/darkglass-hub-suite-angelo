@@ -55,7 +55,7 @@ export async function setTechBranchPick(profileId: string, branch: string | null
 }
 
 /**
- * Per-week branch picks (migration 0487): a week uses the newest row on or
+ * Per-week branch picks (migration 0489): a week uses the newest row on or
  * before it. branchKey null = Assigned Branch, "" = not on the list that week.
  */
 export interface TechBranchWeek { profileId: string; weekStart: string; branchKey: string | null; branch: string | null }
@@ -87,7 +87,7 @@ export async function setTechBranchWeek(profileId: string, weekStart: string, br
 }
 
 /**
- * Per-week BM picks for a branch (migration 0489): a week uses the newest row
+ * Per-week BM picks for a branch (migration 0493): a week uses the newest row
  * on or before it. profileId null = back to Assigned Branch + Approval Chain.
  */
 export interface BranchManagerWeek { branchKey: string; branch: string | null; weekStart: string; profileId: string | null }

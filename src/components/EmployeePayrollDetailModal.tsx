@@ -6,7 +6,7 @@ import { PayrollAdjustmentsSection } from "@/components/PayrollAdjustmentsSectio
 import type { PayrollAdjustment } from "@/lib/supabase/payrollAdjustments";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { X, Plus, Pencil, Check, Loader2, ExternalLink, ChevronDown, ChevronRight, Trash2, StickyNote, Download, RotateCcw, Undo2 } from "lucide-react";
-import { formatCentral, isLockedNow, type PayrollPeriodLock } from "@/lib/supabase/payrollPeriodLocks";
+import { formatCentral, isLockedFor, isLockedNow, lockStateOf, payrollLockAreaLabel, type PayrollPeriodLock } from "@/lib/supabase/payrollPeriodLocks";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { TimeInput24 } from "@/components/TimeInput24";
 import { useAuth } from "@/lib/auth";
@@ -291,7 +291,11 @@ export function EmployeePayrollDetailModal({
   const fallbackMonth = currentMonthBounds();
   const [rangeStart, setRangeStart] = useState(initialStart || fallbackMonth.start);
   const [rangeEnd, setRangeEnd] = useState(initialEnd || fallbackMonth.end);
-  const lockHit = (payrollLocks ?? []).find((l) => rangeStart && rangeEnd && l.periodStart <= rangeEnd && l.periodEnd >= rangeStart && isLockedNow(l)) ?? null;
+  // Locked, or reopened without me (editor) / this employee (migration 0485).
+  const overlapsRange = (l: PayrollPeriodLock) => !!rangeStart && !!rangeEnd && l.periodStart <= rangeEnd && l.periodEnd >= rangeStart;
+  const lockHit = (payrollLocks ?? []).find((l) => overlapsRange(l) && isLockedFor(l, { editorId: myProfileId, employeeId: profileId ?? null })) ?? null;
+  // Reopened for me, but only some areas — the rest still refuse to save.
+  const partialReopen = lockHit ? null : (payrollLocks ?? []).map((l) => (overlapsRange(l) ? lockStateOf(l) : null)).find((s) => s?.kind === "reopened" && s.scope.areas.length > 0) ?? null;
   const [downloadingAttendance, setDownloadingAttendance] = useState(false);
   const [loading, setLoading] = useState(true);
   const [attendance, setAttendance] = useState<AttendanceRow[]>([]);
@@ -1449,7 +1453,15 @@ export function EmployeePayrollDetailModal({
         <div className="overflow-y-auto flex-1 p-3 space-y-3">
           {lockHit && (
             <p className="rounded-md border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
-              🔒 Payroll for {lockHit.periodStart} – {lockHit.periodEnd} locked {formatCentral(lockHit.lockAt)}. Hours, attendance, rates and pay mode can't be changed. An Admin can reopen it from Admin → Payroll Locks.
+              🔒 Payroll for {lockHit.periodStart} – {lockHit.periodEnd} locked {formatCentral(lockHit.lockAt)}.{" "}
+              {isLockedNow(lockHit)
+                ? "Hours, attendance, rates and pay mode can't be changed. An Admin can reopen it from Admin → Payroll Locks."
+                : "It's reopened, but not for you or not for this employee — view only."}
+            </p>
+          )}
+          {partialReopen?.kind === "reopened" && (
+            <p className="rounded-md border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              🔓 Partly reopened until {formatCentral(partialReopen.until)}: only {partialReopen.scope.areas.map(payrollLockAreaLabel).join(", ")} can be changed. Everything else stays locked and won't save.
             </p>
           )}
           <fieldset disabled={!!lockHit} className="m-0 min-w-0 border-0 p-0 space-y-3">

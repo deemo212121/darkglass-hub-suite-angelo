@@ -1326,6 +1326,14 @@ const claimsMod: ModuleDef = {
       seed: () => ({}),
     },
     {
+      slug: "oow-monthly-report",
+      title: "OOW Monthly Report",
+      description: "Out-of-warranty payments by month — DX, labor, parts, mileage and tax — with each month's income by state, branch and payment method.",
+      custom: "oow-monthly-report" as any,
+      fields: [],
+      seed: () => ({}),
+    },
+    {
       slug: "pre-auth",
       title: "Pre-Auth",
       description: "ServicePower Call Auth (Request for Authorization) — fill in, save and track pre-auths for tickets in PT-Need PreAuthorization.",
@@ -2459,7 +2467,7 @@ const serverStatusMod: ModuleDef = {
     },
     {
       // What went wrong on people's screens (ScreenErrorsPage, migration
-      // 0486), recorded quietly by src/lib/clientErrors.ts.
+      // 0488), recorded quietly by src/lib/clientErrors.ts.
       slug: "screen-errors",
       title: "Screen Errors",
       description: "What went wrong on people's screens — page crashes, saves or loads that were refused, red error messages — with who, which page and when. Send one to Errors & Improvements to fix.",
