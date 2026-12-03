@@ -74,8 +74,9 @@ async function pdfTextLines(data: ArrayBuffer): Promise<string[]> {
 const SERVICES = "Fuel|Toll|Tolls|Car Wash|Wash|EV Charging|Charging|Parking|Maintenance|Service|Other";
 // 11/02/2026 David Morse Fuel Chevron – HAVANA, FL Regular 15.794 $3.799 $60.00
 const LINE = new RegExp(
-  `^(\\d{2}/\\d{2}/\\d{4})\\s+(.+?)\\s+(${SERVICES})\\b\\S*\\s+(.+?,\\s*[A-Z]{2})\\s+(.*?)\\s*([\\d,]+(?:\\.\\d+)?)\\s+\\$([\\d,]+\\.\\d+)\\s+(-?\\$[\\d,]+\\.\\d{2})$`
+  `^(\\d{2}/\\d{2}/\\d{4})\\s+(.+?)\\s+(${SERVICES})\\b\\S*\\s+(.+?,\\s*[A-Z]{2})\\s+(.*?)\\s*([\\d,]+(?:\\.\\d+)?)(?:\\s+\\$([\\d,]+\\.\\d+))?\\s+(-?\\$[\\d,]+\\.\\d{2})$`
 );
+// Unit price is missing on "OTHER" purchases: "… Phillips 66 – CAPE GIRARDEAU, MO OTHER 0.0 $57.37".
 
 export function looksLikeCarIqInvoice(lines: string[]): boolean {
   const text = lines.join("\n");
@@ -147,7 +148,7 @@ export function parseCarIqInvoiceText(lines: string[]): CarIqInvoice {
       location: m[4].replace(/\s*[–-]\s*/, " – ").trim(),
       product: m[5].trim(),
       units: m[6],
-      unitPrice: money(m[7]),
+      unitPrice: m[7] ? money(m[7]) : 0,
       amount: money(m[8]),
       vehicle,
     });

@@ -1255,7 +1255,7 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
         columns: CAR_IQ_COLUMNS,
         amountLabel: "Amount",
         lines: inv.lines.map((l, i) => ({
-          cells: [usDay(l.date), lineBranch[i]?.branch || "Unassigned", l.driver, l.service, l.location, l.product, l.units, `$${l.unitPrice.toFixed(3)}`, l.vehicle],
+          cells: [usDay(l.date), lineBranch[i]?.branch || "Unassigned", l.driver, l.service, l.location, l.product, l.units, l.unitPrice ? `$${l.unitPrice.toFixed(3)}` : "", l.vehicle],
           amount: l.amount,
         })).concat(adjustments.map((a) => ({
           // Platform fee / rebate: not one branch's fuel, so it stays on Company.
