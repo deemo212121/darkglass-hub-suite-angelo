@@ -62,6 +62,98 @@ export function branchOfStation(location: string): string {
   return [...hits].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0];
 }
 
+export interface TechTrip {
+  technicianProfileId: string | null;
+  technicianName: string;
+  destinationLocation: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;
+  status: string;
+}
+export type TechAreaSource = "flash" | "assigned" | "none";
+
+/** "11/02/2026" → "2026-11-02" (already-ISO dates pass through). */
+export function toIsoDay(s: string): string {
+  const t = s.trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(t)) return t.slice(0, 10);
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(t);
+  return m ? `${m[3]}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}` : "";
+}
+
+const words = (n: string | null | undefined) => (n || "").toLowerCase().replace(/[^a-z\s]/g, " ").split(/\s+/).filter(Boolean);
+/**
+ * Car IQ cuts names short ("Adejaun Tyso" for Adejaun Tyson): the first name
+ * must be the same and the cut last name must start the person's last name
+ * (middle names / initials in the profile are skipped).
+ */
+export function nameMatches(driver: string, full: string | null | undefined): boolean {
+  const d = words(driver);
+  const f = words(full);
+  if (!d.length || !f.length) return false;
+  if (f.join(" ").startsWith(d.join(" "))) return true;
+  if (d[0] !== f[0]) return false;
+  if (d.length === 1) return true;
+  const last = d[d.length - 1];
+  return f.slice(1).some((w) => w.startsWith(last));
+}
+
+type Person = { id: string; display_name: string | null; assigned_branch: string | null; branch_access?: string | null; is_active?: boolean; username?: string | null; email?: string | null };
+
+/** The person's name, username and email (adejaun.tyson@… → "adejaun tyson") — any can match the driver. */
+const namesOf = (p: Person) => [p.display_name, p.username, (p.email || "").split("@")[0].replace(/[._-]+/g, " ")];
+/** Also "Tyson Adejaun" / "Tyson, Adejaun" stored last-name first. */
+const reversed = (n: string | null | undefined) => words(n).reverse().join(" ");
+const personMatches = (driver: string, p: Person) => namesOf(p).some((n) => nameMatches(driver, n) || nameMatches(driver, reversed(n)));
+
+export interface TechArea {
+  /** Where they worked that day: the Flash Tech trip's destination, else their own branch. */
+  branch: string;
+  /** Their own branch on the profile (or their one branch access). */
+  original: string;
+  source: TechAreaSource;
+  trip?: TechTrip;
+  /** Why no branch was found. */
+  why?: string;
+}
+
+/**
+ * Where the tech was assigned that day: a Flash Tech Calendar trip covering
+ * the date → its destination; else the branch on their profile (or their one
+ * branch access). `why` says what was found when no branch could be.
+ */
+export function techAreaOf(driver: string, day: string, people: Person[], trips: TechTrip[]): TechArea {
+  if (!driver.trim()) return { branch: "", original: "", source: "none", why: "No driver name on the line" };
+  let who = people.filter((p) => personMatches(driver, p));
+  // An old, deactivated account with the same name shouldn't make it ambiguous.
+  const active = who.filter((p) => p.is_active !== false);
+  if (active.length) who = active;
+  const ids = new Set(who.map((p) => p.id));
+
+  let original = "";
+  let why: string | undefined;
+  const own = new Set(who.map((p) => (p.assigned_branch || "").trim()).filter(Boolean));
+  const access = new Set(who.flatMap((p) => String(p.branch_access ?? "").split("|").map((x) => x.trim())).filter((x) => x && x !== "*"));
+  if (!who.length) why = `No user named like "${driver.trim()}"`;
+  else if (own.size === 1) original = [...own][0];
+  else if (own.size > 1) why = `${who.length} users match with different branches: ${[...own].join(", ")}`;
+  else if (access.size === 1) original = [...access][0];
+  else why = `${who.map((p) => p.display_name).join(", ")} has no assigned branch`;
+
+  const iso = toIsoDay(day);
+  const trip = iso
+    ? trips.find(
+        (tr) =>
+          tr.status !== "Cancelled" &&
+          tr.startDate <= iso &&
+          iso <= tr.endDate &&
+          !!tr.destinationLocation.trim() &&
+          ((tr.technicianProfileId && ids.has(tr.technicianProfileId)) || nameMatches(driver, tr.technicianName) || nameMatches(driver, reversed(tr.technicianName))),
+      )
+    : undefined;
+  if (trip) return { branch: trip.destinationLocation.trim(), original, source: "flash", trip };
+  return original ? { branch: original, original, source: "assigned" } : { branch: "", original: "", source: "none", why };
+}
+
 /** Car IQ cuts names short ("Adejaun Tyso") — the person whose name starts with it, when they point to one branch. */
 export function branchOfDriver(driver: string, people: { display_name: string | null; assigned_branch: string | null }[]): string {
   const t = driver.trim().toLowerCase();

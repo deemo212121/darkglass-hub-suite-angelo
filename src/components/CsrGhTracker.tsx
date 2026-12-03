@@ -45,6 +45,7 @@ import {
 import { todayIso } from "@/components/CSRTeamDailyReport";
 import { addDaysISO } from "@/lib/localDate";
 import { getServerNow } from "@/lib/serverTime";
+import { StickyHorizontalScrollbar } from "@/components/StickyHorizontalScrollbar";
 
 interface Props { mod: ModuleDef; sub: SubModuleDef; }
 
@@ -92,15 +93,15 @@ const DIRECTION_BADGE: Record<GhDirection, string> = { inbound: "bg-emerald-500/
 const DIRECTION_SHORT: Record<GhDirection, string> = { inbound: "IN", outbound: "OUT", gen_update: "GEN UPD" };
 
 /** Inbound / Outbound / Gen Update as buttons — click the picked one again to clear it. */
-function DirectionPick({ value, onChange, size = "md" }: { value: GhDirection | ""; onChange: (v: GhDirection | "") => void; size?: "sm" | "md" }) {
+function DirectionPick({ value, onChange, size = "md", missing = false }: { value: GhDirection | ""; onChange: (v: GhDirection | "") => void; size?: "sm" | "md"; missing?: boolean }) {
   return (
-    <div role="group" aria-label="Call type" className={`inline-flex shrink-0 rounded-md border border-white/10 bg-white/5 p-0.5 ${size === "sm" ? "text-xs" : "text-sm"}`}>
+    <div role="group" aria-label="Call type" className={`inline-flex shrink-0 rounded-md border bg-white/5 p-0.5 ${missing ? "border-red-500 ring-1 ring-red-500/60" : "border-white/10"} ${size === "sm" ? "text-xs" : "text-sm"}`}>
       {(["inbound", "outbound", "gen_update"] as const).map((d) => (
         <button
           key={d}
           type="button"
           aria-pressed={value === d}
-          onClick={() => onChange(value === d ? "" : d)}
+          onClick={() => onChange(d)}
           className={`whitespace-nowrap rounded px-2.5 ${size === "sm" ? "py-0.5" : "py-1.5"} ${value === d ? `${DIRECTION_ON[d]} text-white font-semibold` : "text-muted-foreground hover:text-foreground"}`}
         >
           {DIRECTION_LABEL[d]}
@@ -110,9 +111,9 @@ function DirectionPick({ value, onChange, size = "md" }: { value: GhDirection | 
   );
 }
 
-function StatusPick({ value, onChange, className = "" }: { value: string; onChange: (v: string) => void; className?: string }) {
+function StatusPick({ value, onChange, className = "", missing = false }: { value: string; onChange: (v: string) => void; className?: string; missing?: boolean }) {
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value)} aria-label="Status" className={`glass-input ${value ? "" : "text-muted-foreground"} ${className}`}>
+    <select value={value} onChange={(e) => onChange(e.target.value)} aria-label="Status" aria-required="true" className={`glass-input ${value ? "" : "text-muted-foreground"} ${missing ? "border-red-500 ring-1 ring-red-500/60" : ""} ${className}`}>
       <option value="">Status…</option>
       {GH_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
       {value && !(GH_STATUSES as readonly string[]).includes(value) && <option value={value}>{value}</option>}
@@ -183,9 +184,22 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
     return m;
   }, [entries]);
 
+  /** Phone, call type, status and ticket # are all required ("NA" when there's no ticket). */
+  const missingOf = (f: { phone: string; direction: string; status: string; ticket: string }) =>
+    [!f.phone.trim() && "Phone number", !f.direction && "Inbound / Outbound / Gen Update", !f.status && "Status", !f.ticket.trim() && "Ticket # (put NA if none)"].filter(Boolean) as string[];
+  const [tried, setTried] = useState(false);
+  const [editTried, setEditTried] = useState(false);
+  const addMissing = missingOf({ phone, direction, status, ticket });
+  const editMissing = missingOf(edit);
+
   const handleAdd = async () => {
     const trimmed = phone.trim();
-    if (!trimmed || !isToday) return;
+    if (!isToday) return;
+    if (addMissing.length) {
+      setTried(true);
+      setError(`Fill in: ${addMissing.join(", ")}.`);
+      return;
+    }
     setAdding(true);
     setError(null);
     try {
@@ -194,7 +208,7 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
       const created = await addGhTrackerEntry(profileId, entryDate, trimmed, note.trim() || null, {
         status: status || null,
         direction: direction || null,
-        ticketNumber: ticket.trim() || null,
+        ticketNumber: ticket.trim(),
       });
       if (entryDate === viewDate) setEntries((prev) => [...prev, created]);
       else void load();
@@ -204,6 +218,7 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
       setStatus("");
       setDirection("");
       setTicket("");
+      setTried(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add.");
     } finally {
@@ -214,11 +229,16 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
   const startEdit = (e: CsrGhTrackerEntry) => {
     setEditingId(e.id);
     setEdit({ phone: e.phoneNumber, note: e.note ?? "", status: e.status ?? "", direction: e.direction ?? "", ticket: e.ticketNumber ?? "" });
+    setEditTried(false);
   };
 
   const saveEdit = async (id: string) => {
     const trimmed = edit.phone.trim();
-    if (!trimmed) return;
+    if (editMissing.length) {
+      setEditTried(true);
+      setError(`Fill in: ${editMissing.join(", ")}.`);
+      return;
+    }
     setBusyId(id);
     setError(null);
     try {
@@ -226,6 +246,7 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
       await updateGhTrackerEntry(id, fields);
       setEntries((prev) => prev.map((e) => (e.id === id ? { ...e, ...fields } : e)));
       setEditingId(null);
+      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save.");
     } finally {
@@ -271,25 +292,27 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
               onKeyDown={enterAdds}
-              placeholder="Phone number"
+              placeholder="Phone number *"
               aria-label="Phone number"
-              className={`glass-input ${typedIsDuplicate ? "border-amber-500 ring-1 ring-amber-500/60" : ""}`}
+              aria-required="true"
+              className={`glass-input ${tried && !phone.trim() ? "border-red-500 ring-1 ring-red-500/60" : typedIsDuplicate ? "border-amber-500 ring-1 ring-amber-500/60" : ""}`}
             />
-            <DirectionPick value={direction} onChange={setDirection} />
-            <StatusPick value={status} onChange={setStatus} />
+            <DirectionPick value={direction} onChange={setDirection} missing={tried && !direction} />
+            <StatusPick value={status} onChange={setStatus} missing={tried && !status} />
           </div>
           <div className="mt-2 grid gap-2 sm:grid-cols-[12rem_minmax(0,1fr)_auto]">
-            <input type="text" value={ticket} onChange={(e) => setTicket(e.target.value)} onKeyDown={enterAdds} placeholder="Ticket # (optional)" aria-label="Ticket number" className="glass-input" />
+            <input type="text" value={ticket} onChange={(e) => setTicket(e.target.value)} onKeyDown={enterAdds} placeholder="Ticket # * (NA if none)" aria-label="Ticket number" aria-required="true" className={`glass-input ${tried && !ticket.trim() ? "border-red-500 ring-1 ring-red-500/60" : ""}`} />
             <input type="text" value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={enterAdds} placeholder="Notes (optional)" aria-label="Notes" className="glass-input" />
             <button
               type="button"
-              disabled={adding || !phone.trim()}
+              disabled={adding}
               onClick={() => void handleAdd()}
               className="btn btn-primary inline-flex items-center justify-center gap-1.5 disabled:opacity-50 px-4"
             >
               {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} {typedIsDuplicate ? "Add call back" : "Add"}
             </button>
           </div>
+          <div className="mt-2 text-[11px] text-muted-foreground">* Required — phone number, Inbound / Outbound / Gen Update, status and ticket # (put <span className="font-semibold">NA</span> if there's none).</div>
           {typedIsDuplicate && (
             <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-200 flex items-start gap-2">
               <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-400" />
@@ -332,7 +355,7 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
         ) : entries.length === 0 ? (
           <div className="px-4 py-10 text-center text-muted-foreground text-sm">{isToday ? "No numbers logged yet today." : `No numbers logged on ${viewDate}.`}</div>
         ) : (
-          <div className="overflow-x-auto">
+          <StickyHorizontalScrollbar>
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-left text-[10px] uppercase tracking-wide text-muted-foreground border-b border-white/10">
@@ -354,10 +377,10 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
                       <tr key={e.id} className="bg-white/5">
                         <td className="px-3 py-1.5 tabular-nums text-muted-foreground">{idx + 1}</td>
                         <td className="px-2 py-1.5 whitespace-nowrap text-xs text-muted-foreground">{timeOf(e.createdAt)}</td>
-                        <td className="px-2 py-1.5"><input value={edit.phone} onChange={(ev) => setEdit((s) => ({ ...s, phone: ev.target.value }))} aria-label="Phone number" className="glass-input w-full text-sm py-1" /></td>
-                        <td className="px-2 py-1.5"><DirectionPick size="sm" value={edit.direction} onChange={(v) => setEdit((s) => ({ ...s, direction: v }))} /></td>
-                        <td className="px-2 py-1.5"><StatusPick value={edit.status} onChange={(v) => setEdit((s) => ({ ...s, status: v }))} className="w-full text-sm py-1" /></td>
-                        <td className="px-2 py-1.5"><input value={edit.ticket} onChange={(ev) => setEdit((s) => ({ ...s, ticket: ev.target.value }))} placeholder="Ticket #" aria-label="Ticket number" className="glass-input w-full text-sm py-1" /></td>
+                        <td className="px-2 py-1.5"><input value={edit.phone} onChange={(ev) => setEdit((s) => ({ ...s, phone: ev.target.value }))} aria-label="Phone number" className={`glass-input w-full text-sm py-1 ${editTried && !edit.phone.trim() ? "border-red-500 ring-1 ring-red-500/60" : ""}`} /></td>
+                        <td className="px-2 py-1.5"><DirectionPick size="sm" value={edit.direction} onChange={(v) => setEdit((s) => ({ ...s, direction: v }))} missing={editTried && !edit.direction} /></td>
+                        <td className="px-2 py-1.5"><StatusPick value={edit.status} onChange={(v) => setEdit((s) => ({ ...s, status: v }))} className="w-full text-sm py-1" missing={editTried && !edit.status} /></td>
+                        <td className="px-2 py-1.5"><input value={edit.ticket} onChange={(ev) => setEdit((s) => ({ ...s, ticket: ev.target.value }))} placeholder="NA if none" aria-label="Ticket number" className={`glass-input w-full text-sm py-1 ${editTried && !edit.ticket.trim() ? "border-red-500 ring-1 ring-red-500/60" : ""}`} /></td>
                         <td className="px-2 py-1.5"><input value={edit.note} onChange={(ev) => setEdit((s) => ({ ...s, note: ev.target.value }))} placeholder="Notes" aria-label="Notes" className="glass-input w-full text-sm py-1" /></td>
                         <td className="px-3 py-1.5 whitespace-nowrap">
                           <button type="button" disabled={busyId === e.id} onClick={() => void saveEdit(e.id)} className="btn text-xs px-2 py-1">Save</button>{" "}
@@ -405,7 +428,7 @@ function AgentView({ mod, sub, profileId, embedded = false }: { mod: ModuleDef; 
                 })}
               </tbody>
             </table>
-          </div>
+          </StickyHorizontalScrollbar>
         )}
       </div>
     </main>
@@ -611,7 +634,7 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
         ) : shownColumns.length === 0 ? (
           <div className="px-4 py-12 text-center text-muted-foreground text-sm">Nothing matches "{search.trim()}" on {date}.</div>
         ) : (
-          <div className="overflow-auto max-h-[calc(100vh-220px)]">
+          <StickyHorizontalScrollbar className="overflow-auto max-h-[calc(100vh-220px)]">
             <table className="w-full text-sm border-collapse">
               <thead className="sticky top-0 z-10">
                 <tr className="divide-x divide-white/10">
@@ -665,7 +688,7 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
                 ))}
               </tbody>
             </table>
-          </div>
+          </StickyHorizontalScrollbar>
         )}
       </div>
       </>)}

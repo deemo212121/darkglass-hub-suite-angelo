@@ -31,7 +31,8 @@ import { deleteExpenseReceiptFile, uploadExpenseReceipt } from "@/lib/firebase/s
 import { ReceiptLightbox, isPdfReceipt } from "@/components/ReceiptLightbox";
 import { useAuth } from "@/lib/auth";
 import { readCarIqInvoice as readCarIqInvoiceFile, type CarIqInvoice as CarIqInvoiceFile } from "@/lib/carIqInvoice";
-import { branchOfDriver, branchOfStation } from "@/lib/carIqBranch";
+import { branchOfDriver, branchOfStation, techAreaOf, type TechAreaSource, type TechTrip } from "@/lib/carIqBranch";
+import { getCompanyFlashTechTrips } from "@/lib/supabase/flashTechTrips";
 import { BRANCH_ABBREV, BRANCH_CHIP_COLORS, branchAbbrev } from "@/lib/branchDisplay";
 import { LOCATIONS_DATA } from "@/lib/zipCoverage";
 import { todayISO } from "@/lib/localDate";
@@ -637,10 +638,48 @@ function ExpenseBreakdown({ expense, canEdit, onSaved, onlyBranches }: { expense
   }, []);
   const amountOf = (l: EditState["lines"][number]) => Number(l.amountText.replace(/[$,\s]/g, "")) || 0;
   const dateCol = st.columns.findIndex((c) => /date/i.test(c));
+  // Branch by: "station" (where they fueled — the default) or "tech" (where the tech was assigned that day:
+  // a Flash Tech trip covering the date, else their profile's branch). View only — nothing saved changes.
+  const [editMode, setEditMode] = useState(canEdit && expense.breakdown.lines.length === 0);
+  const [areaMode, setAreaMode] = useState<"station" | "tech">("station");
+  const [trips, setTrips] = useState<TechTrip[] | null>(null);
+  const [tripsLoading, setTripsLoading] = useState(false);
+  const switchArea = (m: "station" | "tech") => {
+    setAreaMode(m);
+    setFilters((f) => { const n = { ...f }; delete n[-2]; return n; });
+    if (m === "tech" && trips == null && !tripsLoading) {
+      setTripsLoading(true);
+      getCompanyFlashTechTrips()
+        .then((t) => setTrips(t.map((x) => ({ technicianProfileId: x.technicianProfileId, technicianName: x.technicianName, destinationLocation: x.destinationLocation, startDate: x.startDate, endDate: x.endDate, status: x.status }))))
+        .catch((err) => { toast.error(err instanceof Error ? err.message : "Couldn't load the Flash Tech Calendar."); setTrips([]); })
+        .finally(() => setTripsLoading(false));
+    }
+  };
   const branchCol = st.columns.findIndex((c) => /branch/i.test(c));
   const nameCol = st.columns.findIndex((c) => /driver|employee|name/i.test(c));
   /** Same rule as the split on the list: Branch column, else the station's branch, else the driver's own branch. */
-  const branchOf = (l: EditState["lines"][number]) => lineBranchOf(st.columns, l.cells, users);
+  const stationBranchOf = (l: EditState["lines"][number]) => lineBranchOf(st.columns, l.cells, users);
+  const techArea = useMemo(() => {
+    const m = new Map<EditState["lines"][number], { branch: string; original: string; source: TechAreaSource | "station"; note: string; why?: string }>();
+    if (areaMode !== "tech" || nameCol < 0) return m;
+    for (const l of st.lines) {
+      const r = techAreaOf(l.cells[nameCol] ?? "", dateCol >= 0 ? l.cells[dateCol] ?? "" : "", users, trips ?? []);
+      if (r.source === "none") {
+        // Not found in the system → the station's branch, flagged so it's checked.
+        const station = lineBranchOf(st.columns, l.cells, users);
+        m.set(l, station ? { branch: station, original: "", source: "station", note: "Station (tech not found)", why: r.why } : { branch: "", original: "", source: "none", note: "Not found", why: r.why });
+        continue;
+      }
+      const note = r.source === "flash" && r.trip ? `Flash Tech trip ${r.trip.startDate} → ${r.trip.endDate}` : "Assigned branch";
+      m.set(l, { ...r, note });
+    }
+    return m;
+  }, [areaMode, st.lines, users, trips, nameCol, dateCol]);
+  const branchOf = (l: EditState["lines"][number]) => (areaMode === "tech" ? techArea.get(l)?.branch ?? "" : stationBranchOf(l));
+  const techMode = areaMode === "tech" && !editMode;
+  const usDayShort = (note: string) => { const d = note.match(/\d{4}-\d{2}-\d{2}/g) ?? []; return d.map((x) => `${x.slice(5, 7)}/${x.slice(8, 10)}`).join("–"); };
+  const notFound = techMode ? st.lines.filter((l) => !!techArea.get(l)?.why).length : 0;
+  const flashCount = techMode ? st.lines.filter((l) => techArea.get(l)?.source === "flash").length : 0;
   const showBranch = branchCol >= 0 || st.lines.some((l) => branchOf(l));
   const valueOf = (l: EditState["lines"][number], k: number) =>
     k === AMT ? fmtMoney(amountOf(l)) : k === BRANCH ? branchOf(l) || "No branch" : (l.cells[k] ?? "").trim();
@@ -708,7 +747,6 @@ function ExpenseBreakdown({ expense, canEdit, onSaved, onlyBranches }: { expense
   };
   // A saved breakdown shows as a plain, full-width table (nothing cut off); Edit switches to the boxes.
   // An empty one opens straight in edit mode, ready for + Add row.
-  const [editMode, setEditMode] = useState(canEdit && expense.breakdown.lines.length === 0);
   const hasSaved = expense.breakdown.lines.length > 0;
   // Read off an invoice that's since been removed from the attachments (older ones kept no
   // source — those count when no PDF is attached at all). One picked from the computer never does.
@@ -758,6 +796,32 @@ function ExpenseBreakdown({ expense, canEdit, onSaved, onlyBranches }: { expense
           </button>
         </div>
       )}
+      {!editMode && st.lines.length > 0 && nameCol >= 0 && dateCol >= 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Branch by</span>
+          <div className="inline-flex overflow-hidden rounded border border-white/10">
+            {(["station", "tech"] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => switchArea(m)}
+                aria-pressed={areaMode === m}
+                className={`px-2 py-0.5 ${areaMode === m ? "bg-blue-500/25 text-white" : "text-slate-400 hover:text-white"}`}
+              >
+                {m === "station" ? "Station location" : "Original / Destination (Flashtech)"}
+              </button>
+            ))}
+          </div>
+          {techMode && (tripsLoading ? (
+            <span className="text-slate-400"><Loader2 className="mr-1 inline h-3 w-3 animate-spin" />Loading Flash Tech Calendar…</span>
+          ) : (
+            <span className="text-slate-400">
+              <span className="text-cyan-300">{flashCount} line{flashCount === 1 ? "" : "s"} on Flashtech</span>
+              {notFound > 0 && <span className="text-amber-300"> · {notFound} driver{notFound === 1 ? "" : "s"} not found in users</span>}
+            </span>
+          ))}
+        </div>
+      )}
       {st.lines.length > 0 && (dateCol >= 0 || showBranch) && (
         <div className="space-y-1">
           {dateCol >= 0 && chips(dateCol, "By day", groupTotals(dateCol).sort((a, b) => sortByDate(a.v, b.v)))}
@@ -770,7 +834,61 @@ function ExpenseBreakdown({ expense, canEdit, onSaved, onlyBranches }: { expense
           <button type="button" onClick={() => setFilters({})} className="font-semibold text-blue-300 hover:underline">Clear filters</button>
         </div>
       )}
-      <div className={`overflow-x-auto ${editMode ? "" : "max-h-[32rem] overflow-y-auto rounded-md border border-white/10"}`}>
+      {techMode && (
+        <div className="max-h-[32rem] overflow-auto rounded-md border border-white/10">
+          <table className="w-full text-xs">
+            <thead className="sticky top-0 z-10 bg-slate-900">
+              <tr className="border-b border-white/10 text-left text-[10px] uppercase text-slate-500">
+                <th className="whitespace-nowrap px-2 py-1.5"><span className="inline-flex items-center gap-1">{st.columns[dateCol]}{funnel(dateCol, st.columns[dateCol])}</span></th>
+                <th className="whitespace-nowrap px-2 py-1.5"><span className="inline-flex items-center gap-1">{st.columns[nameCol]}{funnel(nameCol, st.columns[nameCol])}</span></th>
+                <th className="whitespace-nowrap px-2 py-1.5">Original branch</th>
+                <th className="whitespace-nowrap px-2 py-1.5"><span className="inline-flex items-center gap-1">Destination branch (Flashtech applied){funnel(BRANCH, "Destination branch")}</span></th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right"><span className="inline-flex items-center gap-1">{st.amountLabel}{funnel(AMT, st.amountLabel)}</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {visible.length === 0 ? (
+                <tr><td colSpan={5} className="px-2 py-2 text-slate-500">No rows match these filters.</td></tr>
+              ) : (
+                visible.map(({ l, i }) => {
+                  const a = techArea.get(l);
+                  const flash = a?.source === "flash";
+                  return (
+                    <tr key={i} className={`border-t border-white/5 hover:bg-white/5 ${flash ? "bg-cyan-500/[0.08]" : "odd:bg-white/[0.02]"}`}>
+                      <td className="whitespace-nowrap px-2 py-1 text-slate-200">{l.cells[dateCol] || "—"}</td>
+                      <td className="whitespace-nowrap px-2 py-1 text-slate-200">{l.cells[nameCol] || "—"}</td>
+                      <td className={`whitespace-nowrap px-2 py-1 ${a?.original ? "text-slate-200" : "text-amber-300"}`} title={a?.why ?? ""}>{a?.original || "Not found"}</td>
+                      <td className="whitespace-nowrap px-2 py-1">
+                        {flash ? (
+                          <span className="inline-flex items-center gap-1 rounded border border-cyan-400/40 bg-cyan-500/15 px-1.5 py-0.5 font-semibold text-cyan-200" title={a!.note}>
+                            {a!.branch} <span className="text-[10px] font-normal text-cyan-300/80">Flashtech {usDayShort(a!.note)}</span>
+                          </span>
+                        ) : a?.source === "station" ? (
+                          <span className="text-amber-300" title={`${a.why ?? "Driver not found"} — the station's branch is used`}>{a.branch} <span className="text-[10px]">(station)</span></span>
+                        ) : (
+                          <span className={a?.branch ? "text-white" : "text-amber-300"}>{a?.branch || "No branch"}</span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-1 text-right font-medium tabular-nums text-white">{fmtMoney(amountOf(l))}</td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+            <tfoot className="sticky bottom-0 bg-slate-900">
+              <tr className="border-t border-white/10 font-semibold text-white">
+                <td colSpan={4} className="px-2 py-1.5">
+                  {filtering
+                    ? <>Total · {visible.length} of {st.lines.length} lines <span className="font-normal text-slate-400">(filtered — all lines {fmtMoney(total)})</span></>
+                    : <>Total · {st.lines.length} line{st.lines.length === 1 ? "" : "s"}</>}
+                </td>
+                <td className="px-2 py-1.5 text-right tabular-nums">{fmtMoney(filtering ? visibleTotal : total)}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+      <div className={`overflow-x-auto ${editMode ? "" : "max-h-[32rem] overflow-y-auto rounded-md border border-white/10"} ${techMode ? "hidden" : ""}`}>
         <table className="w-full text-xs">
           <thead className={editMode ? "" : "sticky top-0 z-10 bg-slate-900"}>
             <tr className={`text-left text-[10px] uppercase text-slate-500 ${editMode ? "" : "border-b border-white/10"}`}>
