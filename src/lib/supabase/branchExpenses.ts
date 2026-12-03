@@ -131,3 +131,27 @@ export async function deleteBranchExpense(id: string): Promise<void> {
   const { error } = await supabase.from("branch_expenses").delete().eq("id", id);
   if (error) throw new Error(friendly(error.message));
 }
+
+/**
+ * The Car IQ purchases saved by Overall Expenses → Import Car IQ (the
+ * transactions Excel), made between `from` and `to` ("YYYY-MM-DD") — for
+ * giving a Car IQ invoice's lines their real purchase date. Read only.
+ */
+export async function getCarIqPurchases(from: string, to: string): Promise<BranchExpenseLine[]> {
+  const out: BranchExpenseLine[] = [];
+  for (let start = 0; ; start += 1000) {
+    const { data, error } = await supabase
+      .from("branch_expenses")
+      .select("line_items, period_start, period_end, expense_date")
+      .eq("category", "cariq_transactions")
+      .range(start, start + 999);
+    if (error) throw new Error(friendly(error.message));
+    for (const r of data ?? []) {
+      for (const l of (Array.isArray((r as any).line_items) ? (r as any).line_items : []) as BranchExpenseLine[]) {
+        if (l && l.date >= from && l.date <= to) out.push(l);
+      }
+    }
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
