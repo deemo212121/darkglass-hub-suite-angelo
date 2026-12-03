@@ -1196,7 +1196,11 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
   const missingBranch = lineBranch.filter((b) => !b.branch).length;
 
   const lineSum = inv ? Math.round(inv.lines.reduce((t, l) => t + l.amount, 0) * 100) / 100 : 0;
-  const total = inv ? inv.purchases ?? lineSum : 0;
+  /** Fuel only (checked against the transaction lines). */
+  const fuel = inv ? inv.purchases ?? lineSum : 0;
+  const adjustments = inv?.adjustments ?? [];
+  /** What the bank pays: fuel + platform fee − rebates (Total Amount Due). */
+  const total = inv ? inv.totalDue ?? fuel : 0;
   // Expenses it could belong to: same amount first (Car IQ ones on top, nearest date), then other Car IQ lines near the date.
   const options = useMemo(() => {
     if (!inv) return [] as CompanyExpense[];
@@ -1217,7 +1221,7 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
       const parsed = await readCarIqInvoiceFile(f);
       if (parsed.lines.length === 0) throw new Error("No transactions found in this PDF.");
       setInv(parsed);
-      const t = parsed.purchases ?? parsed.lines.reduce((x, l) => x + l.amount, 0);
+      const t = parsed.totalDue ?? parsed.purchases ?? parsed.lines.reduce((x, l) => x + l.amount, 0);
       const when = parsed.statementDate || parsed.periodEnd;
       const best = saved
         .filter((r) => Math.abs(r.amount - t) < 0.005)
@@ -1253,7 +1257,11 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
         lines: inv.lines.map((l, i) => ({
           cells: [usDay(l.date), lineBranch[i]?.branch || "Unassigned", l.driver, l.service, l.location, l.product, l.units, `$${l.unitPrice.toFixed(3)}`, l.vehicle],
           amount: l.amount,
-        })),
+        })).concat(adjustments.map((a) => ({
+          // Platform fee / rebate: not one branch's fuel, so it stays on Company.
+          cells: [usDay(a.date), COMPANY_BRANCH, "", a.amount < 0 ? "Rebate" : /fee/i.test(a.description) ? "Fee" : "Adjustment", a.description, "", "", "", ""],
+          amount: a.amount,
+        }))),
       });
       // Attach the invoice PDF (once).
       const existing = chosen?.receipts ?? [];
@@ -1274,7 +1282,7 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
     }
   };
 
-  const diff = inv ? Math.round((lineSum - total) * 100) / 100 : 0;
+  const diff = inv ? Math.round((lineSum - fuel) * 100) / 100 : 0;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => !saving && onClose()}>
       <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-xl border border-white/10 bg-slate-900 shadow-2xl" onClick={(e) => e.stopPropagation()}>
@@ -1303,7 +1311,7 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
                   ["Invoice", inv.invoiceNo || "—"],
                   ["Statement date", inv.statementDate ? fmtDay(inv.statementDate) : "—"],
                   ["Billing period", inv.periodStart ? `${fmtDay(inv.periodStart)} – ${fmtDay(inv.periodEnd)}` : "—"],
-                  ["Purchases", fmtMoney(total)],
+                  [adjustments.length ? "Total due" : "Purchases", fmtMoney(total)],
                 ].map(([k, v]) => (
                   <div key={k} className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2">
                     <div className="text-[10px] uppercase tracking-wide text-slate-400">{k}</div>
@@ -1314,8 +1322,21 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
               <p className={`flex items-center gap-1.5 text-xs ${Math.abs(diff) < 0.005 ? "text-emerald-300" : "text-amber-300"}`}>
                 {Math.abs(diff) < 0.005 ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
                 {inv.lines.length} transactions add up to {fmtMoney(lineSum)}
-                {Math.abs(diff) < 0.005 ? " — matches the invoice." : ` — ${fmtMoney(Math.abs(diff))} ${diff > 0 ? "more" : "less"} than the invoice; check the PDF.`}
+                {Math.abs(diff) < 0.005 ? " — matches the fuel purchases." : ` — ${fmtMoney(Math.abs(diff))} ${diff > 0 ? "more" : "less"} than the fuel purchases; check the PDF.`}
               </p>
+              {adjustments.length > 0 && (
+                <div className="rounded-md border border-white/10 bg-white/[0.03] px-3 py-2 text-xs">
+                  <div className="flex justify-between text-slate-300"><span>Fuel purchases</span><span className="tabular-nums">{fmtMoney(fuel)}</span></div>
+                  {adjustments.map((a, i) => (
+                    <div key={i} className="flex justify-between gap-3 text-slate-400">
+                      <span className="truncate" title={a.description}>{a.description}</span>
+                      <span className={`tabular-nums ${a.amount < 0 ? "text-emerald-300" : ""}`}>{a.amount < 0 ? "−" : "+"}{fmtMoney(Math.abs(a.amount))}</span>
+                    </div>
+                  ))}
+                  <div className="mt-1 flex justify-between border-t border-white/10 pt-1 font-semibold text-white"><span>Total due (what the bank pays)</span><span className="tabular-nums">{fmtMoney(total)}</span></div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">Fees and rebates are added to the breakdown under Company, not a branch.</div>
+                </div>
+              )}
               {inv.unread.length > 0 && (
                 <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                   {inv.unread.length} line{inv.unread.length === 1 ? "" : "s"} couldn't be read and are left out: {inv.unread.slice(0, 3).join(" · ")}{inv.unread.length > 3 ? " …" : ""}

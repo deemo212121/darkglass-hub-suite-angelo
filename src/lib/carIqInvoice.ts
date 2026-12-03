@@ -31,6 +31,10 @@ export interface CarIqInvoice {
   periodEnd: string;
   /** "Fuel Purchases as of …" / Purchases & Adjustments — what the bank pays. */
   purchases: number | null;
+  /** Account Activity lines besides fuel and payments: platform fees (+), rebates (−), other adjustments. */
+  adjustments: { date: string; description: string; amount: number }[];
+  /** What the invoice asks to be paid: fuel purchases + fees − rebates (= Total Amount Due). */
+  totalDue: number | null;
   lines: CarIqInvoiceLine[];
   /** Transaction lines that couldn't be read (shown so nothing is silently lost). */
   unread: string[];
@@ -94,9 +98,27 @@ export function parseCarIqInvoiceText(lines: string[]): CarIqInvoice {
     periodStart: period ? toIso(period[1]) : "",
     periodEnd: period ? toIso(period[2]) : "",
     purchases: purchasesMatch ? money(purchasesMatch[1]) : null,
+    adjustments: [],
+    totalDue: null,
     lines: [],
     unread: [],
   };
+  // Account Activity: "2 10/30/2026 Payment Platform Fee: $4 X 67 Contracted Vehicles $268.00",
+  // "4 10/30/2026 Rebate: Circle K 6cpg -$81.54". Fuel purchases and payments are not adjustments.
+  const actStart = lines.findIndex((l) => /^Account Activity/i.test(l.trim()));
+  if (actStart >= 0) {
+    for (let i = actStart + 1; i < lines.length; i++) {
+      const l = lines[i].replace(/[ ]/g, " ").trim();
+      if (/^Pay or manage|Vehicle Activity Report|^Page \d/i.test(l)) break;
+      const m = l.match(/^\d+\s+(\d{2}\/\d{2}\/\d{4})\s+(.+?)\s+(-?\$[\d,]+\.\d{2})$/);
+      if (!m) continue;
+      const description = m[2].trim();
+      if (/purchases as of|payment from|ach payment|payment received/i.test(description)) continue;
+      out.adjustments.push({ date: toIso(m[1]), description, amount: (m[3].startsWith("-") ? -1 : 1) * money(m[3].replace("-", "")) });
+    }
+  }
+  if (out.purchases != null) out.totalDue = Math.round((out.purchases + out.adjustments.reduce((t, a) => t + a.amount, 0)) * 100) / 100;
+
   let inReport = false;
   let vehicle = "";
   let lastHead = "";
