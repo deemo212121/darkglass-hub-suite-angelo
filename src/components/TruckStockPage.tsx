@@ -43,6 +43,13 @@ import {
   deleteTruckStockMissing,
   syncImportedMissing,
   isMissingListMigrationMissing,
+  getTruckStockOnTicket,
+  addTruckStockOnTicket,
+  returnOnTicketToStock,
+  deleteTruckStockOnTicket,
+  isOnTicketMigrationMissing,
+  checkTicketForOnTicket,
+  type TruckStockOnTicketRow,
   type TruckStockMissingRow,
   type TruckStockRow,
   type TruckStockStatus,
@@ -140,19 +147,22 @@ export function TruckStockPanel() {
   // Parts used on a ticket (migration 0422). null until loaded, or when the table isn't there yet (usedError).
   const [usedRows, setUsedRows] = useState<TruckStockUsedRow[] | null>(null);
   const [usedError, setUsedError] = useState<string | null>(null);
-  const [view, setView] = useState<"stock" | "used" | "missing">("stock");
+  const [view, setView] = useState<"stock" | "ticket" | "used" | "missing">("stock");
   // Used list: only the ones used without a ticket.
   const [noTicketOnly, setNoTicketOnly] = useState(false);
   // Parts nobody can find (migration 0478). null until loaded, or when the table isn't there yet (missingError).
   const [missingRows, setMissingRows] = useState<TruckStockMissingRow[] | null>(null);
   const [missingError, setMissingError] = useState<string | null>(null);
   const [missingShow, setMissingShow] = useState<"open" | "found" | "all">("open");
-  // Status set to Used / Missing on save: how many, ticket # / reason, note.
-  const [moveAsk, setMoveAsk] = useState<"used" | "missing" | null>(null);
+  // Parts taken for a ticket, not used yet (migration 0496). null until loaded, or when the table isn't there yet (onTicketError).
+  const [onTicketRows, setOnTicketRows] = useState<TruckStockOnTicketRow[] | null>(null);
+  const [onTicketError, setOnTicketError] = useState<string | null>(null);
+  // Status set to Ticket / Used / Missing on save: how many, ticket # / reason, note.
+  const [moveAsk, setMoveAsk] = useState<"ticket" | "used" | "missing" | null>(null);
   // A "marked MISSING" bell links here with ?tab=truck-stock&view=missing.
   const linkedView = ((useSearch({ strict: false }) as { view?: string }) ?? {}).view;
   useEffect(() => {
-    if (linkedView === "missing" || linkedView === "used") setView(linkedView);
+    if (linkedView === "missing" || linkedView === "used" || linkedView === "ticket") setView(linkedView);
   }, [linkedView]);
   /** Ticket numbers on the Used list that are tickets in the app (linked); null until looked up. */
   const [ticketsInApp, setTicketsInApp] = useState<Set<string> | null>(null);
@@ -222,6 +232,26 @@ export function TruckStockPanel() {
       .catch((err) => setMissingError(err instanceof Error ? err.message : String(err)));
   }, []);
 
+  // On Ticket and Used change behind the page (a part marked Used on its ticket moves its line over),
+  // so both are read again whenever one of those tabs is opened.
+  useEffect(() => {
+    if (view !== "ticket" && view !== "used") return;
+    let alive = true;
+    getTruckStockOnTicket()
+      .then((r) => { if (alive) { setOnTicketRows(r); setOnTicketError(null); } })
+      .catch((err) => alive && setOnTicketError(err instanceof Error ? err.message : String(err)));
+    if (view === "used") getTruckStockUsed().then((r) => alive && setUsedRows(r)).catch(() => {});
+    setTicketsInApp(null);
+    return () => {
+      alive = false;
+    };
+  }, [view]);
+  useEffect(() => {
+    getTruckStockOnTicket()
+      .then(setOnTicketRows)
+      .catch((err) => setOnTicketError(err instanceof Error ? err.message : String(err)));
+  }, []);
+
   // Units Listed on Parts Daily Report eBAY (migration 0477): still on the
   // shelf, but not available to pull or transfer. Marking a listing Sold
   // there takes it off Quantity.
@@ -240,15 +270,15 @@ export function TruckStockPanel() {
   );
 
   useEffect(() => {
-    if (view !== "used" || !usedRows || ticketsInApp) return;
+    if ((view !== "used" && view !== "ticket") || (!usedRows && !onTicketRows) || ticketsInApp) return;
     let alive = true;
-    ticketNosInApp(usedRows.map((r) => r.ticketNo))
+    ticketNosInApp([...(usedRows ?? []), ...(onTicketRows ?? [])].map((r) => r.ticketNo))
       .then((found) => alive && setTicketsInApp(found))
       .catch(() => alive && setTicketsInApp(new Set()));
     return () => {
       alive = false;
     };
-  }, [view, usedRows, ticketsInApp]);
+  }, [view, usedRows, onTicketRows, ticketsInApp]);
 
   // Branches = union of saved Location records + any branches already
   // present on a truck_stock row (handles rows entered before a Location
@@ -356,12 +386,21 @@ export function TruckStockPanel() {
   }, [missingRows, search, branchFilter, missingShow]);
   const openMissingCount = useMemo(() => (missingRows ?? []).filter((r) => !r.foundAt).length, [missingRows]);
 
+  const filteredOnTicket = useMemo(() => {
+    const s = search.trim().toLowerCase();
+    return (onTicketRows ?? []).filter((r) => {
+      if (branchFilter && normBranch(r.branch) !== normBranch(branchFilter)) return false;
+      if (!s) return true;
+      return [r.partNo, r.ticketNo, r.description, r.tech, r.storageLocation, r.notes, r.takenByName].some((v) => v.toLowerCase().includes(s));
+    });
+  }, [onTicketRows, search, branchFilter]);
+
   // Any filter changing invalidates whatever page we were on.
   useEffect(() => {
     setCurrentPage(1);
   }, [search, branchFilter, statusFilter, view]);
 
-  const listLength = view === "used" ? filteredUsed.length : view === "missing" ? filteredMissing.length : shownRows.length;
+  const listLength = view === "used" ? filteredUsed.length : view === "missing" ? filteredMissing.length : view === "ticket" ? filteredOnTicket.length : shownRows.length;
   const totalPages = pageSize === "all" ? 1 : Math.max(1, Math.ceil(listLength / pageSize));
   const safePage = Math.min(currentPage, totalPages);
   const pagedRows = useMemo(() => {
@@ -385,6 +424,20 @@ export function TruckStockPanel() {
     });
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
   }, [filteredUsed, safePage, pageSize]);
+
+  const groupedOnTicket = useMemo(() => {
+    const paged = pageSize === "all" ? filteredOnTicket : filteredOnTicket.slice((safePage - 1) * pageSize, safePage * pageSize);
+    const map = new Map<string, { label: string; rows: TruckStockOnTicketRow[] }>();
+    paged.forEach((r) => {
+      const label = r.branch || "Unassigned";
+      const key = normBranch(label);
+      if (!map.has(key)) map.set(key, { label, rows: [] });
+      map.get(key)!.rows.push(r);
+    });
+    return Array.from(map.values())
+      .map((g) => [g.label, g.rows] as [string, TruckStockOnTicketRow[]])
+      .sort((a, b) => a[0].localeCompare(b[0]));
+  }, [filteredOnTicket, safePage, pageSize]);
 
   const groupedByBranch = useMemo(() => {
     const map = new Map<string, { label: string; rows: TruckStockRow[] }>();
@@ -414,9 +467,19 @@ export function TruckStockPanel() {
     let toSave = draft;
     let usedLine: Omit<TruckStockUsedRow, "id" | "createdAt"> | null = null;
     let missingLine: Parameters<typeof addTruckStockMissing>[0] | null = null;
+    let onTicketLine: Parameters<typeof addTruckStockOnTicket>[0] | null = null;
+    let partListed = true;
     const before = draft.id ? rows.find((r) => r.id === draft.id) : undefined;
-    const moving = (draft.status === "used" || draft.status === "missing") && before?.status !== draft.status && draft.quantity > 0;
+    const moving = (draft.status === "used" || draft.status === "missing" || draft.status === "ticket") && before?.status !== draft.status && draft.quantity > 0;
     if (moving && !move) {
+      if (draft.status === "ticket" && onTicketRows === null) {
+        alert(
+          onTicketError && isOnTicketMigrationMissing(onTicketError)
+            ? "The On Ticket list isn't set up yet: migration 0496 (supabase/migrations/0496_truck_stock_on_ticket.sql) needs running in Supabase."
+            : `Can't put this part on a ticket — ${onTicketError || "the On Ticket list hasn't loaded yet"}. Pick another status, or try again.`,
+        );
+        return;
+      }
       if (draft.status === "used" && usedRows === null) {
         alert(`Can't move this part to the Used list — ${usedError || "the Used list hasn't loaded yet"}. Pick another status, or try again.`);
         return;
@@ -429,14 +492,43 @@ export function TruckStockPanel() {
         );
         return;
       }
-      setMoveAsk(draft.status === "used" ? "used" : "missing");
+      setMoveAsk(draft.status === "used" ? "used" : draft.status === "ticket" ? "ticket" : "missing");
       return;
     }
     if (moving && move) {
       const remaining = draft.quantity - move.qty;
-      const keep: TruckStockStatus = before && before.status !== "used" && before.status !== "missing" ? before.status : "in_stock";
+      const keep: TruckStockStatus = before && before.status !== "used" && before.status !== "missing" && before.status !== "ticket" ? before.status : "in_stock";
       toSave = { ...draft, quantity: remaining, status: remaining > 0 ? keep : draft.status };
-      if (draft.status === "used") {
+      if (draft.status === "ticket") {
+        try {
+          const check = await checkTicketForOnTicket(move.ticketNo.trim(), draft.partNo);
+          if (!check.exists) {
+            alert(`Ticket ${move.ticketNo.trim()} isn't in the app. Check the number.`);
+            return;
+          }
+          partListed = check.hasPart;
+          if (
+            !check.hasPart &&
+            !confirm(
+              `Ticket ${move.ticketNo.trim()} doesn't have part ${draft.partNo.trim()} in its Part Transaction.\n\nIt will stay On Ticket and will NOT move to Used by itself until the part is added to the ticket and marked Used.\n\nPut it on the ticket anyway?`,
+            )
+          )
+            return;
+        } catch (err) {
+          alert(`Couldn't check the ticket: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+        onTicketLine = {
+          truckStockId: draft.id || null,
+          branch: draft.branch,
+          partNo: draft.partNo,
+          ticketNo: move.ticketNo.trim(),
+          quantity: move.qty,
+          description: draft.description,
+          storageLocation: draft.storageLocation,
+          notes: move.reason.trim(),
+        };
+      } else if (draft.status === "used") {
         const ticketNo = move.ticketNo.trim();
         const same = (usedRows ?? []).find(
           (u) => normBranch(u.branch) === normBranch(draft.branch) && u.partNo.trim().toLowerCase() === draft.partNo.trim().toLowerCase() && u.ticketNo.trim().toLowerCase() === ticketNo.toLowerCase(),
@@ -472,6 +564,16 @@ export function TruckStockPanel() {
         if (errors.length > 0) throw new Error(`couldn't add it to the Used list (${errors[0]})`);
         setUsedRows(await getTruckStockUsed());
         setTicketsInApp(null);
+      }
+      if (onTicketLine) {
+        // On Ticket list first, for the same reason.
+        try {
+          const added = { ...(await addTruckStockOnTicket(onTicketLine)), notOnTicketParts: !partListed };
+          setOnTicketRows((prev) => [added, ...(prev ?? [])]);
+          setTicketsInApp(null);
+        } catch (err) {
+          throw new Error(`couldn't add it to the On Ticket list (${err instanceof Error ? err.message : String(err)})`);
+        }
       }
       if (missingLine) {
         // Missing list first, for the same reason.
@@ -545,6 +647,39 @@ export function TruckStockPanel() {
     try {
       await deleteTruckStockMissing(m.id);
       setMissingRows((prev) => (prev ?? []).filter((r) => r.id !== m.id));
+    } catch (err) {
+      alert(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // On Ticket: not needed after all — the units go back on the row as IN STOCK.
+  const handleBackToStock = async (line: TruckStockOnTicketRow) => {
+    if (!confirm(`Put ${line.quantity} × ${line.partNo} back on ${line.branch} stock (IN STOCK)? It comes off ticket ${line.ticketNo}'s list.`)) return;
+    setBusy(true);
+    try {
+      const res = await returnOnTicketToStock(line);
+      if (!res.ok) {
+        alert(res.message);
+        return;
+      }
+      const [stock, onTicket] = await Promise.all([getTruckStock(), getTruckStockOnTicket()]);
+      setRows(stock);
+      setOnTicketRows(onTicket);
+    } catch (err) {
+      alert(`Couldn't put it back on stock: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteOnTicket = async (line: TruckStockOnTicketRow) => {
+    if (!confirm(`Remove this On Ticket line (${line.quantity} × ${line.partNo}, ticket ${line.ticketNo})?\n\nThis does NOT put them back on stock — use Back to stock for that.`)) return;
+    setBusy(true);
+    try {
+      await deleteTruckStockOnTicket(line.id);
+      setOnTicketRows((prev) => (prev ?? []).filter((r) => r.id !== line.id));
     } catch (err) {
       alert(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -708,6 +843,17 @@ export function TruckStockPanel() {
 
   // Export: the rows the search and filters show, every page — same columns Import reads back.
   const handleExport = (kind: "xlsx" | "csv") => {
+    if (view === "ticket") {
+      const name = `truck_stock_on_ticket${branchFilter ? `_${branchFilter.replace(/[^A-Za-z0-9]+/g, "_")}` : ""}`;
+      const headers = ["Branch", "Part No", "Ticket #", "Qty", "On ticket's parts?", "Request", "Date Taken", "Tech", "Stored At", "Description", "Notes", "Taken By"];
+      const data = filteredOnTicket.map((m) => [m.branch, m.partNo, m.ticketNo, m.quantity, m.notOnTicketParts ? "NO" : "Yes", m.requestStatus === null ? "Set to TICKET" : m.requestStatus, usedDateText(m.takenDate), m.tech, m.storageLocation, m.description, m.notes, m.takenByName]);
+      if (kind === "csv") exportToCSV(name, headers, data);
+      else
+        void downloadTruckStockXlsx(name, data, headers, "On Ticket").catch((err) =>
+          setImportNote({ ok: false, text: `Export failed: ${err instanceof Error ? err.message : String(err)}` }),
+        );
+      return;
+    }
     if (view === "missing") {
       const name = `truck_stock_missing${branchFilter ? `_${branchFilter.replace(/[^A-Za-z0-9]+/g, "_")}` : ""}`;
       const headers = ["Branch", "Part No", "Qty", "Description", "Stored At", "Note", "Reported", "Reported By", "Found", "Found By"];
@@ -877,7 +1023,7 @@ export function TruckStockPanel() {
 
         <div className="flex flex-wrap items-center gap-3 rounded-xl border border-white/10 bg-white/5 p-3">
           <div className="inline-flex rounded-md border border-white/15 bg-slate-950 p-0.5 text-sm" role="tablist" aria-label="Truck Stock view">
-            {(["stock", "used", "missing"] as const).map((v) => (
+            {(["stock", "ticket", "used", "missing"] as const).map((v) => (
               <button
                 key={v}
                 type="button"
@@ -885,7 +1031,9 @@ export function TruckStockPanel() {
                 aria-selected={view === v}
                 onClick={() => setView(v)}
                 title={
-                  v === "used"
+                  v === "ticket"
+                    ? "Parts taken off the truck for a ticket, not used yet — they move to Used by themselves when the part is marked Used on the ticket"
+                    : v === "used"
                     ? "Parts used — on a ticket (with its number) or without one (with the reason) — not counted as stock"
                     : v === "missing"
                       ? "Parts nobody can find — off stock until someone marks them Found"
@@ -895,6 +1043,8 @@ export function TruckStockPanel() {
               >
                 {v === "stock"
                   ? "Stock"
+                  : v === "ticket"
+                    ? `On Ticket${onTicketRows ? ` (${onTicketRows.length.toLocaleString()})` : ""}`
                   : v === "used"
                     ? `Used${usedRows ? ` (${usedRows.length.toLocaleString()})` : ""}`
                     : <>Missing{openMissingCount > 0 ? <span className="ml-1 rounded-full bg-orange-600 px-1.5 text-[10px] font-bold text-white">{openMissingCount}</span> : null}</>}
@@ -905,7 +1055,7 @@ export function TruckStockPanel() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={
-              view === "used"
+              view === "used" || view === "ticket"
                 ? "Search part #, ticket #, reason, description, tech, or bin"
                 : view === "missing"
                   ? "Search part #, description, bin, note, or who"
@@ -968,7 +1118,9 @@ export function TruckStockPanel() {
             </button>
           )}
           <div className="text-xs text-slate-400">
-            {view === "used"
+            {view === "ticket"
+              ? `${filteredOnTicket.length} of ${(onTicketRows ?? []).length} on tickets`
+              : view === "used"
               ? `${filteredUsed.length} of ${(usedRows ?? []).length} used parts`
               : view === "missing"
                 ? `${filteredMissing.length} of ${(missingRows ?? []).length} missing entries`
@@ -1028,7 +1180,30 @@ export function TruckStockPanel() {
             so there's no need to scroll back up just to change a field. */}
         {draft && !draft.id ? <DraftEditor draft={draft} setDraft={setDraft} onSave={handleSave} onCancel={() => setDraft(null)} branchOptions={branchOptions} busy={busy} /> : null}
 
-        {view === "used" ? (
+        {view === "ticket" ? (
+          onTicketRows === null ? (
+            <div className="rounded border border-white/10 bg-white/5 p-6 text-center text-sm text-slate-400">
+              {onTicketError
+                ? isOnTicketMigrationMissing(onTicketError)
+                  ? "The On Ticket list isn't set up yet: migration 0496 (supabase/migrations/0496_truck_stock_on_ticket.sql) needs running in Supabase."
+                  : `Couldn't load the On Ticket list: ${onTicketError}`
+                : "Loading…"}
+            </div>
+          ) : groupedOnTicket.length === 0 ? (
+            <div className="rounded border border-white/10 bg-white/5 p-6 text-center text-sm text-slate-400">
+              {onTicketRows.length === 0
+                ? "Nothing on a ticket. Set a stock row's Status to TICKET (it asks for the ticket # and how many), or pull a part from Truck Stock on the ticket."
+                : "No parts on tickets match the search."}
+            </div>
+          ) : (
+            <>
+              <p className="text-xs text-slate-400">When a part is marked <span className="font-semibold text-slate-200">Used</span> on its ticket, its line moves to the Used tab by itself. Not needed? <span className="font-semibold text-slate-200">Back to stock</span> puts it back.</p>
+              {groupedOnTicket.map(([branch, branchRows]) => (
+                <OnTicketBranchSection key={branch} branch={branch} rows={branchRows} ticketsInApp={ticketsInApp} onBack={handleBackToStock} onDelete={handleDeleteOnTicket} busy={busy} />
+              ))}
+            </>
+          )
+        ) : view === "used" ? (
           usedRows === null ? (
             <div className="rounded border border-white/10 bg-white/5 p-6 text-center text-sm text-slate-400">
               {usedError
@@ -1583,6 +1758,127 @@ function UsedBranchSection({
   );
 }
 
+/** One branch's parts on tickets, waiting to be used: Back to stock if not needed. */
+function OnTicketBranchSection({
+  branch,
+  rows,
+  ticketsInApp,
+  onBack,
+  onDelete,
+  busy,
+}: {
+  branch: string;
+  rows: TruckStockOnTicketRow[];
+  ticketsInApp: Set<string> | null;
+  onBack: (r: TruckStockOnTicketRow) => void;
+  onDelete: (r: TruckStockOnTicketRow) => void;
+  busy: boolean;
+}) {
+  const units = rows.reduce((sum, r) => sum + r.quantity, 0);
+  return (
+    <div className="rounded-xl border border-indigo-400/25 bg-white/5">
+      <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/10">
+        <h2 className="text-sm font-semibold text-white">{branch}</h2>
+        <span className="text-xs text-slate-400">
+          {rows.length} on tickets · {units} units
+        </span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs text-white">
+          <thead className="bg-slate-900/60 text-slate-300">
+            <tr>
+              <th className="px-3 py-2 text-left">Part No</th>
+              <th className="px-3 py-2 text-left">Ticket #</th>
+              <th className="px-3 py-2 text-right">Qty</th>
+              <th className="px-3 py-2 text-left">Request</th>
+              <th className="px-3 py-2 text-left">Date Taken</th>
+              <th className="px-3 py-2 text-left">Tech</th>
+              <th className="px-3 py-2 text-left">Stored At</th>
+              <th className="px-3 py-2 text-left">Description</th>
+              <th className="px-3 py-2 text-left">Notes</th>
+              <th className="px-3 py-2 w-36"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.id} className="border-t border-white/5 hover:bg-white/5">
+                <td className="px-3 py-2 font-mono">
+                  {row.partNo}
+                  {row.notOnTicketParts ? (
+                    <div
+                      className="mt-0.5 inline-flex items-center rounded-full border border-rose-400/50 bg-rose-500/15 px-2 py-0.5 font-sans text-[10px] font-semibold text-rose-200 whitespace-nowrap"
+                      title="Declared on this ticket, but the ticket's Part Transaction doesn't list this part #. It won't move to Used by itself — add the part to the ticket, or use Back to stock."
+                    >
+                      Not on ticket's parts
+                    </div>
+                  ) : null}
+                </td>
+                <td className="px-3 py-2 font-mono whitespace-nowrap">
+                  {ticketsInApp?.has(row.ticketNo) ? (
+                    <Link to="/ticket/$ticketNo" params={{ ticketNo: row.ticketNo }} target="_blank" rel="noreferrer" className="text-blue-400 hover:text-blue-300 hover:underline">
+                      {row.ticketNo}
+                    </Link>
+                  ) : (
+                    <span title={ticketsInApp ? "Not a ticket in the app" : undefined}>{row.ticketNo}</span>
+                  )}
+                </td>
+                <td className="px-3 py-2 text-right font-semibold">{row.quantity}</td>
+                <td className="px-3 py-2 whitespace-nowrap">
+                  {row.requestStatus === null ? (
+                    <span className="text-[11px] text-slate-400" title="Put on the ticket by setting the stock row to TICKET — no approval needed">Set to TICKET</span>
+                  ) : row.requestStatus === "pending" ? (
+                    <span className="inline-flex items-center rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200" title="Pulled on the ticket — waiting for the Parts Manager to approve or reject">Pending</span>
+                  ) : row.requestStatus === "approved" || row.requestStatus === "received" ? (
+                    <span className="inline-flex items-center rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-200" title={row.requestStatus === "received" ? "Pull approved and received" : "Pull approved"}>{row.requestStatus === "received" ? "Received" : "Approved"}</span>
+                  ) : (
+                    <span className="text-[11px] text-slate-400">{row.requestStatus || "—"}</span>
+                  )}
+                </td>
+                <td className="px-3 py-2 text-slate-300 whitespace-nowrap">
+                  {usedDateText(row.takenDate) || "—"}
+                  {row.takenByName ? <div className="text-[10px] text-slate-500">{row.takenByName}</div> : null}
+                </td>
+                <td className="px-3 py-2 text-slate-300">{row.tech || "—"}</td>
+                <td className="px-3 py-2">
+                  {row.storageLocation ? (
+                    <span className="inline-flex items-center rounded border border-sky-400/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-200">{row.storageLocation}</span>
+                  ) : (
+                    <span className="text-slate-500">—</span>
+                  )}
+                </td>
+                <td className="px-3 py-2">{row.description || "—"}</td>
+                <td className="px-3 py-2 text-slate-300">{row.notes}</td>
+                <td className="px-3 py-2">
+                  <div className="flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onBack(row)}
+                      disabled={busy}
+                      className="rounded border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40 whitespace-nowrap"
+                      title="Not needed on the ticket — puts the units back on Truck Stock as IN STOCK"
+                    >
+                      Back to stock
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDelete(row)}
+                      disabled={busy}
+                      className="rounded p-1 text-rose-300 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-40"
+                      title="Remove this line (doesn't put it back on stock)"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 /** What StockMoveDialog hands back: how many, and the ticket # / reason (Used) or note (Missing). */
 type StockMove = { qty: number; ticketNo: string; reason: string };
 
@@ -1591,10 +1887,11 @@ type StockMove = { qty: number; ticketNo: string; reason: string };
  * then for Used a ticket # — or, with no ticket, a reason (required) — and for
  * Missing an optional note (where it was last seen …).
  */
-function StockMoveDialog({ kind, row, onCancel, onConfirm }: { kind: "used" | "missing"; row: TruckStockRow; onCancel: () => void; onConfirm: (move: StockMove) => void }) {
-  const [qty, setQty] = useState(row.quantity);
+function StockMoveDialog({ kind, row, onCancel, onConfirm }: { kind: "ticket" | "used" | "missing"; row: TruckStockRow; onCancel: () => void; onConfirm: (move: StockMove) => void }) {
+  const [qty, setQty] = useState(kind === "ticket" ? Math.min(1, row.quantity) : row.quantity);
   const [ticketNo, setTicketNo] = useState("");
   const [reason, setReason] = useState("");
+  if (kind === "ticket") return <TicketMoveForm row={row} qty={qty} setQty={setQty} ticketNo={ticketNo} setTicketNo={setTicketNo} note={reason} setNote={setReason} onCancel={onCancel} onConfirm={onConfirm} />;
   const used = kind === "used";
   const qtyOk = Number.isInteger(qty) && qty >= 1 && qty <= row.quantity;
   const reasonNeeded = used && !ticketNo.trim();
@@ -1624,7 +1921,7 @@ function StockMoveDialog({ kind, row, onCancel, onConfirm }: { kind: "used" | "m
               min={1}
               max={row.quantity}
               value={Number.isFinite(qty) ? qty : ""}
-              onChange={(e) => setQty(Math.trunc(Number(e.target.value)))}
+              onChange={(e) => setQty(e.target.value === "" ? NaN : Math.trunc(Number(e.target.value)))}
               className="w-28 rounded border border-white/15 bg-slate-900 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500"
               autoFocus
             />
@@ -1660,6 +1957,127 @@ function StockMoveDialog({ kind, row, onCancel, onConfirm }: { kind: "used" | "m
             </button>
             <button type="submit" disabled={!canSave} className={`rounded px-3 py-1.5 text-sm font-semibold text-white disabled:opacity-40 ${used ? "bg-red-700 hover:bg-red-600" : "bg-orange-600 hover:bg-orange-500"}`}>
               {used ? `Mark ${qtyOk ? qty : ""} Used` : `Mark ${qtyOk ? qty : ""} Missing`}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/** Status set to TICKET: the ticket # (required) and how many go on it; they come off the row onto the On Ticket tab. */
+function TicketMoveForm({
+  row, qty, setQty, ticketNo, setTicketNo, note, setNote, onCancel, onConfirm,
+}: {
+  row: TruckStockRow;
+  qty: number;
+  setQty: (n: number) => void;
+  ticketNo: string;
+  setTicketNo: (s: string) => void;
+  note: string;
+  setNote: (s: string) => void;
+  onCancel: () => void;
+  onConfirm: (move: StockMove) => void;
+}) {
+  const qtyOk = Number.isInteger(qty) && qty >= 1 && qty <= row.quantity;
+  // Looks the ticket up as they type (short pause): not in the app → can't save; no such part on it → warning.
+  const [lookup, setLookup] = useState<{ no: string; state: "checking" | "missing" | "noPart" | "ok" | "error" } | null>(null);
+  useEffect(() => {
+    const no = ticketNo.trim();
+    if (!no) {
+      setLookup(null);
+      return;
+    }
+    let alive = true;
+    setLookup({ no, state: "checking" });
+    const timer = setTimeout(() => {
+      checkTicketForOnTicket(no, row.partNo)
+        .then((c) => alive && setLookup({ no, state: !c.exists ? "missing" : c.hasPart ? "ok" : "noPart" }))
+        .catch(() => alive && setLookup({ no, state: "error" }));
+    }, 400);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [ticketNo, row.partNo]);
+  const ticketState = lookup && lookup.no === ticketNo.trim() ? lookup.state : null;
+  const canSave = qtyOk && ticketNo.trim().length > 0 && (ticketState === "ok" || ticketState === "noPart" || ticketState === "error");
+  const left = row.quantity - (qtyOk ? qty : 0);
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4" onClick={onCancel}>
+      <div className="w-full max-w-md rounded-xl border border-white/10 bg-slate-950 text-white shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <header className="rounded-t-xl border-b border-white/10 bg-white/5 px-5 py-3">
+          <h2 className="text-base font-semibold">Put on a ticket</h2>
+          <p className="text-xs text-slate-400">
+            <span className="font-mono">{row.partNo}</span> at {row.branch} — {row.quantity} on this row. They move to the On Ticket tab and come off stock. When the part is marked Used on that ticket, it moves to Used by itself.
+          </p>
+        </header>
+        <form
+          className="space-y-3 p-5 text-xs"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (canSave) onConfirm({ qty, ticketNo: ticketNo.trim(), reason: note.trim() });
+          }}
+        >
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300">Ticket # *</span>
+            <input
+              value={ticketNo}
+              onChange={(e) => setTicketNo(e.target.value)}
+              placeholder="e.g. 26000774644DF"
+              className={`rounded border bg-slate-900 px-2 py-1.5 font-mono text-white focus:outline-none focus:border-blue-500 ${!ticketNo.trim() ? "border-amber-500/60" : ticketState === "missing" ? "border-rose-500" : "border-white/15"}`}
+              autoFocus
+            />
+            {!ticketNo.trim() ? (
+              <span className="text-amber-300">Enter the ticket this part is for.</span>
+            ) : ticketState === "checking" || ticketState === null ? (
+              <span className="text-slate-500">Checking the ticket…</span>
+            ) : ticketState === "missing" ? (
+              <span className="inline-flex w-fit items-center rounded-full border border-rose-400/60 bg-rose-600 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-white">Ticket not found</span>
+            ) : ticketState === "noPart" ? (
+              <span className="text-amber-300">Ticket found, but its Part Transaction doesn't have {row.partNo.trim()}. It won't move to Used by itself and will be flagged.</span>
+            ) : ticketState === "error" ? (
+              <span className="text-amber-300">Couldn't check the ticket right now.</span>
+            ) : (
+              <span className="text-emerald-300">Ticket found, and it has this part.</span>
+            )}
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300">How many? *</span>
+            <input
+              type="number"
+              min={1}
+              max={row.quantity}
+              value={Number.isFinite(qty) ? qty : ""}
+              onChange={(e) => setQty(e.target.value === "" ? NaN : Math.trunc(Number(e.target.value)))}
+              className={`w-28 rounded border bg-slate-900 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500 ${qtyOk ? "border-white/15" : "border-rose-500"}`}
+            />
+            {Number.isFinite(qty) && qty > row.quantity ? (
+              <span className="inline-flex w-fit items-center rounded-full border border-rose-400/60 bg-rose-600 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-white" title={`This row has only ${row.quantity}`}>
+                Over stock — only {row.quantity} on this row
+              </span>
+            ) : !qtyOk ? (
+              <span className="text-rose-300">Enter 1 to {row.quantity}.</span>
+            ) : (
+              <span className="text-slate-500">{left} stay{left === 1 ? "s" : ""} on the row.</span>
+            )}
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300">Note</span>
+            <input
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Optional"
+              maxLength={300}
+              className="rounded border border-white/15 bg-slate-900 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500"
+            />
+          </label>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={onCancel} className="rounded border border-white/15 px-3 py-1.5 text-sm text-slate-300 hover:bg-white/10">
+              Cancel
+            </button>
+            <button type="submit" disabled={!canSave} className="rounded bg-indigo-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-40">
+              {`Put ${qtyOk ? qty : ""} on ticket`}
             </button>
           </div>
         </form>

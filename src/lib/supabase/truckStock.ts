@@ -679,3 +679,214 @@ export async function addPartToTruckStock(args: {
   }
   throw new Error("Truck Stock kept changing while adding the part. Try again.");
 }
+
+// ---------- On Ticket list (migration 0496) ----------
+
+/**
+ * Units taken off the truck for a ticket, not used yet. When that part turns
+ * Used on its ticket, a DB trigger moves the line to the Used list; Back to
+ * stock puts the units back on the row instead.
+ */
+export type TruckStockOnTicketRow = {
+  id: string;
+  truckStockId: string | null;
+  pullRequestId: string | null;
+  branch: string;
+  partNo: string;
+  ticketNo: string;
+  quantity: number;
+  takenDate: string;
+  tech: string;
+  description: string;
+  storageLocation: string;
+  notes: string;
+  takenByName: string;
+  createdAt: string;
+  /** Pulled on the ticket: that pull request's status (pending / approved / received). null = put on by setting the stock row to TICKET. */
+  requestStatus: string | null;
+  /** Flag: the ticket's Part Transaction doesn't list this part #, so it can't move to Used by itself. */
+  notOnTicketParts: boolean;
+};
+
+export type NewTruckStockOnTicket = Pick<TruckStockOnTicketRow, "truckStockId" | "branch" | "partNo" | "ticketNo" | "quantity" | "description" | "storageLocation" | "notes">;
+
+function onTicketFromDb(r: any): TruckStockOnTicketRow {
+  return {
+    id: r.id,
+    truckStockId: r.truck_stock_id ?? null,
+    pullRequestId: r.pull_request_id ?? null,
+    branch: r.branch ?? "",
+    partNo: r.part_no ?? "",
+    ticketNo: r.ticket_no ?? "",
+    quantity: Number(r.quantity ?? 0),
+    takenDate: r.taken_date ?? "",
+    tech: r.tech ?? "",
+    description: r.description ?? "",
+    storageLocation: r.storage_location ?? "",
+    notes: r.notes ?? "",
+    takenByName: r.taken_by_name ?? "",
+    createdAt: r.created_at ?? "",
+    requestStatus: null,
+    notOnTicketParts: false,
+  };
+}
+
+/** Same match as migration 0496's trigger: equal, or the stock part # is the ticket's followed by a space. */
+function ticketPartMatches(ticketPartNo: string | null, stockPartNo: string): boolean {
+  const theirs = (ticketPartNo ?? "").trim().toUpperCase();
+  const mine = stockPartNo.trim().toUpperCase();
+  return !!theirs && (theirs === mine || mine.startsWith(theirs + " "));
+}
+
+/** Flags lines whose ticket doesn't list the part in its Part Transaction (pulled lines always do). */
+async function withPartFlags(rows: TruckStockOnTicketRow[]): Promise<TruckStockOnTicketRow[]> {
+  const manual = rows.filter((r) => !r.pullRequestId);
+  const nos = [...new Set(manual.map((r) => r.ticketNo.trim()).filter(Boolean))];
+  if (nos.length === 0) return rows;
+  const idByNo = new Map<string, string>();
+  for (let i = 0; i < nos.length; i += 200) {
+    const { data, error } = await supabase.from("tickets").select("id, ticket_no").in("ticket_no", nos.slice(i, i + 200));
+    if (error) throw new Error(error.message);
+    for (const tk of data ?? []) idByNo.set(String(tk.ticket_no).trim().toUpperCase(), tk.id);
+  }
+  const ids = [...new Set(idByNo.values())];
+  const partsById = new Map<string, string[]>();
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await supabase.from("parts").select("ticket_id, part_no").in("ticket_id", ids.slice(i, i + 200));
+    if (error) throw new Error(error.message);
+    for (const p of data ?? []) {
+      if (!partsById.has(p.ticket_id)) partsById.set(p.ticket_id, []);
+      partsById.get(p.ticket_id)!.push(p.part_no ?? "");
+    }
+  }
+  return rows.map((r) => {
+    if (r.pullRequestId) return r;
+    const id = idByNo.get(r.ticketNo.trim().toUpperCase());
+    const listed = id ? (partsById.get(id) ?? []).some((p) => ticketPartMatches(p, r.partNo)) : false;
+    return listed ? r : { ...r, notOnTicketParts: true };
+  });
+}
+
+/** Fills requestStatus from truck_stock_pull_requests for lines that came from a pull. */
+async function withRequestStatus(rows: TruckStockOnTicketRow[]): Promise<TruckStockOnTicketRow[]> {
+  const ids = [...new Set(rows.map((r) => r.pullRequestId).filter((x): x is string => !!x))];
+  if (ids.length === 0) return rows;
+  const status = new Map<string, string>();
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await supabase.from("truck_stock_pull_requests").select("id, status").in("id", ids.slice(i, i + 200));
+    if (error) throw new Error(error.message);
+    for (const p of data ?? []) status.set(p.id, p.status ?? "");
+  }
+  return rows.map((r) => (r.pullRequestId ? { ...r, requestStatus: status.get(r.pullRequestId) ?? "" } : r));
+}
+
+/** True when migration 0496 (the On Ticket list) hasn't been run yet. */
+export function isOnTicketMigrationMissing(message: string): boolean {
+  return /truck_stock_on_ticket|schema cache|does not exist/i.test(message);
+}
+
+/** Every On Ticket line, newest first. Throws until migration 0496 is run. */
+export async function getTruckStockOnTicket(): Promise<TruckStockOnTicketRow[]> {
+  const all: TruckStockOnTicketRow[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from("truck_stock_on_ticket")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .range(from, from + 999);
+    if (error) throw new Error(error.message);
+    all.push(...(data ?? []).map(onTicketFromDb));
+    if ((data ?? []).length < 1000) return withPartFlags(await withRequestStatus(all)).catch(() => withRequestStatus(all));
+  }
+}
+
+/** The ticket by ticket # (its number as saved, and its technician), or null when it isn't a ticket in the app. */
+async function findTicketForOnTicket(ticketNo: string): Promise<{ ticketNo: string; tech: string } | null> {
+  const { data, error } = await supabase.from("tickets").select("ticket_no, technician").ilike("ticket_no", likeLiteral(ticketNo)).limit(1);
+  if (error) throw new Error(error.message);
+  const row = (data ?? [])[0] as { ticket_no?: string; technician?: string } | undefined;
+  return row ? { ticketNo: row.ticket_no ?? ticketNo, tech: row.technician?.trim() ?? "" } : null;
+}
+
+/**
+ * Before putting a part On Ticket: is the ticket in the app, and does its
+ * Part Transaction list this part #? (Same match as migration 0496's trigger:
+ * equal, or the stock part # is the ticket's followed by a space.) Only a
+ * listed part can move to Used by itself when it's marked Used there.
+ */
+export async function checkTicketForOnTicket(ticketNo: string, partNo: string): Promise<{ exists: boolean; hasPart: boolean }> {
+  const { data, error } = await supabase.from("tickets").select("id").ilike("ticket_no", likeLiteral(ticketNo)).limit(1);
+  if (error) throw new Error(error.message);
+  const id = ((data ?? [])[0] as { id?: string } | undefined)?.id;
+  if (!id) return { exists: false, hasPart: false };
+  const { data: parts, error: pErr } = await supabase.from("parts").select("part_no").eq("ticket_id", id);
+  if (pErr) throw new Error(pErr.message);
+  const hasPart = (parts ?? []).some((p: { part_no: string | null }) => ticketPartMatches(p.part_no, partNo));
+  return { exists: true, hasPart };
+}
+
+/** Put units on the On Ticket list (the caller takes them off the stock row). */
+export async function addTruckStockOnTicket(m: NewTruckStockOnTicket): Promise<TruckStockOnTicketRow> {
+  const ticket = await findTicketForOnTicket(m.ticketNo.trim());
+  if (!ticket) throw new Error(`ticket ${m.ticketNo.trim()} isn't in the app — check the number`);
+  const ticketNo = ticket.ticketNo;
+  const tech = ticket.tech;
+  const { data, error } = await supabase
+    .from("truck_stock_on_ticket")
+    .insert({
+      truck_stock_id: m.truckStockId && /^[0-9a-f-]{36}$/i.test(m.truckStockId) ? m.truckStockId : null,
+      branch: m.branch.trim(),
+      part_no: m.partNo.trim(),
+      ticket_no: ticketNo,
+      quantity: Math.max(1, Math.trunc(m.quantity)),
+      tech: tech || null,
+      description: m.description?.trim() || null,
+      storage_location: m.storageLocation?.trim() || null,
+      notes: m.notes?.trim() || null,
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return onTicketFromDb(data);
+}
+
+/**
+ * Not needed on the ticket: the units go back on the branch's row as IN STOCK
+ * (a row left at 0 under TICKET / USED / MISSING takes them back as IN STOCK;
+ * no row → added again), then the line is removed. A row with units under
+ * another status (SOLD, EBAY …) is left alone and nothing changes.
+ */
+export async function returnOnTicketToStock(line: TruckStockOnTicketRow): Promise<{ ok: true; quantity: number } | { ok: false; message: string }> {
+  const row = await truckStockRowFor(line.branch, line.partNo);
+  if (row && row.status !== "in_stock" && row.quantity > 0) {
+    return { ok: false, message: `${line.partNo} at ${line.branch} has ${row.quantity} under another status — change that row first.` };
+  }
+  let quantity = line.quantity;
+  if (row) {
+    quantity = row.quantity + line.quantity;
+    const patch: Record<string, unknown> = { quantity, status: "in_stock" };
+    if (!row.storageLocation.trim() && line.storageLocation.trim()) patch.storage_location = line.storageLocation.trim();
+    const { data, error } = await supabase.from("truck_stock").update(patch).eq("id", row.id).eq("quantity", row.quantity).select("id");
+    if (error) throw new Error(error.message);
+    if ((data ?? []).length === 0) return { ok: false, message: "That stock row changed just now. Try again." };
+  } else {
+    const res = await addPartToTruckStock({
+      branch: line.branch,
+      partNo: line.partNo,
+      qty: line.quantity,
+      description: line.description,
+      storageLocation: line.storageLocation,
+      notes: `Back from ticket ${line.ticketNo}`,
+    });
+    if (res.outcome === "blocked") return { ok: false, message: `${line.partNo} at ${line.branch} is under another status — change that row first.` };
+    quantity = res.quantity;
+  }
+  const { error } = await supabase.from("truck_stock_on_ticket").delete().eq("id", line.id);
+  if (error) throw new Error(`back on stock, but the On Ticket line couldn't be removed (${error.message})`);
+  return { ok: true, quantity };
+}
+
+export async function deleteTruckStockOnTicket(id: string): Promise<void> {
+  const { error } = await supabase.from("truck_stock_on_ticket").delete().eq("id", id);
+  if (error) throw new Error(error.message);
+}
