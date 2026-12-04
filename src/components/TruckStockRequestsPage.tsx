@@ -300,6 +300,11 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
     if (isCancelledStatus(partStatus.get(r.pull.partId))) return "Part cancelled on the ticket";
     return null;
   };
+  // A pull still waiting on approval whose part was already marked Used on the ticket.
+  const usedNote = (r: UnifiedRow): string | null => {
+    if (r.kind !== "pull" || !r.pull || r.bucket !== "pending") return null;
+    return /^used$/i.test((partStatus.get(r.pull.partId) ?? "").trim()) ? "Already marked Used on the ticket" : null;
+  };
 
   const handleApprove = async (row: UnifiedRow) => {
     setBusyId(row.id);
@@ -314,7 +319,8 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
         await updateTicketPart(req.partId, {
           ...part,
           partDist: `In-House (${req.branch})`,
-          status: "PO Made",
+          // Already marked Used on the ticket: keep it (approval only fills the PO).
+          status: /^used$/i.test((part.status ?? "").trim()) ? part.status : "PO Made",
           poNo: autoPo,
           poDate: part.poDate || today,
           note: part.note ? `${part.note}\n${noteAdd}` : noteAdd,
@@ -605,6 +611,9 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
                             <Link to="/ticket/$ticketNo" params={{ ticketNo: r.ticketNo }} target="_blank" className="text-blue-400 hover:text-blue-300 hover:underline font-mono">{r.ticketNo}</Link>
                             {cancelNote(r) && (
                               <span className="block mt-0.5 w-fit rounded-full border border-rose-400/50 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">{cancelNote(r)}</span>
+                            )}
+                            {usedNote(r) && (
+                              <span className="block mt-0.5 w-fit rounded-full border border-amber-400/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200" title="The part was used before this pull was approved. Approve it if it really came from this truck stock (the ticket keeps Used); reject it if it did not.">{usedNote(r)}</span>
                             )}
                           </>
                         ) : (

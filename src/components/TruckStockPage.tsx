@@ -1234,7 +1234,7 @@ ${noteAdd}` : noteAdd });
           ) : groupedOnTicket.length === 0 ? (
             <div className="rounded border border-white/10 bg-white/5 p-6 text-center text-sm text-slate-400">
               {onTicketRows.length === 0
-                ? "Nothing on a ticket. Set a stock row's Status to TICKET (it asks for the ticket # and how many), or pull a part from Truck Stock on the ticket."
+                ? "Nothing on a ticket. Set a stock row's Status to TICKET (it asks for the ticket # and how many), or pull a part from Truck Stock on the ticket (it shows here once the request is approved)."
                 : "No parts on tickets match the search."}
             </div>
           ) : (
