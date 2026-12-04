@@ -49,6 +49,8 @@ import {
   deleteTruckStockOnTicket,
   isOnTicketMigrationMissing,
   checkTicketForOnTicket,
+  pullRequestPartId,
+  incrementTruckStock,
   type TruckStockOnTicketRow,
   type TruckStockMissingRow,
   type TruckStockRow,
@@ -656,6 +658,42 @@ export function TruckStockPanel() {
 
   // On Ticket: not needed after all — the units go back on the row as IN STOCK.
   const handleBackToStock = async (line: TruckStockOnTicketRow) => {
+    // Pulled on the ticket: it follows its Truck Stock Request.
+    if (line.pullRequestId) {
+      if (line.requestStatus === "approved") {
+        alert(`This pull is already approved and on its way to the ticket's branch. Handle it in Truck Stock Requests (In Transit) or on ticket ${line.ticketNo}.`);
+        return;
+      }
+      if (line.requestStatus === "received") {
+        alert(`This part was already received at the ticket's branch. Handle it on ticket ${line.ticketNo} (set the part's status there).`);
+        return;
+      }
+      if (!confirm(`Not needed? This cancels the pending Truck Stock Request for ${line.quantity} × ${line.partNo}: it's rejected, the units go back to ${line.branch} stock, and the part on ticket ${line.ticketNo} goes back to Need PO.`)) return;
+      setBusy(true);
+      try {
+        const { rejectPendingTruckStockPullRequest, isCancelledStatus } = await import("@/lib/supabase/truckStockRequests");
+        const { getPartById, updateTicketPart } = await import("@/lib/supabase/tickets");
+        const reason = `Not needed — sent back from On Ticket by ${displayName || "someone"}`;
+        const changed = await rejectPendingTruckStockPullRequest(line.pullRequestId, null, reason);
+        if (!changed) throw new Error("someone already acted on this request — refresh to see where it stands");
+        await incrementTruckStock({ branch: line.branch, partNo: line.partNo, qty: line.quantity, createIfMissing: { storageLocation: line.storageLocation } });
+        const partId = await pullRequestPartId(line.pullRequestId);
+        const part = partId ? await getPartById(partId) : null;
+        if (partId && part && !isCancelledStatus(part.status)) {
+          const noteAdd = `Truck Stock pull cancelled: ${reason}.`;
+          await updateTicketPart(partId, { ...part, status: "Need PO", note: part.note ? `${part.note}
+${noteAdd}` : noteAdd });
+        }
+        const [stock, onTicket] = await Promise.all([getTruckStock(), getTruckStockOnTicket()]);
+        setRows(stock);
+        setOnTicketRows(onTicket);
+      } catch (err) {
+        alert(`Couldn't cancel the request: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     if (!confirm(`Put ${line.quantity} × ${line.partNo} back on ${line.branch} stock (IN STOCK)? It comes off ticket ${line.ticketNo}'s list.`)) return;
     setBusy(true);
     try {
@@ -675,6 +713,10 @@ export function TruckStockPanel() {
   };
 
   const handleDeleteOnTicket = async (line: TruckStockOnTicketRow) => {
+    if (line.pullRequestId && line.requestStatus !== "rejected" && line.requestStatus !== "") {
+      alert("This line follows its Truck Stock Request — it leaves On Ticket when the request is rejected, or moves to Used when the part is marked Used on the ticket. Use Back to stock to cancel a pending request.");
+      return;
+    }
     if (!confirm(`Remove this On Ticket line (${line.quantity} × ${line.partNo}, ticket ${line.ticketNo})?\n\nThis does NOT put them back on stock — use Back to stock for that.`)) return;
     setBusy(true);
     try {
@@ -1695,7 +1737,18 @@ function UsedBranchSection({
         </span>
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full text-xs text-white">
+        <table className="w-full min-w-[1100px] table-fixed text-xs text-white [overflow-wrap:anywhere]">
+          <colgroup>
+            <col className="w-[13%]" />
+            <col className="w-[13%]" />
+            <col className="w-[5%]" />
+            <col className="w-[9%]" />
+            <col className="w-[11%]" />
+            <col className="w-[9%]" />
+            <col className="w-[14%]" />
+            <col className="" />
+            <col className="w-12" />
+          </colgroup>
           <thead className="bg-slate-900/60 text-slate-300">
             <tr>
               <th className="px-3 py-2 text-left">Part No</th>
@@ -1784,7 +1837,19 @@ function OnTicketBranchSection({
         </span>
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full text-xs text-white">
+        <table className="w-full min-w-[1100px] table-fixed text-xs text-white [overflow-wrap:anywhere]">
+          <colgroup>
+            <col className="w-[13%]" />
+            <col className="w-[11%]" />
+            <col className="w-[5%]" />
+            <col className="w-[9%]" />
+            <col className="w-[9%]" />
+            <col className="w-[10%]" />
+            <col className="w-[8%]" />
+            <col className="w-[12%]" />
+            <col className="" />
+            <col className="w-36" />
+          </colgroup>
           <thead className="bg-slate-900/60 text-slate-300">
             <tr>
               <th className="px-3 py-2 text-left">Part No</th>

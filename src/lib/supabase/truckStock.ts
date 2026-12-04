@@ -890,3 +890,10 @@ export async function deleteTruckStockOnTicket(id: string): Promise<void> {
   const { error } = await supabase.from("truck_stock_on_ticket").delete().eq("id", id);
   if (error) throw new Error(error.message);
 }
+
+/** The ticket part line a Truck Stock pull request is for (parts.id), or null. */
+export async function pullRequestPartId(pullRequestId: string): Promise<string | null> {
+  const { data, error } = await supabase.from("truck_stock_pull_requests").select("part_id").eq("id", pullRequestId).maybeSingle();
+  if (error) throw new Error(error.message);
+  return (data as { part_id?: string } | null)?.part_id ?? null;
+}
