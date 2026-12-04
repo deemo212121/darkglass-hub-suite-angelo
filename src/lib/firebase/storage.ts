@@ -820,6 +820,17 @@ export async function uploadTerminationForm(companyId: string, employeeName: str
   return getDownloadURL(snapshot.ref);
 }
 
+/** HR → Sent Termination Forms → Upload Signed Paper: a termination notice signed on paper (scanned PDF or photo), kept as-is. */
+export async function uploadTerminationPaper(companyId: string, employeeName: string, file: File): Promise<string> {
+  if (!isFirebaseReady() || !storage) {
+    throw new Error("Firebase Storage not configured");
+  }
+  const ext = (file.name.match(/\.([a-z0-9]{2,5})$/i)?.[1] || "pdf").toLowerCase();
+  const objectRef = ref(storage, `companies/${companyId}/termination-forms/${Date.now()}-${sanitizeFileName(employeeName || "termination-paper")}-paper.${ext}`);
+  const snapshot = await uploadBytes(objectRef, file, { contentType: file.type || "application/pdf" });
+  return getDownloadURL(snapshot.ref);
+}
+
 export async function uploadW8benForm(companyId: string, employeeName: string, pdfBlob: Blob): Promise<string> {
   if (!isFirebaseReady() || !storage) {
     throw new Error("Firebase Storage not configured");

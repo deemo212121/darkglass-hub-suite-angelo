@@ -96,7 +96,7 @@ import {
   type OnboardingDocumentColumn,
   type OnboardingGroupKey,
 } from "@/lib/supabase/onboardingDocumentColumns";
-import { uploadCoeCertificate, uploadWarningForm, uploadPromotionForm, uploadActionPlanForm, uploadTerminationForm, uploadW8benForm, uploadW4Form, uploadW4RForm, uploadI9Form, uploadWageAckForm, uploadCarIqAgreementForm, uploadVehicleAgreementForm, uploadEmployeeConfidentialityForm, uploadMealRestBreakForm, uploadPtoAckForm, uploadPartsResponsibilityForm, uploadMileageFuelForm, uploadLocationConsentForm, uploadDamageForm, uploadContractorDataForm, uploadDirectDepositForm, uploadSubstanceScreeningForm, uploadFlashTechnicianTravelForm, uploadContractorAddendumForm, uploadMasterW2AgreementForm, uploadMasterW2OfficeAgreementForm, uploadMasterPhContractorAgreementForm, uploadMasterW2ExecutiveAgreementForm, uploadConfidentialityNonCompeteAgreementForm, uploadPhAntiCloningAgreementForm, uploadVehicleUseAgreementForm, uploadNdaForm, uploadSsnCardForm, uploadDriversLicenseForm, uploadValidIdForm, uploadSignableDocumentSignature, uploadSignableDocumentAttachment, refreshStorageAuthToken } from "@/lib/firebase/storage";
+import { uploadCoeCertificate, uploadWarningForm, uploadPromotionForm, uploadActionPlanForm, uploadTerminationForm, uploadTerminationPaper, uploadW8benForm, uploadW4Form, uploadW4RForm, uploadI9Form, uploadWageAckForm, uploadCarIqAgreementForm, uploadVehicleAgreementForm, uploadEmployeeConfidentialityForm, uploadMealRestBreakForm, uploadPtoAckForm, uploadPartsResponsibilityForm, uploadMileageFuelForm, uploadLocationConsentForm, uploadDamageForm, uploadContractorDataForm, uploadDirectDepositForm, uploadSubstanceScreeningForm, uploadFlashTechnicianTravelForm, uploadContractorAddendumForm, uploadMasterW2AgreementForm, uploadMasterW2OfficeAgreementForm, uploadMasterPhContractorAgreementForm, uploadMasterW2ExecutiveAgreementForm, uploadConfidentialityNonCompeteAgreementForm, uploadPhAntiCloningAgreementForm, uploadVehicleUseAgreementForm, uploadNdaForm, uploadSsnCardForm, uploadDriversLicenseForm, uploadValidIdForm, uploadSignableDocumentSignature, uploadSignableDocumentAttachment, refreshStorageAuthToken } from "@/lib/firebase/storage";
 import { regenerateSimpleSignableDocumentPdf, regenerateMasterAgreementPdf } from "@/lib/regenerateSignableDocumentPdf";
 import { captureHtmlToPdfBlob, captureHtmlPagesToPdfBlob, resolveSignaturesForCapture, loadAssetDataUrl as loadImageDataUrl, fileToDataUrl } from "@/lib/pdfCapture";
 import { compressImage } from "@/lib/imageCompression";
@@ -706,6 +706,8 @@ function writeCachedCandidates(candidates: Candidate[]): void {
  * matchesMasterListTab, which are department-only.
  */
 const MASTER_LIST_TRAINEE_TAB = "__trainee__";
+/** Everyone not Active (inactive, terminated, resigned, cancelled, withdrawn), across all departments. */
+const MASTER_LIST_DEACTIVATED_TAB = "__deactivated__";
 
 /** Current Technicians' own Tier Level dropdown options — writes
  *  profiles.tier_level. Same list Flash Tech's own Tier Level field uses
@@ -15986,6 +15988,53 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   const [terminationActionBusyId, setTerminationActionBusyId] = useState<string | null>(null);
   const [terminationActionError, setTerminationActionError] = useState<string | null>(null);
 
+  // ── Upload Signed Paper: a termination notice signed on paper, added to this list as a confirmed record. ──
+  const [paperOpen, setPaperOpen] = useState(false);
+  const [paperName, setPaperName] = useState("");
+  const [paperDate, setPaperDate] = useState(todayStr);
+  const [paperReason, setPaperReason] = useState("");
+  const [paperFile, setPaperFile] = useState<File | null>(null);
+  const [paperBusy, setPaperBusy] = useState(false);
+  const [paperError, setPaperError] = useState<string | null>(null);
+  const paperEmployee = employees.find((e) => e.name.trim().toLowerCase() === paperName.trim().toLowerCase()) ?? null;
+  const openPaperUpload = () => { setPaperOpen(true); setPaperName(""); setPaperDate(todayStr); setPaperReason(""); setPaperFile(null); setPaperError(null); };
+  const isPaperUpload = (doc: SignableDocument) => !!(doc.formData as any)?.manualUpload;
+  /** Document-only like the rest of this list: never changes the employee's Status. */
+  const handleUploadTerminationPaper = async () => {
+    if (!paperEmployee) { setPaperError("Pick the employee from the list."); return; }
+    if (!paperFile) { setPaperError("Choose the signed paper (PDF or photo)."); return; }
+    if (!paperDate) { setPaperError("Enter the effective date."); return; }
+    setPaperBusy(true);
+    setPaperError(null);
+    try {
+      const url = await uploadTerminationPaper(companyId ?? "", paperEmployee.name, paperFile);
+      const doc = await createSignableDocument({
+        documentType: "termination_form",
+        formData: {
+          employeeId: paperEmployee.id,
+          employeeName: paperEmployee.name,
+          effectiveDate: paperDate,
+          reason: paperReason.trim(),
+          recipientSlot: "hr_staff",
+          recipientName: paperEmployee.name,
+          manualUpload: true,
+          fileName: paperFile.name,
+        },
+        recipientId: paperEmployee.id,
+        recipientSlot: "hr_staff",
+        pdfUrl: url,
+      });
+      await confirmSignableDocument(doc.id, null);
+      await loadSentTerminationForms();
+      void logActivity({ action: "termination_paper_uploaded", targetType: "employee", targetId: paperEmployee.id, targetLabel: paperEmployee.name, details: { file: paperFile.name, effectiveDate: paperDate } });
+      setPaperOpen(false);
+    } catch (err) {
+      setPaperError(err instanceof Error ? err.message : "Couldn't upload the signed paper.");
+    } finally {
+      setPaperBusy(false);
+    }
+  };
+
   /** Document-only (per design — see this section's header comment): confirming just finalizes the record, it never writes back to the employee's Status/Termination Date. agentNoteId is always null here — this form has nothing to do with the warnings system. */
   const handleConfirmTerminationForm = async (doc: SignableDocument) => {
     if (!window.confirm("Confirm this termination notice? This finalizes it as the official signed record.")) return;
@@ -18643,6 +18692,8 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     let result = employees;
     if (masterListDept === MASTER_LIST_TRAINEE_TAB) {
       result = result.filter((e) => e.employmentType === "trainee");
+    } else if (masterListDept === MASTER_LIST_DEACTIVATED_TAB) {
+      result = result.filter((e) => e.status !== "active");
     } else if (masterListDept !== "__all__") {
       result = result.filter((e) => matchesMasterListTab(e, masterListDept));
     }
@@ -18754,7 +18805,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     ];
     const ordered = [...masterListFiltered.filter((e) => e.status === "active"), ...masterListFiltered.filter((e) => e.status !== "active")];
     const rows = ordered.map((e) => cols.map((c) => c.get(e)));
-    const tabName = masterListDept === "__all__" ? "All" : masterListDept === MASTER_LIST_TRAINEE_TAB ? "Trainee" : masterListDept;
+    const tabName = masterListDept === "__all__" ? "All" : masterListDept === MASTER_LIST_TRAINEE_TAB ? "Trainee" : masterListDept === MASTER_LIST_DEACTIVATED_TAB ? "Deactivated" : masterListDept;
     const base = `Master List - ${tabName}`.replace(/[\\/:*?"<>|]/g, "-");
     if (format === "csv") {
       exportToCSV(base, cols.map((c) => c.header), rows);
@@ -21671,21 +21722,26 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
 
         {/* Department sub-tabs — generated from whatever department values are actually on file (falling back to a Leaders-roster or role match before landing in Unassigned — see resolveMasterListDepartment). */}
         <div className="px-4 pt-3 border-b border-white/10 flex gap-1 overflow-x-auto">
+          {/* Tab counts are ACTIVE people only; the not-active ones (inactive, terminated, resigned…) are in each tab's Not Active section and in the tooltip. */}
           <button
             onClick={() => setMasterListDept("__all__")}
+            title={`${employees.filter((e) => e.status === "active").length} active · ${employees.filter((e) => e.status !== "active").length} not active`}
             className={`px-3 py-1.5 text-xs font-semibold rounded-t-md border-b-2 whitespace-nowrap transition ${
               masterListDept === "__all__"
                 ? "border-blue-500 text-blue-300 bg-white/5"
                 : "border-transparent text-muted-foreground hover:text-foreground"
             }`}
           >
-            All ({employees.length})
+            All ({employees.filter((e) => e.status === "active").length})
           </button>
           {masterListDepartments.map((dept) => {
-            const count = employees.filter((e) => matchesMasterListTab(e, dept)).length;
+            const inTab = employees.filter((e) => matchesMasterListTab(e, dept));
+            const count = inTab.filter((e) => e.status === "active").length;
+            const off = inTab.length - count;
             return (
               <button
                 key={dept}
+                title={`${count} active · ${off} not active`}
                 onClick={() => setMasterListDept(dept)}
                 className={`px-3 py-1.5 text-xs font-semibold rounded-t-md border-b-2 whitespace-nowrap transition ${
                   masterListDept === dept
@@ -21698,6 +21754,17 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
             );
           })}
           <button
+            onClick={() => setMasterListDept(MASTER_LIST_DEACTIVATED_TAB)}
+            title="Everyone not Active — inactive, terminated, resigned, cancelled or withdrawn — from every department"
+            className={`px-3 py-1.5 text-xs font-semibold rounded-t-md border-b-2 whitespace-nowrap transition ${
+              masterListDept === MASTER_LIST_DEACTIVATED_TAB
+                ? "border-red-500 text-red-300 bg-white/5"
+                : "border-transparent text-red-300/70 hover:text-red-200"
+            }`}
+          >
+            Deactivated ({employees.filter((e) => e.status !== "active").length})
+          </button>
+          <button
             onClick={() => setMasterListDept(MASTER_LIST_TRAINEE_TAB)}
             title="Everyone currently marked Trainee, regardless of department"
             className={`px-3 py-1.5 text-xs font-semibold rounded-t-md border-b-2 whitespace-nowrap transition ${
@@ -21706,12 +21773,14 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                 : "border-transparent text-muted-foreground hover:text-foreground"
             }`}
           >
-            Trainee ({employees.filter((e) => e.employmentType === "trainee").length})
+            Trainee ({employees.filter((e) => e.employmentType === "trainee" && e.status === "active").length})
           </button>
         </div>
 
         <div className="px-4 py-2 border-b border-white/10 bg-white/5 text-xs text-muted-foreground">
-          {masterListFiltered.length} of {employees.length} employees
+          {masterListFiltered.filter((e) => e.status === "active").length} active shown
+          {masterListFiltered.some((e) => e.status !== "active") && <> · {masterListFiltered.filter((e) => e.status !== "active").length} not active (listed at the bottom)</>}
+          {" "}· {employees.filter((e) => e.status === "active").length} active in total
         </div>
 
         {(() => {
@@ -26021,6 +26090,15 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
             <h2 className="font-semibold text-sm">Sent Termination Forms</h2>
             <p className="text-[10px] text-muted-foreground mt-0.5">Track signature status. Confirming finalizes the record as signed; cancelling voids it. Document-only — nothing here changes the employee's Status automatically.</p>
           </div>
+          <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={openPaperUpload}
+            className="btn text-[10px] px-2 py-1 whitespace-nowrap bg-blue-600 hover:bg-blue-700 text-white"
+            title="Add a termination notice that was signed on paper (scanned PDF or photo)"
+          >
+            Upload Signed Paper
+          </button>
           {/* ONE-TIME repair for PDFs signed before the multi-signer capture fix — remove once confirmed clean. Sweeps warning/promotion/action-plan/termination forms company-wide, not just this table. */}
           <button
             type="button"
@@ -26031,7 +26109,45 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
           >
             {repairingSignatures ? "Repairing…" : "Repair Missing Signatures"}
           </button>
+          </div>
         </div>
+        {paperOpen && (
+          <div className="mx-4 mt-3 rounded-md border border-blue-500/30 bg-blue-500/5 px-3 py-3 text-xs">
+            <div className="mb-2 flex items-center justify-between">
+              <p className="font-semibold text-sm">Upload a signed termination paper</p>
+              <button type="button" onClick={() => setPaperOpen(false)} disabled={paperBusy} className="text-muted-foreground hover:text-foreground">✕</button>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-[minmax(0,1.4fr)_10rem_minmax(0,1.4fr)]">
+              <label className="space-y-1">
+                <span className="text-muted-foreground">Employee *</span>
+                <input list="termination-paper-employees" value={paperName} onChange={(e) => setPaperName(e.target.value)} placeholder="Start typing a name…" className={`glass-input w-full text-sm py-1.5 ${paperName && !paperEmployee ? "border-amber-500" : ""}`} />
+                <datalist id="termination-paper-employees">
+                  {[...employees].sort((a, b) => a.name.localeCompare(b.name)).map((e) => <option key={e.id} value={e.name} />)}
+                </datalist>
+              </label>
+              <label className="space-y-1">
+                <span className="text-muted-foreground">Effective date *</span>
+                <input type="date" value={paperDate} onChange={(e) => setPaperDate(e.target.value)} className="glass-input w-full text-sm py-1.5" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-muted-foreground">Reason (optional)</span>
+                <input value={paperReason} onChange={(e) => setPaperReason(e.target.value)} placeholder="e.g. Resigned, No call no show…" className="glass-input w-full text-sm py-1.5" />
+              </label>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <label className={`btn text-xs px-3 py-1.5 cursor-pointer ${paperBusy ? "pointer-events-none opacity-50" : ""}`}>
+                {paperFile ? "Choose another file" : "Choose the signed paper *"}
+                <input type="file" accept=".pdf,image/*" className="hidden" onChange={(e) => { setPaperFile(e.target.files?.[0] ?? null); e.target.value = ""; }} />
+              </label>
+              <span className="text-muted-foreground">{paperFile ? paperFile.name : "PDF or photo (JPG, PNG)"}</span>
+              <button type="button" disabled={paperBusy} onClick={() => void handleUploadTerminationPaper()} className="btn btn-primary ml-auto text-xs px-3 py-1.5 disabled:opacity-50">
+                {paperBusy ? "Uploading…" : "Upload & add to list"}
+              </button>
+            </div>
+            {paperError && <p className="mt-2 text-red-300">{paperError}</p>}
+            <p className="mt-2 text-[10px] text-muted-foreground">Added as Confirmed with the paper attached. Document-only — it doesn't change the employee's Status.</p>
+          </div>
+        )}
         {repairResult && (
           <div className="mx-4 mt-3 text-xs bg-slate-800/60 border border-white/10 rounded-md px-3 py-2.5">
             <div className="flex items-center justify-between gap-3">
@@ -26114,18 +26230,25 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                     <tr key={doc.id} className="border-b border-white/5 hover:bg-white/5">
                       <td className="px-4 py-3 font-medium">
                         {canViewPaper(doc) ? (
-                          <button type="button" onClick={() => handleViewTerminationForm(doc)} className="text-blue-300 hover:text-blue-200 hover:underline text-left">
+                          <button type="button" onClick={() => (isPaperUpload(doc) && doc.pdfUrl ? window.open(doc.pdfUrl, "_blank", "noopener") : handleViewTerminationForm(doc))} className="text-blue-300 hover:text-blue-200 hover:underline text-left">
                             {data.employeeName}
                           </button>
                         ) : (
                           <span>{data.employeeName}</span>
                         )}
+                        {isPaperUpload(doc) && <span className="ml-1.5 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-blue-300" title={(doc.formData as any).fileName ?? ""}>Uploaded paper</span>}
                       </td>
                       <td className="px-4 py-3 text-muted-foreground">{doc.createdByName ?? "—"}</td>
                       <td className="px-4 py-3 text-muted-foreground">
-                        {recipient?.name ?? doc.recipientName ?? "—"} <span className="text-[10px] uppercase">({doc.recipientSlot.replace("_", " ")}{!doc.recipientId ? " · external" : ""})</span>
+                        {isPaperUpload(doc) ? <span className="text-xs">— <span className="text-[10px] uppercase">(signed on paper)</span></span> : <>{recipient?.name ?? doc.recipientName ?? "—"} <span className="text-[10px] uppercase">({doc.recipientSlot.replace("_", " ")}{!doc.recipientId ? " · external" : ""})</span></>}
                       </td>
-                      <td className="px-4 py-3"><SignersChecklist doc={doc} recipientDisplayName={recipient?.name} /></td>
+                      <td className="px-4 py-3">
+                        {isPaperUpload(doc) ? (
+                          <span className="text-xs text-muted-foreground">Effective {data.effectiveDate || "—"}{data.reason ? ` · ${data.reason}` : ""}</span>
+                        ) : (
+                          <SignersChecklist doc={doc} recipientDisplayName={recipient?.name} />
+                        )}
+                      </td>
                       <td className="px-4 py-3">
                         <span className={`px-2 py-1 rounded text-xs font-semibold ${
                           doc.status === "confirmed" ? "bg-green-500/20 text-green-300"
@@ -26198,7 +26321,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                           {canViewPaper(doc) && (
                           <button
                             type="button"
-                            onClick={() => handleViewTerminationForm(doc)}
+                            onClick={() => (isPaperUpload(doc) && doc.pdfUrl ? window.open(doc.pdfUrl, "_blank", "noopener") : handleViewTerminationForm(doc))}
                             className="btn text-[10px] px-2 py-1"
                           >
                             View

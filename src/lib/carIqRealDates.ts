@@ -6,7 +6,7 @@
  * invoice), same amount, and its posted date = the invoice date (± a day or
  * two when the posted date wasn't kept) — each purchase used once. Pure.
  */
-import { nameMatches } from "./carIqBranch";
+import { nameMatches, stationPlace } from "./carIqBranch";
 
 export interface RealPurchase {
   /** "YYYY-MM-DD" — the day they actually fueled. */
@@ -26,6 +26,25 @@ export interface InvoiceLineToMatch {
   date: string;
   driver: string;
   amount: number;
+  /** The invoice's station, "Shell – COLUMBUS, GA" — tells apart two same-amount purchases by the same driver. */
+  location?: string;
+}
+
+const letters = (s: string) => s.toLowerCase().replace(/[^a-z]/g, "");
+/** "1890 Kingsley Ave, Orange Park, FL 32073" → { city: "Orange Park", state: "FL" }. */
+export function placeOfAddress(address: string): { city: string; state: string } {
+  const parts = address.split(",").map((x) => x.trim()).filter(Boolean);
+  if (parts.length < 2) return { city: "", state: "" };
+  const st = /^([A-Za-z]{2})/.exec(parts[parts.length - 1]);
+  return { city: parts[parts.length - 2], state: st ? st[1].toUpperCase() : "" };
+}
+/** Same city and state? Unknown on either side → no opinion (null). */
+function samePlace(location: string | undefined, address: string): boolean | null {
+  if (!location || !address) return null;
+  const a = stationPlace(location);
+  const b = placeOfAddress(address);
+  if (!a.city || !b.city) return null;
+  return letters(a.city) === letters(b.city) && (!a.state || !b.state || a.state === b.state);
 }
 
 export interface RealDateMatch {
@@ -56,6 +75,8 @@ export function matchRealDates(lines: InvoiceLineToMatch[], purchases: RealPurch
       } else {
         score = 5 + Math.abs(gap - 1); // no posted date kept: a day later is the usual case
       }
+      // Same station city/state wins over a different one (two $60 fill-ups by the same driver).
+      if (samePlace(l.location, p.address) === false) score += 3;
       pairs.push({ li, pi, score });
     });
   });

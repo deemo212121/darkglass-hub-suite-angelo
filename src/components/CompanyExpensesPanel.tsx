@@ -1480,7 +1480,7 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
       .catch((err) => { if (on) { setRealError(err instanceof Error ? err.message : String(err)); setReal([]); } });
     return () => { on = false; };
   }, [inv]);
-  const realMatch = useMemo(() => (inv && real ? matchRealDates(inv.lines.map((l) => ({ date: l.date, driver: l.driver, amount: l.amount })), real) : []), [inv, real]);
+  const realMatch = useMemo(() => (inv && real ? matchRealDates(inv.lines.map((l) => ({ date: l.date, driver: l.driver, amount: l.amount, location: l.location })), real) : []), [inv, real]);
   const matchedN = realMatch.filter((m) => m.purchase).length;
   const delayedN = realMatch.filter((m) => m.purchase && m.delay > 0).length;
   /** Required: the transactions Excel for these dates must be imported in Overall Expenses first. */

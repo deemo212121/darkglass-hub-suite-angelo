@@ -143,8 +143,15 @@ const COMPARE_BAR_FILLS = ["#3b82f6", "#f59e0b", "#10b981", "#ec4899", "#8b5cf6"
  *  `absolute` dropdown regardless of z-index. Rendering into <body>
  *  sidesteps that entirely. */
 function MultiSelect({
-  label, options, selected, onChange,
-}: { label: string; options: string[]; selected: string[]; onChange: (v: string[]) => void }) {
+  label, options, selected, onChange, allLabel = "All", presets = [], wide = false,
+}: {
+  label: string; options: string[]; selected: string[]; onChange: (v: string[]) => void;
+  /** Shown when nothing is picked. */
+  allLabel?: string;
+  /** One-click groups above the list (e.g. a Senior Branch Manager's branches). */
+  presets?: { label: string; values: string[] }[];
+  wide?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -179,8 +186,11 @@ function MultiSelect({
   const toggleAll = () => onChange(allSelected ? [] : [...options]);
   const toggle = (v: string) => onChange(selected.includes(v) ? selected.filter((x) => x !== v) : [...selected, v]);
 
+  const preset = presets.find((p) => p.values.length === selected.length && p.values.every((v) => selected.includes(v)));
   const display = selected.length === 0
-    ? "All"
+    ? allLabel
+    : preset
+    ? preset.label
     : selected.length === options.length
     ? "All selected"
     : selected.slice(0, 2).join(", ") + (selected.length > 2 ? `, +${selected.length - 2} more` : "");
@@ -194,7 +204,7 @@ function MultiSelect({
         aria-expanded={open}
         aria-haspopup="listbox"
         onClick={() => (open ? setOpen(false) : openMenu())}
-        className="glass-input text-xs py-1.5 px-3 rounded-md flex items-center gap-2 min-w-[140px] justify-between"
+        className={`glass-input text-xs py-1.5 px-3 rounded-md flex items-center gap-2 justify-between ${wide ? "w-full sm:w-72" : "min-w-[140px]"}`}
       >
         <span className="truncate">{display}</span>
         <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-180" : ""}`} />
@@ -205,9 +215,28 @@ function MultiSelect({
           role="listbox"
           aria-label={label}
           aria-multiselectable="true"
-          className="fixed z-[9999] w-56 max-h-64 overflow-y-auto rounded-md border border-white/15 shadow-2xl"
+          className={`fixed z-[9999] ${wide ? "w-72" : "w-56"} max-h-80 overflow-y-auto rounded-md border border-white/15 shadow-2xl`}
           style={{ top: pos.top, left: pos.left, background: "rgb(22,28,52)", border: "1px solid rgba(255,255,255,0.15)" }}
         >
+          {presets.length > 0 && (
+            <div className="border-b border-white/10 px-2 py-1.5">
+              <div className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Senior Branch Manager</div>
+              {presets.map((p) => {
+                const on = preset?.label === p.label;
+                return (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => onChange(on ? [] : [...p.values])}
+                    title={p.values.join(", ")}
+                    className={`block w-full truncate rounded px-2 py-1 text-left text-xs ${on ? "bg-blue-600/40 text-white" : "hover:bg-white/5"}`}
+                  >
+                    {p.label} <span className="text-muted-foreground">· {p.values.length} branches</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <label className="flex items-center gap-2 px-3 py-2 hover:bg-white/5 cursor-pointer border-b border-white/10 text-xs font-medium">
             <input type="checkbox" checked={allSelected} onChange={toggleAll} className="accent-blue-500" />
             [ Select All ]
@@ -957,14 +986,36 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
     for (let d = periodStart; d <= periodEnd; d = addDaysISO(d, 1)) dates.push(d);
 
     const byDate = new Map<string, Map<string, number>>();
-    for (const t of dailyTickets) {
-      if (t.date < periodStart || t.date > periodEnd) continue;
-      const info = techDimensionByName.get(t.technician.trim().toLowerCase());
-      const groupValue = info?.[compareDimension];
+    const add = (date: string, groupValue: string, n: number) => {
+      if (!byDate.has(date)) byDate.set(date, new Map());
+      const m = byDate.get(date)!;
+      m.set(groupValue, (m.get(groupValue) ?? 0) + n);
+    };
+    // Same rule as the table: a day's correction (Minor + Major − Redo, else its Total) replaces the
+    // live count; from BLANK_LIVE_TIME_FROM on only corrections count (live tickets aren't even loaded then).
+    const corrected = new Set<string>(); // "name|date" that has a correction
+    for (const [profileId, days] of dailyOverrides) {
+      const u = users.find((x) => x.id === profileId);
+      if (!u) continue;
+      const nameKey = (u.display_name || u.email).trim().toLowerCase();
+      const groupValue = techDimensionByName.get(nameKey)?.[compareDimension];
       if (!groupValue || !selectedSet.has(groupValue)) continue;
-      if (!byDate.has(t.date)) byDate.set(t.date, new Map());
-      const m = byDate.get(t.date)!;
-      m.set(groupValue, (m.get(groupValue) ?? 0) + 1);
+      for (const [date, o] of days) {
+        if (date < periodStart || date > periodEnd) continue;
+        const hasSplit = o.minorTicket != null || o.majorTicket != null;
+        const n = hasSplit ? (o.minorTicket ?? 0) + (o.majorTicket ?? 0) - (o.redoCount ?? 0) : o.totalTickets;
+        if (n == null) continue;
+        corrected.add(`${nameKey}|${date}`);
+        add(date, groupValue, n);
+      }
+    }
+    for (const t of dailyTickets) {
+      if (t.date < periodStart || t.date > periodEnd || t.date >= BLANK_LIVE_TIME_FROM) continue;
+      const nameKey = t.technician.trim().toLowerCase();
+      if (corrected.has(`${nameKey}|${t.date}`)) continue;
+      const groupValue = techDimensionByName.get(nameKey)?.[compareDimension];
+      if (!groupValue || !selectedSet.has(groupValue)) continue;
+      add(t.date, groupValue, 1);
     }
 
     return dates.map((date) => {
@@ -973,7 +1024,7 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
       for (const g of selected) entry[g] = m?.get(g) ?? 0;
       return entry;
     });
-  }, [compareDimension, locationFilter, managerFilter, tierFilter, dailyTickets, techDimensionByName, periodStart, periodEnd]);
+  }, [compareDimension, locationFilter, managerFilter, tierFilter, dailyTickets, dailyOverrides, users, techDimensionByName, periodStart, periodEnd]);
 
   // The actual tickets behind a clicked Total Tickets count — same
   // name-matched population as ticketsByName in load(), just listed
@@ -1136,6 +1187,16 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
     return null;
   }, [chartScope, sbmOptions]);
   const inChartScope = (r: TechPerfRow) => !scopeBranches || scopeBranches.has(r.location);
+  // The chart's picker and the Location filter are one choice: picking a branch / SBM in the chart sets
+  // Location to its branches, and Location sets the chart (one branch → that branch; an SBM's exact
+  // branches → that SBM; none or any other mix → combined, which already covers just the picked locations).
+  useEffect(() => {
+    const sel = [...locationFilter].sort();
+    if (sel.length === 0) { setChartScope("all"); return; }
+    if (sel.length === 1) { setChartScope(`branch:${sel[0]}`); return; }
+    const sbm = sbmOptions.find((s) => s.branches.length === sel.length && [...s.branches].sort().every((b, i) => b === sel[i]));
+    setChartScope(sbm ? `sbm:${sbm.id}` : "all");
+  }, [locationFilter, sbmOptions]);
 
   const top10Chart = useMemo(
     () => filteredRows
@@ -1943,26 +2004,15 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
                     </button>
                   ))}
                 </div>
-                <select
-                  value={chartScope}
-                  onChange={(e) => setChartScope(e.target.value)}
-                  className="glass-input text-xs py-1.5 px-3 rounded-md w-full sm:w-auto max-w-full"
-                  title="Which technicians the chart below covers"
-                >
-                  <option value="all">All branches (combined)</option>
-                  {sbmOptions.length > 0 && (
-                    <optgroup label="Senior Branch Manager">
-                      {sbmOptions.map((s) => (
-                        <option key={s.id} value={`sbm:${s.id}`}>{s.name} ({s.branches.join(", ")})</option>
-                      ))}
-                    </optgroup>
-                  )}
-                  <optgroup label="Branch">
-                    {branchOptions.map((b) => (
-                      <option key={b} value={`branch:${b}`}>{b}</option>
-                    ))}
-                  </optgroup>
-                </select>
+                <MultiSelect
+                  label="Branches"
+                  wide
+                  allLabel="All branches (combined)"
+                  options={locationOptions}
+                  selected={locationFilter}
+                  onChange={setLocationFilter}
+                  presets={sbmOptions.map((s) => ({ label: s.name, values: s.branches.filter((br) => locationOptions.includes(br)) })).filter((p) => p.values.length > 0)}
+                />
               </div>
               <div>
                 {chartView === "trend" && (
