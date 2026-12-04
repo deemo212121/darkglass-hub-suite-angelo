@@ -2224,7 +2224,7 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-semibold text-muted-foreground uppercase tracking-wide text-[10px] mr-1">Listed on eBay</span>
                       {listed.length === 0 ? (
-                        <span className="text-amber-300">No Listed listing for {orderDraft.partNo.trim()} — a Shipped order won't change Part Inventory.</span>
+                        <span className="text-amber-300">No Listed listing for {orderDraft.partNo.trim()} — a Shipped order (dated 12/04/2026 on) comes straight off Part Inventory at its branch and shows on Truck Stock → Sold. Don't also mark it SOLD there.</span>
                       ) : (
                         listed.map((c) => {
                           const ebayBranch = ebayBranchFor(c.branch) ?? c.branch;

@@ -38,7 +38,7 @@ import { CheckCircle, XCircle, Clock, Package, Truck, PackageCheck } from "lucid
 import { useAuth } from "@/lib/auth";
 import { getMyFullProfile } from "@/lib/supabase/users";
 import { getPartById, updateTicketPart, logTicketAuditEntry } from "@/lib/supabase/tickets";
-import { getTruckStock, incrementTruckStock, bulkUpsertTruckStockUsed, type TruckStockRow } from "@/lib/supabase/truckStock";
+import { getTruckStock, getTruckStockUsed, incrementTruckStock, bulkUpsertTruckStockUsed, type TruckStockRow } from "@/lib/supabase/truckStock";
 import {
   notifyRequesterOfPullDecision,
   notifyRequesterOfPullReceived,
@@ -147,8 +147,12 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
   const [myProfileId, setMyProfileId] = useState<string | null>(null);
   const [myAssignedBranch, setMyAssignedBranch] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<Bucket>("pending");
+  // Ticket Pulls (Truck Stock button on a ticket) or Branch Transfers (Request Transfer, branch to branch).
+  const [kindTab, setKindTab] = useState<"pull" | "transfer">("pull");
   const [rowsAll, setRowsAll] = useState<UnifiedRow[]>([]);
   const [stock, setStock] = useState<TruckStockRow[]>([]);
+  // Lines on Truck Stock's Used tab (same count as its "Used (n)"); null until loaded or if the list is not set up.
+  const [usedCount, setUsedCount] = useState<{ lines: number; units: number } | null>(null);
   // Part Transaction line status for open pulls — flags ones whose part / ticket got cancelled.
   const [partStatus, setPartStatus] = useState<Map<string, string>>(new Map());
   const [loading, setLoading] = useState(true);
@@ -253,6 +257,9 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
         ...tp.map(fromTransfer), ...ta.map(fromTransfer), ...tr.map(fromTransfer), ...tRec.map(fromTransfer),
       ]);
       setStock(s);
+      getTruckStockUsed()
+        .then((u) => setUsedCount({ lines: u.length, units: u.reduce((sum, r) => sum + r.quantity, 0) }))
+        .catch(() => setUsedCount(null));
       getPartStatuses([...pp, ...pa].map((r) => r.partId))
         .then(setPartStatus)
         .catch((err) => console.warn("Part statuses unavailable:", err));
@@ -271,6 +278,7 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
     if (!highlightRequestId || loading) return;
     const found = rowsAll.find((r) => r.id === highlightRequestId);
     if (!found) return;
+    setKindTab(found.kind);
     setSubTab(found.bucket);
     setFlashId(highlightRequestId);
     const scroll = () => document.getElementById(`truck-stock-request-${highlightRequestId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -286,11 +294,17 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
     for (const b of Object.keys(out) as Bucket[]) out[b].sort((a, b2) => b2.requestedAt.localeCompare(a.requestedAt));
     return out;
   }, [rowsAll]);
+  // The same buckets for the kind picked in the Ticket Pulls / Branch Transfers switch.
+  const kindBucket = useMemo(() => {
+    const out = {} as Record<Bucket, UnifiedRow[]>;
+    for (const b of Object.keys(byBucket) as Bucket[]) out[b] = byBucket[b].filter((r) => r.kind === kindTab);
+    return out;
+  }, [byBucket, kindTab]);
+  const pendingOf = (k: "pull" | "transfer") => byBucket.pending.filter((r) => r.kind === k).length;
 
   const stats = useMemo(() => {
     const available = stock.filter((s) => s.status === "in_stock").reduce((sum, s) => sum + s.quantity, 0);
-    const inUse = stock.filter((s) => s.status === "in_use").reduce((sum, s) => sum + s.quantity, 0);
-    return { available, inUse };
+    return { available };
   }, [stock]);
 
   // "Ticket cancelled" / "Part cancelled" for an open pull whose ticket or part line no longer needs it.
@@ -513,19 +527,20 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
     }
   };
 
-  const rows = byBucket[subTab];
+  const rows = kindBucket[subTab];
+  const isPull = kindTab === "pull";
   const showReviewed = subTab !== "pending";
   const showReceived = subTab === "completed";
   const showReason = subTab === "rejected";
   const showActions = subTab === "pending" || subTab === "in_transit";
-  const colCount = 5 + 2 + (showReviewed ? 2 : 0) + (showReceived ? 2 : 0) + (showReason ? 1 : 0) + (showActions ? 1 : 0);
+  const colCount = (isPull ? 5 : 4) + 2 + (showReviewed ? 2 : 0) + (showReceived ? 2 : 0) + (showReason ? 1 : 0) + (showActions ? 1 : 0);
 
   const BUCKET_LABEL: Record<Bucket, string> = { pending: "Pending", in_transit: "In Transit", completed: "Completed", rejected: "Rejected" };
   const BUCKET_EMPTY: Record<Bucket, string> = {
-    pending: "No pending requests.",
-    in_transit: "Nothing in transit.",
-    completed: "No completed requests yet.",
-    rejected: "No rejected requests yet.",
+    pending: isPull ? "No pending ticket pulls." : "No pending branch transfers.",
+    in_transit: isPull ? "No ticket pulls in transit." : "No branch transfers in transit.",
+    completed: isPull ? "No completed ticket pulls yet." : "No completed branch transfers yet.",
+    rejected: isPull ? "No rejected ticket pulls yet." : "No rejected branch transfers yet.",
   };
 
   return (
@@ -544,9 +559,26 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
           <p className="text-2xl font-bold text-white mt-1">{stats.available}</p>
         </div>
         <div className="rounded-xl border border-violet-400/30 bg-violet-500/10 p-4">
-          <div className="flex items-center gap-2 text-violet-300"><Truck className="h-4 w-4" /><span className="text-xs font-semibold uppercase tracking-wide">In Use (Truck Stock)</span></div>
-          <p className="text-2xl font-bold text-white mt-1">{stats.inUse}</p>
+          <div className="flex items-center gap-2 text-violet-300"><Truck className="h-4 w-4" /><span className="text-xs font-semibold uppercase tracking-wide">Used (Truck Stock)</span></div>
+          <p className="text-2xl font-bold text-white mt-1" title={usedCount ? `${usedCount.units} units` : undefined}>{usedCount ? usedCount.lines.toLocaleString() : "—"}</p>
         </div>
+      </div>
+
+      <div className="inline-flex rounded-md border border-white/15 bg-slate-950 p-0.5 text-sm" role="tablist" aria-label="Request type">
+        {(["pull", "transfer"] as const).map((k) => (
+          <button
+            key={k}
+            type="button"
+            role="tab"
+            aria-selected={kindTab === k}
+            onClick={() => setKindTab(k)}
+            title={k === "pull" ? "Parts requested from Truck Stock on a ticket (Truck Stock button on the ticket)" : "Branch-to-branch requests made with Request Transfer on Truck Stock"}
+            className={`flex items-center gap-1.5 rounded px-3 py-1 font-medium ${kindTab === k ? "bg-blue-600 text-white" : "text-slate-300 hover:bg-white/10"}`}
+          >
+            {k === "pull" ? "Ticket Pulls" : "Branch Transfers"}
+            {pendingOf(k) > 0 && <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-bold text-slate-950" title="Pending">{pendingOf(k)}</span>}
+          </button>
+        ))}
       </div>
 
       <div className="flex gap-2 border-b border-white/10">
@@ -565,8 +597,8 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
             }`}
           >
             {BUCKET_LABEL[b]}
-            {(b === "pending" || b === "in_transit") && byBucket[b].length > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/10">{byBucket[b].length}</span>
+            {(b === "pending" || b === "in_transit") && kindBucket[b].length > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/10">{kindBucket[b].length}</span>
             )}
           </button>
         ))}
@@ -579,10 +611,11 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
           <thead className="bg-slate-900/60 text-slate-300">
             <tr>
               <th className="px-3 py-2 text-left">Part No</th>
-              <th className="px-3 py-2 text-left">Ticket No.</th>
-              <th className="px-3 py-2 text-left">Technician</th>
+              {isPull && <th className="px-3 py-2 text-left">Ticket No.</th>}
+              {isPull && <th className="px-3 py-2 text-left">Technician</th>}
               <th className="px-3 py-2 text-right">Qty</th>
-              <th className="px-3 py-2 text-left">Branch</th>
+              <th className="px-3 py-2 text-left">{isPull ? "Branch" : "From → To"}</th>
+              {!isPull && <th className="px-3 py-2 text-left">Notes</th>}
               <th className="px-3 py-2 text-left">Requested By</th>
               <th className="px-3 py-2 text-left">Requested At</th>
               {showReviewed && <th className="px-3 py-2 text-left">Reviewed By</th>}
@@ -603,7 +636,11 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
                 const mayAct = showActions && canActOn(r);
                 return (
                   <tr key={r.id} id={`truck-stock-request-${r.id}`} className={`border-t border-white/5 hover:bg-white/5 transition-colors duration-500 ${flashId === r.id ? "bg-amber-500/20" : ""}`}>
-                    <td className="px-3 py-2 font-mono">{r.partNo}</td>
+                    <td className="px-3 py-2 font-mono">
+                      {r.partNo}
+                      {!isPull && r.transfer?.description ? <div className="font-sans text-[10px] text-slate-400">{r.transfer.description}</div> : null}
+                    </td>
+                    {isPull && (
                     <td className="px-3 py-2">
                       {r.kind === "pull" ? (
                         r.ticketNo ? (
@@ -623,7 +660,8 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
                         <span className="text-slate-300">Branch Restock</span>
                       )}
                     </td>
-                    <td className="px-3 py-2 text-slate-300">{r.ticketTechnician || "—"}</td>
+                    )}
+                    {isPull && <td className="px-3 py-2 text-slate-300">{r.ticketTechnician || "—"}</td>}
                     <td className="px-3 py-2 text-right font-semibold">{r.quantity}</td>
                     <td className="px-3 py-2 whitespace-nowrap">
                       {r.kind === "pull" ? (
@@ -635,6 +673,7 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
                         <>{r.branch} <span className="text-slate-500">→</span> {r.toBranch}</>
                       )}
                     </td>
+                    {!isPull && <td className="px-3 py-2 text-slate-300 max-w-xs" title={r.transfer?.notes || ""}>{r.transfer?.notes || "—"}</td>}
                     <td className="px-3 py-2">{r.requestedByName || "—"}</td>
                     <td className="px-3 py-2 whitespace-nowrap text-slate-400">{new Date(r.requestedAt).toLocaleString()}</td>
                     {showReviewed && <td className="px-3 py-2">{r.reviewedByName || "—"}</td>}

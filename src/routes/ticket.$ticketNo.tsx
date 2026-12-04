@@ -6379,7 +6379,7 @@ function TicketDetailsPage() {
             page, well past this), not wrapped in its own solo container.
             z-10, not z-20 — TicketSidebar's floating rail (fixed, z-20)
             must stay above this box so its hover flyout isn't covered. */}
-        <div className="max-w-[1600px] mx-auto px-6 sticky top-[64px] z-10 bg-white/8 border border-white/15 rounded-xl p-5 text-white backdrop-blur-md">
+        <div className="max-w-[1600px] min-[2000px]:max-w-[94vw] mx-auto px-6 sticky top-[64px] z-10 bg-white/8 border border-white/15 rounded-xl p-5 text-white backdrop-blur-md">
             <div className="mb-4 flex items-center gap-4">
               <label htmlFor="ticket-selector" className="text-slate-400 font-semibold whitespace-nowrap">Select Ticket:</label>
               <input
@@ -6725,7 +6725,7 @@ function TicketDetailsPage() {
         </div>
 
         {/* Content */}
-        <div className="max-w-[1600px] mx-auto px-6 py-6">
+        <div className="max-w-[1600px] min-[2000px]:max-w-[94vw] mx-auto px-6 py-6">
         {!ticket ? (
           <div className="rounded-lg border border-white/10 bg-slate-900/50 p-6 text-slate-300">
             <p className="text-lg font-semibold text-white">Ticket not found</p>

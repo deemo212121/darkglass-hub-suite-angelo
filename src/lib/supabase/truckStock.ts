@@ -897,3 +897,141 @@ export async function pullRequestPartId(pullRequestId: string): Promise<string |
   if (error) throw new Error(error.message);
   return (data as { part_id?: string } | null)?.part_id ?? null;
 }
+
+// ---------- Sold / B2B / Return lines (migration 0498) ----------
+
+export type TruckStockStatusLineKind = "sold" | "b2b" | "return";
+
+/** Units set to SOLD / B2B / RETURN (how many), off their stock row. */
+export type TruckStockStatusLine = {
+  id: string;
+  truckStockId: string | null;
+  kind: TruckStockStatusLineKind;
+  branch: string;
+  partNo: string;
+  quantity: number;
+  returnType: string;
+  description: string;
+  storageLocation: string;
+  notes: string;
+  createdByName: string;
+  createdAt: string;
+  /** Return: when it went back to the vendor (null while still here). */
+  closedAt: string | null;
+  closedByName: string;
+  /** Set when an eBay order marked Shipped put it here (migration 0499) — undo it on the order, not here. */
+  ebayOrderId: string | null;
+  /** eBay line that took the units off Truck Stock (false = record only: history, no row, or already 0). */
+  ebayTookStock: boolean;
+};
+
+export type NewTruckStockStatusLine = Pick<TruckStockStatusLine, "truckStockId" | "kind" | "branch" | "partNo" | "quantity" | "returnType" | "description" | "storageLocation" | "notes">;
+
+function statusLineFromDb(r: any): TruckStockStatusLine {
+  return {
+    id: r.id,
+    truckStockId: r.truck_stock_id ?? null,
+    kind: r.kind === "sold" || r.kind === "b2b" ? r.kind : "return",
+    branch: r.branch ?? "",
+    partNo: r.part_no ?? "",
+    quantity: Number(r.quantity ?? 0),
+    returnType: r.return_type ?? "",
+    description: r.description ?? "",
+    storageLocation: r.storage_location ?? "",
+    notes: r.notes ?? "",
+    createdByName: r.created_by_name ?? "",
+    createdAt: r.created_at ?? "",
+    closedAt: r.closed_at ?? null,
+    closedByName: r.closed_by_name ?? "",
+    ebayOrderId: r.ebay_order_id ?? null,
+    ebayTookStock: !!r.ebay_took_stock,
+  };
+}
+
+/** True when migration 0498 (Sold / B2B / Return lines) hasn't been run yet. */
+export function isStatusLinesMigrationMissing(message: string): boolean {
+  return /truck_stock_status_lines|schema cache|does not exist/i.test(message);
+}
+
+export async function getTruckStockStatusLines(): Promise<TruckStockStatusLine[]> {
+  const all: TruckStockStatusLine[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from("truck_stock_status_lines")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .range(from, from + 999);
+    if (error) throw new Error(error.message);
+    all.push(...(data ?? []).map(statusLineFromDb));
+    if ((data ?? []).length < 1000) return all;
+  }
+}
+
+/** Put units on the Sold / B2B / Return list (the caller takes them off the stock row). */
+export async function addTruckStockStatusLine(m: NewTruckStockStatusLine): Promise<TruckStockStatusLine> {
+  const { data, error } = await supabase
+    .from("truck_stock_status_lines")
+    .insert({
+      truck_stock_id: m.truckStockId && /^[0-9a-f-]{36}$/i.test(m.truckStockId) ? m.truckStockId : null,
+      kind: m.kind,
+      branch: m.branch.trim(),
+      part_no: m.partNo.trim(),
+      quantity: Math.max(1, Math.trunc(m.quantity)),
+      return_type: m.returnType?.trim() || null,
+      description: m.description?.trim() || null,
+      storage_location: m.storageLocation?.trim() || null,
+      notes: m.notes?.trim() || null,
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return statusLineFromDb(data);
+}
+
+/** Return: sent back to the vendor — kept on the list as a record. */
+export async function markStatusLineReturned(id: string, byName: string): Promise<void> {
+  const { error } = await supabase
+    .from("truck_stock_status_lines")
+    .update({ closed_at: new Date().toISOString(), closed_by_name: byName.trim() || null })
+    .eq("id", id)
+    .is("closed_at", null);
+  if (error) throw new Error(error.message);
+}
+
+/**
+ * Back to stock: the units go back on the branch's row as IN STOCK (a row
+ * left at 0 under another status takes them back as IN STOCK; no row → added
+ * again), then the line is removed. A row with units under another status is
+ * left alone.
+ */
+export async function returnStatusLineToStock(line: TruckStockStatusLine): Promise<{ ok: true } | { ok: false; message: string }> {
+  const row = await truckStockRowFor(line.branch, line.partNo);
+  if (row && row.status !== "in_stock" && row.quantity > 0) {
+    return { ok: false, message: `${line.partNo} at ${line.branch} has ${row.quantity} under another status — change that row first.` };
+  }
+  if (row) {
+    const patch: Record<string, unknown> = { quantity: row.quantity + line.quantity, status: "in_stock" };
+    if (!row.storageLocation.trim() && line.storageLocation.trim()) patch.storage_location = line.storageLocation.trim();
+    const { data, error } = await supabase.from("truck_stock").update(patch).eq("id", row.id).eq("quantity", row.quantity).select("id");
+    if (error) throw new Error(error.message);
+    if ((data ?? []).length === 0) return { ok: false, message: "That stock row changed just now. Try again." };
+  } else {
+    const res = await addPartToTruckStock({
+      branch: line.branch,
+      partNo: line.partNo,
+      qty: line.quantity,
+      description: line.description,
+      storageLocation: line.storageLocation,
+      notes: `Back from ${line.kind === "b2b" ? "B2B" : line.kind === "sold" ? "Sold" : "Return"}`,
+    });
+    if (res.outcome === "blocked") return { ok: false, message: `${line.partNo} at ${line.branch} is under another status — change that row first.` };
+  }
+  const { error } = await supabase.from("truck_stock_status_lines").delete().eq("id", line.id);
+  if (error) throw new Error(`back on stock, but the line couldn't be removed (${error.message})`);
+  return { ok: true };
+}
+
+export async function deleteTruckStockStatusLine(id: string): Promise<void> {
+  const { error } = await supabase.from("truck_stock_status_lines").delete().eq("id", id);
+  if (error) throw new Error(error.message);
+}
