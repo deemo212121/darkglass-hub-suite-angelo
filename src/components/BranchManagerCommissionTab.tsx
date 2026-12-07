@@ -871,6 +871,8 @@ export function BranchManagerCommissionTab() {
 
   // Branches no Branch Manager / Senior Branch Manager has — still listed in the BM table, never paid.
   const unmanagedKeys = useMemo(() => techGroups.filter((g) => g.managerNames.length === 0).map((g) => g.key), [techGroups]);
+  // What those branches would have earned with a BM — shown for reference only, never in the totals or paid.
+  const noBmTotal = unmanagedKeys.reduce((sum, k) => sum + (branchResult.get(k)?.earned ?? 0), 0);
   // BM table lines: by BM = each manager with all their branches, then branches with no BM;
   // by branch = one line per branch A–Z (managers with no branch last).
   const bmUnits = useMemo(() => {
@@ -1446,7 +1448,16 @@ export function BranchManagerCommissionTab() {
                           <td className="px-4 py-2.5" />
                         </>
                       )}
-                      <td className="px-4 py-2.5 text-right text-[11px] text-muted-foreground whitespace-nowrap" title="No BM / SBM has this branch, so no commission is paid for it">No BM — not paid</td>
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap" title="No BM / SBM has this branch, so this commission is not paid to anyone and is left out of the totals. Shown so you can see what the branch would have earned.">
+                        {hasNumbers(r) && r ? (
+                          <>
+                            <div className="font-mono tabular-nums text-slate-400 line-through decoration-slate-500/60">{money(r.earned)}</div>
+                            <div className="text-[10px] text-amber-300/80">would earn · no BM, not paid</div>
+                          </>
+                        ) : (
+                          <span className="text-[11px] text-muted-foreground">No BM — not paid</span>
+                        )}
+                      </td>
                       <td className="px-4 py-2.5">{cb ? combinedYesNo(key, "flashTech", cb.flashTech) : yesNoSelect(key, "flashTech", bp?.flashTech)}</td>
                       <td className="px-4 py-2.5">{cb ? combinedYesNo(key, "damages", cb.damages) : yesNoSelect(key, "damages", bp?.damages)}</td>
                       <td className="px-4 py-2.5 text-right tabular-nums">
@@ -1677,6 +1688,11 @@ export function BranchManagerCommissionTab() {
           <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
             Paid <span className="text-emerald-300 font-semibold">{money(paidTotal)}</span> · Unpaid <span className="text-amber-300 font-semibold">{money(grandTotal - paidTotal)}</span>
           </div>
+          {noBmTotal > 0 && (
+            <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums" title="Commission branches with no Branch Manager would have earned. Not paid, not in the total.">
+              Not paid (no BM): <span className="text-slate-300 font-semibold">{money(noBmTotal)}</span>
+            </div>
+          )}
         </div>
         <div className="rounded-lg border border-white/10 bg-white/[0.03] px-4 py-3">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Branches entered</div>
@@ -1887,6 +1903,13 @@ export function BranchManagerCommissionTab() {
                   Paid {money(paidTotal)} · Unpaid {money(grandTotal - paidTotal)}
                 </td>
               </tr>
+              {noBmTotal > 0 && (
+                <tr className="bg-slate-900">
+                  <td className="px-4 pb-3 text-xs text-muted-foreground" colSpan={6}>Not paid: branches with no Branch Manager (would have earned)</td>
+                  <td className="px-4 pb-3 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">{money(noBmTotal)}</td>
+                  <td colSpan={4} className="px-4 pb-3 text-[11px] text-muted-foreground">Not in the total above</td>
+                </tr>
+              )}
             </tfoot>
           )}
         </table>
