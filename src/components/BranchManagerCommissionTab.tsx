@@ -1451,11 +1451,11 @@ export function BranchManagerCommissionTab() {
                       <td className="px-4 py-2.5 text-right whitespace-nowrap" title="No BM / SBM has this branch, so this commission is not paid to anyone and is left out of the totals. Shown so you can see what the branch would have earned.">
                         {hasNumbers(r) && r ? (
                           <>
-                            <div className="font-mono tabular-nums text-slate-400 line-through decoration-slate-500/60">{money(r.earned)}</div>
+                            <div className="font-mono tabular-nums text-emerald-300/50">{money(r.earned)}</div>
                             <div className="text-[10px] text-amber-300/80">would earn · no BM, not paid</div>
                           </>
                         ) : (
-                          <span className="text-[11px] text-muted-foreground">No BM — not paid</span>
+                          <span className="text-[11px] text-muted-foreground/70" title="No Completion % / LTP % / tickets entered for this branch yet (it has no Branch Manager, so it would not be paid anyway)">No data entered</span>
                         )}
                       </td>
                       <td className="px-4 py-2.5">{cb ? combinedYesNo(key, "flashTech", cb.flashTech) : yesNoSelect(key, "flashTech", bp?.flashTech)}</td>
@@ -1742,7 +1742,7 @@ export function BranchManagerCommissionTab() {
       </div>
 
       {/* Summary — one line per manager per branch */}
-      <div className="overflow-x-auto max-h-[60vh] overflow-y-auto border-t border-white/10">
+      <div className="overflow-x-auto border-t border-white/10">
         <table className="w-full text-sm">
           <thead className="sticky top-0 z-10">
             <tr className="border-b border-white/10 bg-slate-900">
@@ -1813,7 +1813,7 @@ export function BranchManagerCommissionTab() {
                                   tierBadge(r.tier, r.label)
                                 )}
                               </td>
-                              <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap">{money(r.earned)}</td>
+                              <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap text-emerald-300">{money(r.earned)}</td>
                             </>
                           ) : (
                             <>
