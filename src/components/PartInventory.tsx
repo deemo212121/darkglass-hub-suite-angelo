@@ -16,6 +16,7 @@ import { collection, addDoc, getDocs, serverTimestamp, query, orderBy } from "fi
 import { db, isFirebaseReady } from "@/lib/firebase/config";
 import { TruckStockPanel } from "@/components/TruckStockPage";
 import { TruckStockRequestsPanel } from "@/components/TruckStockRequestsPage";
+import { countPendingTruckStockRequests } from "@/lib/supabase/truckStockRequests";
 import { getPartsInventoryRows, PART_INVENTORY_STATUSES, type PartInventoryRow } from "@/lib/supabase/partsInventory";
 
 const PAGE_SIZE_OPTIONS = [25, 50, 75, 100, 125] as const;
@@ -211,6 +212,17 @@ export function PartInventory({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     return () => io.disconnect();
   }, [pageSize, allShown, filteredRows.length]);
 
+  // Red badge on the Truck Stock Requests tab: pending pulls + transfers.
+  // Re-counted on tab switch and every minute.
+  const [pendingRequests, setPendingRequests] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const load = () => countPendingTruckStockRequests().then((n) => { if (alive) setPendingRequests(n); }).catch(() => {});
+    load();
+    const t = window.setInterval(load, 60_000);
+    return () => { alive = false; window.clearInterval(t); };
+  }, [activeTab]);
+
   return (
     <div className="min-h-screen flex flex-col">
       <main className="flex-1 w-full min-w-0 px-4 lg:px-6 py-8">
@@ -239,7 +251,14 @@ export function PartInventory({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
             onClick={() => setActiveTab("truck-stock-requests")}
             className={`px-4 py-2 text-sm font-semibold border-b-2 transition ${activeTab === "truck-stock-requests" ? "border-blue-500 text-blue-300" : "border-transparent text-muted-foreground hover:text-foreground"}`}
           >
-            Truck Stock Requests
+            <span className="inline-flex items-center gap-1.5">
+              Truck Stock Requests
+              {pendingRequests > 0 && (
+                <span title={`${pendingRequests} pending request${pendingRequests === 1 ? "" : "s"}`} className="inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-red-600 px-1.5 text-[10px] font-bold leading-none text-white">
+                  {pendingRequests > 99 ? "99+" : pendingRequests}
+                </span>
+              )}
+            </span>
           </button>
         </div>
 

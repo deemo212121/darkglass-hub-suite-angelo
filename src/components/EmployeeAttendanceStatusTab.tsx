@@ -407,6 +407,9 @@ export function EmployeeAttendanceStatusTab() {
       const h2 = (n: number) => Math.round(n * 100) / 100;
       const summary: (string | number | null)[][] = [];
       const daily: (string | number | null)[][] = [];
+      // Main sheet: the employee's row, then their day-by-day breakdown under it.
+      const breakdown: (string | number | null)[][] = [];
+      const breakdownKinds: ("group" | "detail")[] = [];
       for (const { profile: p } of shownRows) {
         const name = p.display_name || p.email || "";
         const role = ROLE_LABELS[normalizeRole(p.role)] ?? p.role ?? "";
@@ -425,6 +428,24 @@ export function EmployeeAttendanceStatusTab() {
           ]);
         }
         summary.push([name, departmentOf(p), role, p.assigned_branch || "", tierOf(p), days, h2(worked), h2(meal), h2(unpaid), h2(total)]);
+        const info = [departmentOf(p), role, p.assigned_branch || "", tierOf(p)].filter(Boolean).join(" · ");
+        breakdown.push([name, info, "", "", "", `${days} day${days === 1 ? "" : "s"} worked`, h2(worked), h2(meal), unpaid > 0 ? `${h2(unpaid)} h unpaid` : "", h2(total), ""]);
+        breakdownKinds.push("group");
+        for (const d of historyDays) {
+          const e = entryByKey.get(`${p.id}|${d}`);
+          const t = dayWorkingTime(e);
+          const st = STATUS_LABEL[statusFor(p, d).kind];
+          const n = noteByKey.get(`${p.id}|${d}`);
+          const note = [n?.hrNote ? `HR: ${n.hrNote}` : "", n?.content ?? ""].filter(Boolean).join(" · ");
+          breakdown.push([
+            fmtDay(d),
+            e?.checkIn ? fmtTime(e.checkIn) : "", e?.mealStart ? fmtTime(e.mealStart) : "", e?.mealEnd ? fmtTime(e.mealEnd) : "", e?.checkOut ? fmtTime(e.checkOut) : "",
+            st === "—" ? "" : st,
+            t ? h2(t.worked) : null, t && t.meal > 0 ? h2(t.meal) : null, t && t.meal > 0 ? (t.mealPaid ? "Paid" : "Unpaid") : "", t ? h2(t.total) : null,
+            note,
+          ]);
+          breakdownKinds.push("detail");
+        }
       }
       const range = `${fmtDay(rangeStart)} to ${fmtDay(date)}`;
       const rule = "Total Hours = Working Hours + paid meal time. The meal is paid when they worked more than 6 hours (not counting the meal); on days of 6 hours or less it is taken off. Days with no Time Out are not counted.";
@@ -440,6 +461,30 @@ export function EmployeeAttendanceStatusTab() {
         "Clocked In": { fill: "FFCFFAFE", font: "FF155E75" },
       };
       await downloadStyledReport(`working-hours_${rangeStart}_to_${date}.xlsx`, [
+        {
+          name: "Attendance",
+          title: "Attendance Status — Breakdown",
+          subtitle: `${range} · ${summary.length} employee${summary.length === 1 ? "" : "s"}`,
+          note: rule,
+          columns: [
+            { header: "Employee / Date", width: 30, align: "left" },
+            { header: "Time In", width: 12 },
+            { header: "Meal Start", width: 11 },
+            { header: "Meal End", width: 11 },
+            { header: "Time Out", width: 12 },
+            { header: "Status", width: 18 },
+            { header: "Working Hours (hrs)", width: 14, numFmt: HRS },
+            { header: "Meal Time (hrs)", width: 13, numFmt: HRS },
+            { header: "Meal", width: 14 },
+            { header: "Total Hours (hrs)", width: 14, numFmt: HRS, headerFill: "FF15803D" },
+            { header: "Notes", width: 40, align: "left", wrap: true },
+          ],
+          rows: breakdown,
+          rowKinds: breakdownKinds,
+          groupMerge: [2, 5],
+          statusColumn: 5,
+          statusStyles: STATUS_STYLES,
+        },
         {
           name: "Summary",
           title: "Working Hours — Summary",

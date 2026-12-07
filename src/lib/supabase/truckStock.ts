@@ -963,8 +963,43 @@ export async function getTruckStockStatusLines(): Promise<TruckStockStatusLine[]
       .range(from, from + 999);
     if (error) throw new Error(error.message);
     all.push(...(data ?? []).map(statusLineFromDb));
-    if ((data ?? []).length < 1000) return all;
+    if ((data ?? []).length < 1000) return withEbayOrderAdders(all);
   }
+}
+
+/** eBay order lines are written by the database, so they have no "added by".
+ *  Fill it in from the eBay page's activity log: whoever added the order,
+ *  else whoever last changed it. Best-effort - a failed lookup leaves "—". */
+async function withEbayOrderAdders(lines: TruckStockStatusLine[]): Promise<TruckStockStatusLine[]> {
+  const ids = [...new Set(lines.filter((l) => l.ebayOrderId && !l.createdByName).map((l) => l.ebayOrderId as string))];
+  if (ids.length === 0) return lines;
+  const added = new Map<string, string>();
+  const changed = new Map<string, string>();
+  try {
+    for (let i = 0; i < ids.length; i += 100) {
+      const { data, error } = await supabase
+        .from("hr_activity_log")
+        .select("action, target_id, created_at, actor:actor_id (display_name, username)")
+        .eq("target_type", "ebay_daily_report")
+        .in("target_id", ids.slice(i, i + 100))
+        .order("created_at", { ascending: false });
+      if (error) return lines;
+      for (const r of (data ?? []) as Array<{ action: string; target_id: string; actor: { display_name: string | null; username: string | null } | { display_name: string | null; username: string | null }[] | null }>) {
+        const actor = Array.isArray(r.actor) ? r.actor[0] : r.actor;
+        const name = (actor?.display_name || actor?.username || "").trim();
+        if (!name) continue;
+        if (r.action === "ebay_order_added") added.set(r.target_id, name);
+        else if (!changed.has(r.target_id)) changed.set(r.target_id, name);
+      }
+    }
+  } catch {
+    return lines;
+  }
+  return lines.map((l) => {
+    if (!l.ebayOrderId || l.createdByName) return l;
+    const name = added.get(l.ebayOrderId) || changed.get(l.ebayOrderId);
+    return name ? { ...l, createdByName: name } : l;
+  });
 }
 
 /** Put units on the Sold / B2B / Return list (the caller takes them off the stock row). */

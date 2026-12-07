@@ -32,6 +32,12 @@ export interface ReportSheet {
   statusStyles?: Record<string, { fill: string; font: string }>;
   /** Adds a TOTAL row summing every column marked `total`. */
   totalsRow?: boolean;
+  /** Per-row look, same order as `rows`: "group" = a bold shaded heading row
+   *  (e.g. the employee), "detail" = an indented row under it, grouped in
+   *  Excel so it can be collapsed with the +/- on the left. No stripes then. */
+  rowKinds?: ("group" | "detail")[];
+  /** On "group" rows, merge these columns (1-based, inclusive) into one cell. */
+  groupMerge?: [number, number];
 }
 
 const FONT = "Arial";
@@ -91,7 +97,14 @@ function writeSheet(ws: Worksheet, sheet: ReportSheet) {
       cell.alignment = { vertical: "top", horizontal: c.align ?? (i === 0 ? "left" : "center"), wrapText: !!c.wrap };
       if (c.numFmt && typeof v === "number") cell.numFmt = c.numFmt;
       cell.border = BORDERS;
-      if (r % 2 === 1) cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: STRIPE } };
+      const kind = sheet.rowKinds?.[r];
+      if (kind === "group") {
+        cell.font = { name: FONT, size: 10, bold: true, color: { argb: NAVY } };
+        cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFDCE6F4" } };
+        cell.border = { ...BORDERS, top: { style: "medium", color: { argb: NAVY } } };
+      } else if (kind === "detail") {
+        if (i === 0) { cell.font = { name: FONT, size: 10, color: { argb: "FF374151" } }; cell.alignment = { ...cell.alignment, indent: 2 }; }
+      } else if (r % 2 === 1) cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: STRIPE } };
       if (i === sheet.statusColumn && sheet.statusStyles?.[String(v)]) {
         const s = sheet.statusStyles[String(v)];
         cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: s.fill } };
@@ -99,6 +112,17 @@ function writeSheet(ws: Worksheet, sheet: ReportSheet) {
       }
     });
   });
+
+  if (sheet.rowKinds) {
+    sheet.rowKinds.forEach((k, r) => {
+      if (k === "detail") ws.getRow(firstDataRow + r).outlineLevel = 1;
+      if (k === "group" && sheet.groupMerge) {
+        ws.mergeCells(firstDataRow + r, sheet.groupMerge[0], firstDataRow + r, sheet.groupMerge[1]);
+        ws.getCell(firstDataRow + r, sheet.groupMerge[0]).alignment = { vertical: "top", horizontal: "left", indent: 1 };
+      }
+    });
+    ws.properties.outlineProperties = { summaryBelow: false, summaryRight: false };
+  }
 
   // Totals row.
   if (sheet.totalsRow && sheet.rows.length > 0) {

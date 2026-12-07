@@ -127,6 +127,15 @@ export async function getTruckStockPullRequests(status?: TruckStockPullRequestSt
   return all;
 }
 
+/** Pending ticket pulls + pending branch transfers (for the red tab badge). */
+export async function countPendingTruckStockRequests(): Promise<number> {
+  const [pulls, transfers] = await Promise.all([
+    supabase.from("truck_stock_pull_requests").select("id", { count: "exact", head: true }).eq("status", "pending"),
+    supabase.from("truck_stock_transfer_requests").select("id", { count: "exact", head: true }).eq("status", "pending"),
+  ]);
+  return (pulls.error ? 0 : pulls.count ?? 0) + (transfers.error ? 0 : transfers.count ?? 0);
+}
+
 /** Approve a pending request — caller is responsible for also updating the linked Part Transaction row. */
 export async function approveTruckStockPullRequest(id: string, reviewerId: string | null): Promise<void> {
   const { error } = await supabase

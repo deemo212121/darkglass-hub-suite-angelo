@@ -197,7 +197,10 @@ export function TruckStockPanel() {
 
   // Search, branch and status are remembered while this tab is open (useRememberedState).
   const [search, setSearch] = useRememberedState("truck-stock:search", "");
+  // Several branches can be picked; saved as "A|B|C" (branch names can hold commas).
   const [branchFilter, setBranchFilter] = useRememberedState("truck-stock:branch", "");
+  const branchKeys = useMemo(() => new Set(branchFilter.split("|").map((b) => b.trim()).filter(Boolean).map(normBranch)), [branchFilter]);
+  const branchOk = (b: string) => branchKeys.size === 0 || branchKeys.has(normBranch(b));
   const [statusFilter, setStatusFilter] = useRememberedState<"" | TruckStockStatus>("truck-stock:status", "");
   // Page size: a real number of rows per page, or "all" to show every row —
   // same convention as TicketList.tsx. Truck Stock can have thousands of
@@ -351,12 +354,18 @@ export function TruckStockPanel() {
   const filteredRows = useMemo(() => {
     const s = search.trim().toLowerCase();
     return rows.filter((r) => {
-      if (branchFilter && normBranch(r.branch) !== normBranch(branchFilter)) return false;
+      if (!branchOk(r.branch)) return false;
       // Sold / eBay / B2B / Return have their own tabs; Stock shows everything else.
-      if (isStatusTab(view)) {
+      // eBay tab = parts with a Listed listing on Parts Daily Report eBay → Listings (not the EBAY label).
+      const listed = onEbayByRow.get(r.id) ?? 0;
+      if (view === "ebay") {
+        if (listed <= 0) return false;
+      } else if (isStatusTab(view)) {
         if (r.status !== view) return false;
       } else {
-        if (isStatusTab(r.status)) return false;
+        // Stock: everything not Sold / B2B / Return, except rows whose every unit is listed (those are on the eBay tab).
+        if (r.status !== "ebay" && isStatusTab(r.status)) return false;
+        if (listed > 0 && listed >= r.quantity) return false;
         if (statusFilter && !isStatusTab(statusFilter) && r.status !== statusFilter) return false;
       }
       if (!s) return true;
@@ -367,27 +376,29 @@ export function TruckStockPanel() {
         r.storageLocation.toLowerCase().includes(s)
       );
     });
-  }, [rows, search, branchFilter, statusFilter, view]);
+  }, [rows, search, branchFilter, statusFilter, view, onEbayByRow]);
 
   // Row counts per status tab (whole list, before search / branch).
   const statusTabCounts = useMemo(() => {
     const out: Record<StatusTab | "stock", number> = { stock: 0, sold: 0, ebay: 0, b2b: 0, return: 0 };
     rows.forEach((r) => {
-      if (isStatusTab(r.status)) out[r.status]++;
-      else out.stock++;
+      const listed = onEbayByRow.get(r.id) ?? 0;
+      if (listed > 0) out.ebay++;
+      if (r.status !== "ebay" && isStatusTab(r.status)) out[r.status]++;
+      else if (!(listed > 0 && listed >= r.quantity)) out.stock++;
     });
     (statusLines ?? []).forEach((l) => {
       if (!l.closedAt) out[l.kind]++;
     });
     return out;
-  }, [rows, statusLines]);
+  }, [rows, statusLines, onEbayByRow]);
 
   const filteredLines = useMemo(() => {
     if (!isLineKind(view)) return [];
     const s = search.trim().toLowerCase();
     return (statusLines ?? []).filter((l) => {
       if (l.kind !== view) return false;
-      if (branchFilter && normBranch(l.branch) !== normBranch(branchFilter)) return false;
+      if (!branchOk(l.branch)) return false;
       if (!s) return true;
       return [l.partNo, l.description, l.storageLocation, l.notes, l.returnType, l.createdByName].some((v) => v.toLowerCase().includes(s));
     });
@@ -426,7 +437,7 @@ export function TruckStockPanel() {
   const filteredUsed = useMemo(() => {
     const s = search.trim().toLowerCase();
     return (usedRows ?? []).filter((r) => {
-      if (branchFilter && normBranch(r.branch) !== normBranch(branchFilter)) return false;
+      if (!branchOk(r.branch)) return false;
       if (noTicketOnly && r.ticketNo.trim()) return false;
       if (!s) return true;
       return [r.partNo, r.ticketNo, r.description, r.tech, r.storageLocation, r.notes].some((v) => v.toLowerCase().includes(s));
@@ -436,7 +447,7 @@ export function TruckStockPanel() {
   const filteredMissing = useMemo(() => {
     const s = search.trim().toLowerCase();
     return (missingRows ?? []).filter((r) => {
-      if (branchFilter && normBranch(r.branch) !== normBranch(branchFilter)) return false;
+      if (!branchOk(r.branch)) return false;
       if (missingShow === "open" && r.foundAt) return false;
       if (missingShow === "found" && !r.foundAt) return false;
       if (!s) return true;
@@ -448,7 +459,7 @@ export function TruckStockPanel() {
   const filteredOnTicket = useMemo(() => {
     const s = search.trim().toLowerCase();
     return (onTicketRows ?? []).filter((r) => {
-      if (branchFilter && normBranch(r.branch) !== normBranch(branchFilter)) return false;
+      if (!branchOk(r.branch)) return false;
       if (!s) return true;
       return [r.partNo, r.ticketNo, r.description, r.tech, r.storageLocation, r.notes, r.takenByName].some((v) => v.toLowerCase().includes(s));
     });
@@ -1210,7 +1221,9 @@ ${noteAdd}` : noteAdd });
                 onClick={() => setView(v)}
                 title={
                   isStatusTab(v)
-                    ? `Truck Stock rows set to ${STATUS_TAB_LABEL[v].toUpperCase()} — change a row's Status and it moves to that tab`
+                    ? v === "ebay"
+                      ? "Parts with a Listed listing on Parts Daily Report eBay → Listings (On eBay). Enter a listing there and the part shows here."
+                      : `Truck Stock rows set to ${STATUS_TAB_LABEL[v].toUpperCase()} — change a row's Status and it moves to that tab`
                     : v === "ticket"
                     ? "Parts taken off the truck for a ticket, not used yet — they move to Used by themselves when the part is marked Used on the ticket"
                     : v === "used"
@@ -1245,18 +1258,7 @@ ${noteAdd}` : noteAdd });
             }
             className="min-w-[240px] flex-1 rounded border border-white/15 bg-slate-950 px-3 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500"
           />
-          <select
-            value={branchFilter}
-            onChange={(e) => setBranchFilter(e.target.value)}
-            className="rounded border border-white/15 bg-slate-950 px-3 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500"
-          >
-            <option value="">All branches</option>
-            {branchOptions.map((b) => (
-              <option key={b} value={b}>
-                {b}
-              </option>
-            ))}
-          </select>
+          <BranchMultiSelect options={branchOptions} value={branchFilter} onChange={setBranchFilter} />
           {view === "used" ? (
             <label className="inline-flex items-center gap-1.5 text-xs text-slate-300" title="Only parts used without a ticket (each has its reason)">
               <input type="checkbox" checked={noTicketOnly} onChange={(e) => setNoTicketOnly(e.target.checked)} />
@@ -1454,7 +1456,9 @@ ${noteAdd}` : noteAdd });
         ) : groupedByBranch.length === 0 ? (
           <div className="rounded border border-white/10 bg-white/5 p-6 text-center text-sm text-slate-400">
             {isStatusTab(view)
-              ? `No ${STATUS_TAB_LABEL[view]} rows${search || branchFilter ? " match the search" : ""}. Set a row's Status to ${STATUS_TAB_LABEL[view].toUpperCase()} on Stock and it shows here.`
+              ? view === "ebay"
+                ? `No parts with a Listed eBay listing${search || branchFilter ? " match the search" : ""}. Enter listings on Parts Daily Report eBay → Listings and they show here.`
+                : `No ${STATUS_TAB_LABEL[view]} rows${search || branchFilter ? " match the search" : ""}. Set a row's Status to ${STATUS_TAB_LABEL[view].toUpperCase()} on Stock and it shows here.`
               : rows.length === 0
                 ? 'No stock rows yet. Click "Add stock" to register the first part, or Import a file.'
                 : "No stock rows match the search / filters."}
@@ -1641,7 +1645,7 @@ function BranchSection({
   const branchTotal = rows.reduce((sum, r) => sum + r.quantity, 0);
   return (
     <div className="rounded-xl border border-white/10 bg-white/5">
-      <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/10">
+      <div className="sticky top-0 z-20 flex items-center justify-between rounded-t-xl px-4 py-2.5 border-b border-white/10 bg-slate-900 shadow-[0_4px_8px_-4px_rgba(0,0,0,0.6)]">
         <h2 className="text-sm font-semibold text-white">{branch}</h2>
         <span className="text-xs text-slate-400">{rows.length} parts · {branchTotal} units</span>
       </div>
@@ -1836,6 +1840,14 @@ function BranchSection({
                     ) : (
                       <OptionChip option={truckStockStatusOption(row.status)} />
                     )}
+                    {row.status === "ebay" && !(onEbayByRow.get(row.id) ?? 0) ? (
+                      <div
+                        className="mt-0.5 w-fit whitespace-normal rounded-full border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-tight text-amber-200"
+                        title="Labeled EBAY, but there is no Listed listing for it on Parts Daily Report eBay → Listings. Enter the listing there (it moves to the eBay tab), or set the Status back to IN STOCK if it is not on eBay."
+                      >
+                        not on Listings
+                      </div>
+                    ) : null}
                   </td>
                   <td className="px-3 py-2">
                     {elsewhere.length === 0 ? (
@@ -1921,7 +1933,7 @@ function UsedBranchSection({
   const units = rows.reduce((sum, r) => sum + r.quantity, 0);
   return (
     <div className="rounded-xl border border-white/10 bg-white/5">
-      <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/10">
+      <div className="sticky top-0 z-20 flex items-center justify-between rounded-t-xl px-4 py-2.5 border-b border-white/10 bg-slate-900 shadow-[0_4px_8px_-4px_rgba(0,0,0,0.6)]">
         <h2 className="text-sm font-semibold text-white">{branch}</h2>
         <span className="text-xs text-slate-400">
           {rows.length} used parts · {units} units
@@ -2021,7 +2033,7 @@ function OnTicketBranchSection({
   const units = rows.reduce((sum, r) => sum + r.quantity, 0);
   return (
     <div className="rounded-xl border border-indigo-400/25 bg-white/5">
-      <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/10">
+      <div className="sticky top-0 z-20 flex items-center justify-between rounded-t-xl px-4 py-2.5 border-b border-white/10 bg-slate-900 shadow-[0_4px_8px_-4px_rgba(0,0,0,0.6)]">
         <h2 className="text-sm font-semibold text-white">{branch}</h2>
         <span className="text-xs text-slate-400">
           {rows.length} on tickets · {units} units
@@ -3209,6 +3221,59 @@ function StockHistoryModal({ row, onClose }: { row: TruckStockRow; onClose: () =
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Branch filter with checkboxes. value/onChange use "A|B|C"; "" = all branches. */
+function BranchMultiSelect({ options, value, onChange }: { options: string[]; value: string; onChange: (v: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const picked = useMemo(() => value.split("|").map((b) => b.trim()).filter(Boolean), [value]);
+  const pickedKeys = useMemo(() => new Set(picked.map(normBranch)), [picked]);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => { if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false); };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", esc);
+    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", esc); };
+  }, [open]);
+  const toggle = (b: string) => {
+    const next = pickedKeys.has(normBranch(b)) ? picked.filter((p) => normBranch(p) !== normBranch(b)) : [...picked, b];
+    onChange(next.join("|"));
+  };
+  const label = picked.length === 0 ? "All branches" : picked.length === 1 ? picked[0] : `${picked.length} branches`;
+  return (
+    <div ref={boxRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        title={picked.length > 1 ? picked.join(", ") : undefined}
+        className={`inline-flex min-w-[170px] items-center justify-between gap-2 rounded border bg-slate-950 px-3 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500 ${picked.length ? "border-blue-500/60" : "border-white/15"}`}
+      >
+        <span className="truncate">{label}</span>
+        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open ? (
+        <div className="absolute right-0 z-50 mt-1 w-60 rounded-md border border-white/15 bg-slate-950 shadow-xl">
+          <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5 text-[11px]">
+            <span className="text-slate-400">{picked.length ? `${picked.length} selected` : "All branches"}</span>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => onChange(options.join("|"))} className="text-blue-300 hover:underline">Select all</button>
+              <button type="button" onClick={() => onChange("")} className="text-slate-300 hover:underline">Clear</button>
+            </div>
+          </div>
+          <div className="max-h-72 overflow-y-auto py-1">
+            {options.map((b) => (
+              <label key={b} className="flex cursor-pointer items-center gap-2 px-3 py-1.5 text-sm text-slate-200 hover:bg-white/5">
+                <input type="checkbox" checked={pickedKeys.has(normBranch(b))} onChange={() => toggle(b)} className="accent-blue-500" />
+                <span className="truncate">{b}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
