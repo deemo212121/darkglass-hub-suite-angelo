@@ -52,7 +52,7 @@ export async function getOnEbayCounts(): Promise<Map<string, number>> {
   }
 }
 
-type StockLike = Pick<TruckStockRow, "id" | "branch" | "partNo" | "quantity" | "status">;
+type StockLike = Pick<TruckStockRow, "id" | "branch" | "partNo" | "quantity" | "status"> & { createdAt?: string };
 
 /**
  * The part's one EBAY-status row at any branch (part # key → row), for parts
@@ -91,10 +91,15 @@ export function indexStockForEbay<T extends StockLike>(rows: T[]) {
   return { exact, firstWord, ebayRow: singleEbayRowByPart(rows) };
 }
 
-// The row set aside for eBay (EBAY) first — a row turned EBAY by its listings keeps them (0481 / 0482) —
-// then IN STOCK, then any other; then the most units.
+// Same order as the database (0502 ebay_truck_stock_row): a row that still has stock first; then the
+// row set aside for eBay (EBAY), IN STOCK, any other; then the most units; then the oldest.
 const rank = (r: StockLike) => (r.status === "ebay" ? 0 : r.status === "in_stock" ? 1 : 2);
-const sameRowOrder = (a: StockLike, b: StockLike) => rank(a) - rank(b) || b.quantity - a.quantity;
+const sameRowOrder = (a: StockLike, b: StockLike) =>
+  Number(b.quantity > 0) - Number(a.quantity > 0) ||
+  rank(a) - rank(b) ||
+  b.quantity - a.quantity ||
+  String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")) ||
+  String(a.id).localeCompare(String(b.id));
 
 /**
  * The Truck Stock rows a listing (by its ebayStockKey) is for — the same

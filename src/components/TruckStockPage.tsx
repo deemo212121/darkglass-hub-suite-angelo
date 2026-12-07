@@ -2081,14 +2081,21 @@ function BranchSectionInner({
               return (
                 <tr key={row.id} className="border-t border-white/5 hover:bg-white/5">
                   <td className="px-3 py-2 font-mono">
-                    <button
-                      type="button"
-                      onClick={() => onShowUsage(row.partNo)}
-                      className="underline decoration-dotted underline-offset-2 hover:text-blue-300"
-                      title="See every ticket using this part"
-                    >
-                      {row.partNo}
-                    </button>
+                    {(() => {
+                      // "5304522340 HEATER": part # on top, the words typed after it smaller underneath.
+                      const [pn, ...rest] = row.partNo.trim().split(/s+/);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => onShowUsage(row.partNo)}
+                          className="block w-full text-left hover:text-blue-300"
+                          title={`${row.partNo} · see every ticket using this part`}
+                        >
+                          <span className="underline decoration-dotted underline-offset-2">{pn}</span>
+                          {rest.length > 0 ? <span className="block font-sans text-[10px] leading-tight text-slate-400">{rest.join(" ")}</span> : null}
+                        </button>
+                      );
+                    })()}
                   </td>
                   <td className="px-3 py-2">
                     {row.storageLocation ? (
@@ -2136,6 +2143,14 @@ function BranchSectionInner({
                         title="Labeled EBAY, but there is no Listed listing for it on Parts Daily Report eBay → Listings. Enter the listing there (it moves to the eBay tab), or set the Status back to IN STOCK if it is not on eBay."
                       >
                         not on Listings
+                      </div>
+                    ) : null}
+                    {row.status !== "ebay" && (onEbayByRow.get(row.id) ?? 0) > 0 && (onEbayByRow.get(row.id) ?? 0) < row.quantity ? (
+                      <div
+                        className="mt-0.5 w-fit whitespace-nowrap rounded-full border border-violet-400/40 bg-violet-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-tight text-violet-200"
+                        title="Some units are listed on eBay, the rest are free. It turns EBAY by itself once every unit is listed."
+                      >
+                        {onEbayByRow.get(row.id)} of {row.quantity} on eBay
                       </div>
                     ) : null}
                   </td>
