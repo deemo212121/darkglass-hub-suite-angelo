@@ -2901,7 +2901,12 @@ function TicketMoveForm({
     };
   }, [ticketNo, row.partNo]);
   const ticketState = lookup && lookup.no === ticketNo.trim() ? lookup.state : null;
-  const canSave = qtyOk && ticketNo.trim().length > 0 && (ticketState === "ok" || ticketState === "noPart" || ticketState === "error");
+  // Used only: "No ticket" (sold before it was checked, damaged, used in the shop …) — no ticket #, a reason instead.
+  const [noTicket, setNoTicket] = useState(false);
+  const skipTicket = mode === "used" && noTicket;
+  const canSave = skipTicket
+    ? qtyOk && note.trim().length > 0
+    : qtyOk && ticketNo.trim().length > 0 && (ticketState === "ok" || ticketState === "noPart" || ticketState === "error");
   const left = row.quantity - (qtyOk ? qty : 0);
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4" onClick={onCancel}>
@@ -2911,7 +2916,9 @@ function TicketMoveForm({
           <p className="text-xs text-slate-400">
             <span className="font-mono">{row.partNo}</span> at {row.branch} — {row.quantity} on this row.{" "}
             {mode === "used"
-              ? "They move to the Used tab with the ticket # and come off stock."
+              ? skipTicket
+                ? "They move to the Used tab with your reason and come off stock."
+                : "They move to the Used tab with the ticket # and come off stock."
               : "They move to the On Ticket tab and come off stock. When the part is marked Used on that ticket, it moves to Used by itself."}
           </p>
         </header>
@@ -2919,9 +2926,31 @@ function TicketMoveForm({
           className="space-y-3 p-5 text-xs"
           onSubmit={(e) => {
             e.preventDefault();
-            if (canSave) onConfirm({ qty, ticketNo: ticketNo.trim(), reason: note.trim() });
+            if (canSave) onConfirm({ qty, ticketNo: skipTicket ? "" : ticketNo.trim(), reason: note.trim() });
           }}
         >
+          {mode === "used" ? (
+            <div className="flex flex-col gap-1">
+              <span className="text-slate-300">Was it used on a ticket? *</span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNoTicket(false)}
+                  className={`flex-1 rounded border px-2 py-1.5 font-semibold ${!noTicket ? "border-blue-400 bg-blue-500/20 text-blue-100" : "border-white/15 text-slate-300 hover:bg-white/10"}`}
+                >
+                  Yes, on a ticket
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNoTicket(true)}
+                  className={`flex-1 rounded border px-2 py-1.5 font-semibold ${noTicket ? "border-amber-400 bg-amber-500/20 text-amber-100" : "border-white/15 text-slate-300 hover:bg-white/10"}`}
+                >
+                  No ticket
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {skipTicket ? null : (
           <label className="flex flex-col gap-1">
             <span className="text-slate-300">Ticket # *</span>
             <input
@@ -2945,6 +2974,7 @@ function TicketMoveForm({
               <span className="text-emerald-300">Ticket found, and it has this part.</span>
             )}
           </label>
+          )}
           <label className="flex flex-col gap-1">
             <span className="text-slate-300">How many? *</span>
             <input
@@ -2966,14 +2996,15 @@ function TicketMoveForm({
             )}
           </label>
           <label className="flex flex-col gap-1">
-            <span className="text-slate-300">Note</span>
+            <span className="text-slate-300">{skipTicket ? "Reason *" : "Note"}</span>
             <input
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="Optional"
+              placeholder={skipTicket ? "e.g. sold before it was checked, damaged, used in the shop" : "Optional"}
               maxLength={300}
-              className="rounded border border-white/15 bg-slate-900 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500"
+              className={`rounded border bg-slate-900 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500 ${skipTicket && !note.trim() ? "border-amber-500/60" : "border-white/15"}`}
             />
+            {skipTicket && !note.trim() ? <span className="text-amber-300">Say why there's no ticket.</span> : null}
           </label>
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" onClick={onCancel} className="rounded border border-white/15 px-3 py-1.5 text-sm text-slate-300 hover:bg-white/10">
@@ -3732,7 +3763,7 @@ function StockSummaryCards({
   const t = summary.total;
   const n = (v: number) => v.toLocaleString("en-US");
   const scope = branchFilter ? (branchFilter.split("|").filter(Boolean).length === 1 ? branchFilter.split("|")[0] : `${branchFilter.split("|").filter(Boolean).length} branches`) : "All branches";
-  const card = (label: string, value: string, sub: string, onClick: (() => void) | null, tone: string, title?: string) => (
+  const card = (label: string, value: string, sub: string, onClick: (() => void) | null, tone: string, title?: string, note?: string) => (
     <button
       type="button"
       onClick={onClick ?? undefined}
@@ -3743,6 +3774,7 @@ function StockSummaryCards({
       <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">{label}</span>
       <span className="text-lg font-bold tabular-nums text-white">{value}</span>
       <span className="truncate text-[11px] text-slate-400">{sub}</span>
+      {note ? <span className="mt-0.5 text-[10px] leading-snug text-slate-500">{note}</span> : null}
     </button>
   );
   return (
@@ -3775,7 +3807,7 @@ function StockSummaryCards({
         </button>
       </div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-        {card("On the shelf · now", `${n(t.units)} units`, `${n(t.parts)} part rows (IN STOCK + EBAY)`, () => onView("stock"), "border-white/10")}
+        {card("On the shelf · now", `${n(t.units)} units`, `${n(t.parts)} part rows (IN STOCK + EBAY)`, () => onView("stock"), "border-white/10", "Units = every row’s Qty added up (rows with at least 1). The tabs below count rows, not units, so their numbers are smaller.", "Units = Qty added up. The tabs below count rows, so they show smaller numbers.")}
         {card(
           "Stock value · now",
           hasCost ? money(t.value) : "—",
