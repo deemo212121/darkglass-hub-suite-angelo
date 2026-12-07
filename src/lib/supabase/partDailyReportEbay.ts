@@ -266,6 +266,21 @@ export async function getEbayListings(startDate: string, endDate: string): Promi
   return (data || []).map(mapListing);
 }
 
+/** Listings marked Sold between these dates (status_changed_at, migration 0477) — any listed date. */
+export async function getEbayListingsSoldBetween(startDate: string, endDate: string): Promise<EbayListingRow[]> {
+  const end = new Date(`${endDate}T00:00:00`);
+  end.setDate(end.getDate() + 1);
+  const { data, error } = await supabase
+    .from("ebay_listings")
+    .select("*")
+    .eq("status", "Sold")
+    .gte("status_changed_at", new Date(`${startDate}T00:00:00`).toISOString())
+    .lt("status_changed_at", end.toISOString())
+    .limit(5000);
+  if (error) return [];
+  return (data || []).map(mapListing);
+}
+
 // A listing stays active until it's marked Sold / Ended (or removed), regardless
 // of when it was originally listed — so "Total Listed per branch" reads
 // ALL currently-Listed rows, not just the ones inside the date-range

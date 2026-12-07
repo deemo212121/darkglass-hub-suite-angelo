@@ -34,6 +34,8 @@ export type TruckStockRow = {
   status: TruckStockStatus;
   /** Status set by the database from eBay listings (migration 0482) — read only, never sent. */
   statusAutoEbay?: boolean;
+  /** Cost of one unit (migration 0500). null = not entered; undefined = the column isn't there yet (never sent then). */
+  unitCost?: number | null;
   createdAt?: string;
   updatedAt?: string;
 };
@@ -50,6 +52,7 @@ function fromDb(r: any): TruckStockRow {
     notes: r.notes ?? "",
     status: toTruckStockStatus(r.status),
     statusAutoEbay: r.status_auto_ebay === true,
+    unitCost: "unit_cost" in r ? (r.unit_cost === null || r.unit_cost === undefined ? null : Number(r.unit_cost)) : undefined,
     createdAt: r.created_at ?? undefined,
     updatedAt: r.updated_at ?? undefined,
   };
@@ -65,6 +68,8 @@ function toDb(row: TruckStockRow): Record<string, unknown> {
     storage_location: row.storageLocation?.trim() || null,
     notes: row.notes?.trim() || null,
     status: toTruckStockStatus(row.status),
+    // Only once migration 0500 is in (the row came back with unit_cost), so saves never fail before it.
+    ...(row.unitCost !== undefined ? { unit_cost: row.unitCost === null || !Number.isFinite(row.unitCost) ? null : Math.max(0, Math.round(row.unitCost * 100) / 100) } : {}),
   };
 }
 
@@ -110,6 +115,32 @@ export async function getTruckStock(): Promise<TruckStockRow[]> {
   // workbook seeds ~7k rows, so we page through with explicit range()
   // calls until the server returns less than a full page.
   const pageSize = 1000;
+  const page = (from: number) =>
+    supabase
+      .from("truck_stock")
+      .select("*")
+      .order("branch", { ascending: true })
+      .order("part_no", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + pageSize - 1);
+  // Fast path: count first, then fetch every page at once (not one after another).
+  const { count, error: countError } = await supabase.from("truck_stock").select("id", { count: "exact", head: true });
+  if (!countError && typeof count === "number") {
+    const pages = Math.max(1, Math.ceil(count / pageSize));
+    const results = await Promise.all(Array.from({ length: pages }, (_, i) => page(i * pageSize)));
+    const failed = results.find((r) => r.error);
+    if (!failed) {
+      const all = results.flatMap((r) => (r.data ?? []).map(fromDb));
+      // Rows added while loading spill past the counted pages: fetch the rest one by one.
+      for (let from = pages * pageSize; (results[results.length - 1].data ?? []).length === pageSize; from += pageSize) {
+        const { data, error } = await page(from);
+        if (error) throw new Error(error.message);
+        all.push(...(data ?? []).map(fromDb));
+        if ((data ?? []).length < pageSize) break;
+      }
+      return all;
+    }
+  }
   const all: TruckStockRow[] = [];
   for (let from = 0; ; from += pageSize) {
     const to = from + pageSize - 1;
@@ -925,6 +956,8 @@ export type TruckStockStatusLine = {
   ebayTookStock: boolean;
   /** The eBay order's status right now on Parts Daily Report eBay ("" = not an eBay line / not found). */
   ebayStatus: string;
+  /** The eBay order's Earnings ($), null when not an eBay line. */
+  ebayEarnings: number | null;
 };
 
 export type NewTruckStockStatusLine = Pick<TruckStockStatusLine, "truckStockId" | "kind" | "branch" | "partNo" | "quantity" | "returnType" | "description" | "storageLocation" | "notes">;
@@ -948,6 +981,7 @@ function statusLineFromDb(r: any): TruckStockStatusLine {
     ebayOrderId: r.ebay_order_id ?? null,
     ebayTookStock: !!r.ebay_took_stock,
     ebayStatus: "",
+    ebayEarnings: null,
   };
 }
 
@@ -980,11 +1014,15 @@ async function withEbayOrderAdders(lines: TruckStockStatusLine[]): Promise<Truck
   const added = new Map<string, string>();
   const changed = new Map<string, string>();
   const statusOf = new Map<string, string>();
+  const earningsOf = new Map<string, number>();
   try {
     for (let i = 0; i < allIds.length; i += 100) {
-      const { data, error } = await supabase.from("ebay_orders").select("id, status").in("id", allIds.slice(i, i + 100));
+      const { data, error } = await supabase.from("ebay_orders").select("id, status, order_earnings").in("id", allIds.slice(i, i + 100));
       if (error) break;
-      for (const r of (data ?? []) as { id: string; status: string | null }[]) statusOf.set(r.id, r.status ?? "");
+      for (const r of (data ?? []) as { id: string; status: string | null; order_earnings: number | string | null }[]) {
+        statusOf.set(r.id, r.status ?? "");
+        if (r.order_earnings !== null && r.order_earnings !== undefined) earningsOf.set(r.id, Number(r.order_earnings));
+      }
     }
   } catch {
     /* status column just stays blank */
@@ -1012,7 +1050,7 @@ async function withEbayOrderAdders(lines: TruckStockStatusLine[]): Promise<Truck
   return lines.map((l) => {
     if (!l.ebayOrderId) return l;
     const name = l.createdByName || added.get(l.ebayOrderId) || changed.get(l.ebayOrderId) || "";
-    return { ...l, createdByName: name, ebayStatus: statusOf.get(l.ebayOrderId) ?? "" };
+    return { ...l, createdByName: name, ebayStatus: statusOf.get(l.ebayOrderId) ?? "", ebayEarnings: earningsOf.get(l.ebayOrderId) ?? null };
   });
 }
 

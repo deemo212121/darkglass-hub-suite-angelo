@@ -7,7 +7,7 @@ import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { normalizeRole } from "@/lib/roleLabels";
 import { getCompanyUsers, type ProfileRow } from "@/lib/supabase/users";
 import { logActivity, getActivityLog, activityActionLabel, type HrActivityLogEntry } from "@/lib/supabase/hrActivityLog";
-import {
+import { getEbayListingsSoldBetween,
   EBAY_ORDER_STATUSES,
   EBAY_LISTING_STATUSES,
   EBAY_LISTINGS_STATUSES,
@@ -889,6 +889,25 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
       .map((c) => ({ ...c, available: Math.max(0, c.quantity - c.onEbay) }))
       .sort((a, b) => b.available - a.available || a.branch.localeCompare(b.branch));
   };
+  /**
+   * What a Shipped order for this part # / branch will do to Truck Stock —
+   * the same row the database takes from (ebay_truck_stock_row, 0481).
+   * null while Truck Stock is still loading.
+   */
+  const orderStockCheck = (d: { branch: string; partNo: string; quantity: number }):
+    | { kind: "nopart" }
+    | { kind: "missing"; elsewhere: string }
+    | { kind: "zero" | "short" | "ok"; row: StockMatch & { elsewhere: boolean }; bin: string }
+    | null => {
+    if (!ebayPartKey(d.partNo)) return { kind: "nopart" };
+    if (stockRows === null || stockLoadError) return null;
+    const row = stockMatchFor(d);
+    if (!row) return { kind: "missing", elsewhere: stockElsewhereText(d) };
+    const bin = stockRows.find((r) => r.id === row.id)?.storageLocation ?? "";
+    const qty = Math.max(1, d.quantity || 1);
+    return { kind: row.quantity <= 0 ? "zero" : row.quantity < qty ? "short" : "ok", row, bin };
+  };
+
   /** The eBay branch list's spelling of a Truck Stock branch, or undefined when it isn't an eBay branch. */
   const ebayBranchFor = (branch: string) => EBAY_BRANCHES.find((b) => branchMatchKey(b) === branchMatchKey(branch));
   /** Branches where this part # is Listed on eBay now, with how many — what the Add Order form offers. */
@@ -964,8 +983,16 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
     () => filteredOrders.reduce((sum, o) => sum + o.orderEarnings, 0),
     [filteredOrders]
   );
-  const soldListings = useMemo(() => filteredListings.filter((l) => l.status === "Sold").length, [filteredListings]);
-  const activeListings = useMemo(() => filteredListings.filter((l) => l.status === "Listed").length, [filteredListings]);
+  // Active = every Listed listing now (any listed date), like Total Listed by Branch.
+  // Sold = listings marked Sold inside the date range (any listed date).
+  const [soldInRange, setSoldInRange] = useState<EbayListingRow[]>([]);
+  useEffect(() => {
+    let alive = true;
+    getEbayListingsSoldBetween(startDate, endDate).then((r) => { if (alive) setSoldInRange(r); }).catch(() => {});
+    return () => { alive = false; };
+  }, [startDate, endDate, listings]);
+  const soldListings = useMemo(() => (branchFilter.length === 0 ? soldInRange : soldInRange.filter((l) => branchFilter.includes(l.branch))).length, [soldInRange, branchFilter]);
+  const activeListings = useMemo(() => (branchFilter.length === 0 ? allActiveListings : allActiveListings.filter((l) => branchFilter.includes(l.branch))).length, [allActiveListings, branchFilter]);
 
   const statusBreakdown = useMemo(() => {
     const map = new Map<string, number>();
@@ -1192,6 +1219,20 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
   };
 
   const handleAddOrder = async () => {
+    // A Shipped order whose part isn't on that branch's Truck Stock (or is at 0)
+    // gets flagged on Truck Stock → Sold — ask first, it's usually a typo.
+    if (orderDraft.status === "Shipped") {
+      const chk = orderStockCheck(orderDraft);
+      const why =
+        chk?.kind === "nopart" ? "There's no part # on this order."
+          : chk?.kind === "missing" ? `${orderDraft.partNo.trim()} isn't on ${orderDraft.branch}'s Truck Stock${chk.elsewhere ? ` (it is at: ${chk.elsewhere})` : ""}.`
+            : chk?.kind === "zero" ? `${orderDraft.branch}'s Truck Stock row for ${chk.row.partNo} is already at 0.`
+              : null;
+      if (why && !confirm(`${why}
+
+Nothing will come off Truck Stock and the order will be flagged on Truck Stock → Sold.
+Check the part # and branch. Save anyway?`)) return;
+    }
     setAddingOrder(true);
     setError(null);
     try {
@@ -1217,6 +1258,12 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
   };
 
   const handleAddListing = async () => {
+    if (stockRows !== null && !stockLoadError && ebayPartKey(listingDraft.partNo)) {
+      const here = stockChoicesFor(listingDraft.partNo).find((c) => c.branchKey === branchMatchKey(listingDraft.branch));
+      if (!here && !confirm(`${listingDraft.partNo.trim()} isn't in stock at ${listingDraft.branch} on Truck Stock, so this listing won't be tied to any stock.
+
+Check the part # and branch. Save anyway?`)) return;
+    }
     setAddingListing(true);
     setError(null);
     try {
@@ -1941,22 +1988,22 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
         {tab === "summary" && (
           <div className="space-y-4">
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-              <div className="panel border-l-4 border-l-blue-500 bg-blue-500/5 flex items-center gap-3">
+              <button type="button" onClick={() => { orderFunnels.clear(); setTab("orders"); }} title="Open the Orders tab" className="panel border-l-4 border-l-blue-500 bg-blue-500/5 flex items-center gap-3 text-left transition hover:bg-blue-500/10">
                 <div className="rounded-full bg-blue-500/15 p-2"><Package className="h-4 w-4 text-blue-400" /></div>
-                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Orders</div><div className="text-2xl font-bold text-blue-400">{filteredOrders.length}</div></div>
-              </div>
-              <div className="panel border-l-4 border-l-green-500 bg-green-500/5 flex items-center gap-3">
+                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Orders</div><div className="text-2xl font-bold text-blue-400">{filteredOrders.length}</div><div className="text-[11px] text-muted-foreground">in the date range</div></div>
+              </button>
+              <button type="button" onClick={() => { orderFunnels.clear(); setTab("orders"); }} title="Open the Orders tab" className="panel border-l-4 border-l-green-500 bg-green-500/5 flex items-center gap-3 text-left transition hover:bg-green-500/10">
                 <div className="rounded-full bg-green-500/15 p-2"><DollarSign className="h-4 w-4 text-green-400" /></div>
-                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Total Earnings</div><div className="text-2xl font-bold text-green-400">${totalEarnings.toFixed(2)}</div></div>
-              </div>
-              <div className="panel border-l-4 border-l-cyan-500 bg-cyan-500/5 flex items-center gap-3">
+                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Total Earnings</div><div className="text-2xl font-bold text-green-400">${totalEarnings.toFixed(2)}</div><div className="text-[11px] text-muted-foreground">orders in the date range</div></div>
+              </button>
+              <button type="button" onClick={() => { setListingStatusFilter("Listed"); setTab("listings"); }} title="Open the Listings tab (Listed)" className="panel border-l-4 border-l-cyan-500 bg-cyan-500/5 flex items-center gap-3 text-left transition hover:bg-cyan-500/10">
                 <div className="rounded-full bg-cyan-500/15 p-2"><Tag className="h-4 w-4 text-cyan-400" /></div>
-                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Active Listings</div><div className="text-2xl font-bold text-cyan-400">{activeListings}</div></div>
-              </div>
-              <div className="panel border-l-4 border-l-purple-500 bg-purple-500/5 flex items-center gap-3">
+                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Active Listings</div><div className="text-2xl font-bold text-cyan-400">{activeListings}</div><div className="text-[11px] text-muted-foreground">Listed right now (any date)</div></div>
+              </button>
+              <button type="button" onClick={() => { setListingStatusFilter("Sold"); setTab("listings"); }} title="Open the Listings tab (Sold)" className="panel border-l-4 border-l-purple-500 bg-purple-500/5 flex items-center gap-3 text-left transition hover:bg-purple-500/10">
                 <div className="rounded-full bg-purple-500/15 p-2"><CheckCircle2 className="h-4 w-4 text-purple-400" /></div>
-                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Sold Listings</div><div className="text-2xl font-bold text-purple-400">{soldListings}</div></div>
-              </div>
+                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Sold Listings</div><div className="text-2xl font-bold text-purple-400">{soldListings}</div><div className="text-[11px] text-muted-foreground">marked Sold in the date range</div></div>
+              </button>
             </div>
 
             <div className="panel border-l-4 border-l-amber-500">
@@ -1965,10 +2012,16 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
                 {statusBreakdown.map(({ status, count }) => {
                   const tone = ORDER_STATUS_TONE[status] || ORDER_STATUS_TONE.Pending;
                   return (
-                    <div key={status} className={`rounded-md border px-3 py-2 ${tone.border} ${tone.bg}`}>
+                    <button
+                      key={status}
+                      type="button"
+                      onClick={() => { orderFunnels.only("Status", [status]); setTab("orders"); }}
+                      title={`Open the Orders tab showing ${status} orders`}
+                      className={`rounded-md border px-3 py-2 text-left transition hover:brightness-125 ${tone.border} ${tone.bg}`}
+                    >
                       <div className="text-[11px] text-muted-foreground uppercase tracking-wide">{status}</div>
                       <div className={`text-lg font-bold ${tone.text}`}>{count}</div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -2254,6 +2307,40 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
                         <span className="ml-2 text-emerald-300">Saving marks the {pickedListed.branch} listing Sold and takes it off Part Inventory.</span>
                       )}
                     </div>
+                    {(() => {
+                      // Truck Stock at the picked branch — what a Shipped order takes from.
+                      const chk = orderStockCheck(orderDraft);
+                      if (!chk) return null;
+                      const tag = "mr-2 inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold";
+                      return (
+                        <div className="mt-1.5 flex flex-wrap items-center">
+                          <span className="font-semibold text-muted-foreground uppercase tracking-wide text-[10px] mr-2">Truck Stock · {orderDraft.branch || "branch"}</span>
+                          {chk.kind === "nopart" ? (
+                            <span className={`${tag} border-rose-400/60 bg-rose-600 text-white`}>NO PART #</span>
+                          ) : chk.kind === "missing" ? (
+                            <>
+                              <span className={`${tag} border-rose-400/60 bg-rose-600 text-white`}>NOT ON TRUCK STOCK</span>
+                              <span className="text-rose-200">{chk.elsewhere ? `At: ${chk.elsewhere}. Check the branch.` : "Not at any branch. Check the part #."}</span>
+                            </>
+                          ) : chk.kind === "zero" ? (
+                            <>
+                              <span className={`${tag} border-amber-400/50 bg-amber-500/15 text-amber-200`}>ROW IS AT 0</span>
+                              <span className="text-amber-200">{chk.row.partNo} at {chk.row.branch} has 0 left (maybe already marked SOLD by hand).</span>
+                            </>
+                          ) : (
+                            <>
+                              <span className={`${tag} ${chk.kind === "ok" ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200" : "border-amber-400/50 bg-amber-500/15 text-amber-200"}`}>
+                                {chk.row.quantity} ON HAND
+                              </span>
+                              <span className={chk.kind === "ok" ? "text-emerald-200" : "text-amber-200"}>
+                                {chk.row.partNo} at {chk.row.branch}{chk.bin ? ` · bin ${chk.bin}` : ""}{chk.row.elsewhere ? " (that branch's eBay stock)" : ""}
+                                {chk.kind === "short" ? ` · only ${chk.row.quantity}, order is ${orderDraft.quantity}` : orderDraft.status === "Shipped" ? " · Shipped takes it off" : ""}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })()}
