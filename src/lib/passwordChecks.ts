@@ -45,6 +45,12 @@ export const BUILT_IN_PASSWORD_CHECKS: BuiltInPasswordCheck[] = [
     defaultFrequency: "every_time",
   },
   {
+    key: "truck-stock-delete",
+    label: "Truck Stock → Delete",
+    where: "The trash (delete) buttons on Logistics → Part Inventory → Truck Stock. Asked once each time the page is opened; every delete still asks Yes / No.",
+    defaultFrequency: "every_time",
+  },
+  {
     key: "employee-monitoring-attendance-status",
     label: "Employee Monitoring → Attendance Status",
     where: "The Attendance Status view on Employee Monitoring (HR and Accounting).",

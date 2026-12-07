@@ -923,6 +923,8 @@ export type TruckStockStatusLine = {
   ebayOrderId: string | null;
   /** eBay line that took the units off Truck Stock (false = record only: history, no row, or already 0). */
   ebayTookStock: boolean;
+  /** The eBay order's status right now on Parts Daily Report eBay ("" = not an eBay line / not found). */
+  ebayStatus: string;
 };
 
 export type NewTruckStockStatusLine = Pick<TruckStockStatusLine, "truckStockId" | "kind" | "branch" | "partNo" | "quantity" | "returnType" | "description" | "storageLocation" | "notes">;
@@ -945,6 +947,7 @@ function statusLineFromDb(r: any): TruckStockStatusLine {
     closedByName: r.closed_by_name ?? "",
     ebayOrderId: r.ebay_order_id ?? null,
     ebayTookStock: !!r.ebay_took_stock,
+    ebayStatus: "",
   };
 }
 
@@ -971,10 +974,21 @@ export async function getTruckStockStatusLines(): Promise<TruckStockStatusLine[]
  *  Fill it in from the eBay page's activity log: whoever added the order,
  *  else whoever last changed it. Best-effort - a failed lookup leaves "—". */
 async function withEbayOrderAdders(lines: TruckStockStatusLine[]): Promise<TruckStockStatusLine[]> {
+  const allIds = [...new Set(lines.filter((l) => l.ebayOrderId).map((l) => l.ebayOrderId as string))];
   const ids = [...new Set(lines.filter((l) => l.ebayOrderId && !l.createdByName).map((l) => l.ebayOrderId as string))];
-  if (ids.length === 0) return lines;
+  if (allIds.length === 0) return lines;
   const added = new Map<string, string>();
   const changed = new Map<string, string>();
+  const statusOf = new Map<string, string>();
+  try {
+    for (let i = 0; i < allIds.length; i += 100) {
+      const { data, error } = await supabase.from("ebay_orders").select("id, status").in("id", allIds.slice(i, i + 100));
+      if (error) break;
+      for (const r of (data ?? []) as { id: string; status: string | null }[]) statusOf.set(r.id, r.status ?? "");
+    }
+  } catch {
+    /* status column just stays blank */
+  }
   try {
     for (let i = 0; i < ids.length; i += 100) {
       const { data, error } = await supabase
@@ -983,7 +997,7 @@ async function withEbayOrderAdders(lines: TruckStockStatusLine[]): Promise<Truck
         .eq("target_type", "ebay_daily_report")
         .in("target_id", ids.slice(i, i + 100))
         .order("created_at", { ascending: false });
-      if (error) return lines;
+      if (error) break;
       for (const r of (data ?? []) as Array<{ action: string; target_id: string; actor: { display_name: string | null; username: string | null } | { display_name: string | null; username: string | null }[] | null }>) {
         const actor = Array.isArray(r.actor) ? r.actor[0] : r.actor;
         const name = (actor?.display_name || actor?.username || "").trim();
@@ -993,12 +1007,12 @@ async function withEbayOrderAdders(lines: TruckStockStatusLine[]): Promise<Truck
       }
     }
   } catch {
-    return lines;
+    /* names just stay blank */
   }
   return lines.map((l) => {
-    if (!l.ebayOrderId || l.createdByName) return l;
-    const name = added.get(l.ebayOrderId) || changed.get(l.ebayOrderId);
-    return name ? { ...l, createdByName: name } : l;
+    if (!l.ebayOrderId) return l;
+    const name = l.createdByName || added.get(l.ebayOrderId) || changed.get(l.ebayOrderId) || "";
+    return { ...l, createdByName: name, ebayStatus: statusOf.get(l.ebayOrderId) ?? "" };
   });
 }
 

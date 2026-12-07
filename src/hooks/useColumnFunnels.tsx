@@ -1,4 +1,4 @@
-import { useState, type FocusEvent } from "react";
+import { useMemo, useRef, useState, type FocusEvent } from "react";
 import { TicketColumnFilter } from "@/components/TicketColumnFilter";
 
 const NO_FILTER = new Set<string>();
@@ -26,13 +26,32 @@ export function useColumnFunnels<T>(
 
   const active = Object.entries(filters).filter(([col, sel]) => sel.size > 0 && columns[col]);
   const matches = (row: T) => active.every(([col, sel]) => sel.has(columns[col](row)));
-  const visible: T[] = active.length === 0 ? [...rows] : rows.filter((r) => keyOf(r) === pinned || matches(r));
+  // Same rows + same filters → same array, so tables built from it don't
+  // redraw on unrelated renders (e.g. every keystroke in an edit row).
+  const visible: T[] = useMemo(
+    () => (active.length === 0 ? [...rows] : rows.filter((r) => keyOf(r) === pinned || matches(r))),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rows, filters, pinned],
+  );
+
+  // Each column's option list, worked out once per rows array (a page can
+  // show the same funnel in many headers, e.g. one per branch section).
+  const optionCache = useRef<{ rows: readonly T[]; byCol: Map<string, string[]> }>({ rows, byCol: new Map() });
+  if (optionCache.current.rows !== rows) optionCache.current = { rows, byCol: new Map() };
+  const optionsFor = (col: string) => {
+    let list = optionCache.current.byCol.get(col);
+    if (!list) {
+      list = rows.map((r) => columns[col](r));
+      optionCache.current.byCol.set(col, list);
+    }
+    return list;
+  };
 
   /** The funnel button for a column header (null for a column it doesn't know). */
   const funnel = (col: string) =>
     columns[col] ? (
       <TicketColumnFilter
-        options={rows.map((r) => columns[col](r))}
+        options={optionsFor(col)}
         selected={filters[col] ?? NO_FILTER}
         onChange={(next) => setFilters((prev) => ({ ...prev, [col]: next }))}
         label={`Filter by ${col}`}
@@ -54,6 +73,8 @@ export function useColumnFunnels<T>(
     rowPin,
     /** Key of the row being edited right now, if any. */
     pinned,
+    /** The current selections (same object until one changes). */
+    filters,
     /** How many columns currently have a filter. */
     activeCount: active.length,
     clear: () => setFilters({}),
