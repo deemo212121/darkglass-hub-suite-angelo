@@ -117,6 +117,11 @@ function formatDateAdded(iso?: string): string {
 }
 
 /** Rows in TRUCK_STOCK_EXPORT_HEADERS order (Export, and the copy Clear first downloads). */
+/** Status as shown on the page: an IN STOCK row with Qty 0 reads OUT OF STOCK (display only). */
+function shownStatusLabel(r: TruckStockRow): string {
+  return r.status === "in_stock" && r.quantity <= 0 ? "OUT OF STOCK" : truckStockStatusOption(r.status).label;
+}
+
 function exportData(rows: TruckStockRow[]): (string | number)[][] {
   return rows.map((r) => [
     r.branch,
@@ -125,7 +130,7 @@ function exportData(rows: TruckStockRow[]): (string | number)[][] {
     r.description,
     r.manufacturer,
     r.quantity,
-    truckStockStatusOption(r.status).label,
+    shownStatusLabel(r),
     r.notes,
     r.createdAt ? formatDateAdded(r.createdAt) : "",
   ]);
@@ -464,7 +469,7 @@ export function TruckStockPanel() {
       Cost: (r) => (r.unitCost === null || r.unitCost === undefined ? "No cost" : money(r.unitCost)),
       "On eBay": (r) => String(onEbayByRow.get(r.id) ?? 0),
       Available: (r) => String(availableOf(r)),
-      Status: (r) => truckStockStatusOption(r.status).label,
+      Status: (r) => shownStatusLabel(r),
       "Other branches": (r) =>
         (totalsByPart.get(r.partNo.trim().toLowerCase())?.branches ?? []).some((b) => normBranch(b.branch) !== normBranch(r.branch) && b.qty > 0)
           ? "At other branches"
@@ -2133,6 +2138,14 @@ function BranchSectionInner({
                       >
                         <OptionChip option={truckStockStatusOption(row.status)} />
                         <span className="text-[9px] font-semibold uppercase tracking-wide text-violet-300">auto</span>
+                      </span>
+                    ) : row.status === "in_stock" && row.quantity <= 0 ? (
+                      // Display only: the row is still IN STOCK in the database (adding units brings it back), but nothing is on the shelf.
+                      <span
+                        className="inline-flex items-center rounded-full border border-rose-400/50 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-200"
+                        title="Qty is 0, so nothing is on the shelf (e.g. it sold on eBay). The row stays IN STOCK underneath: add units and it shows IN STOCK again."
+                      >
+                        OUT OF STOCK
                       </span>
                     ) : (
                       <OptionChip option={truckStockStatusOption(row.status)} />
