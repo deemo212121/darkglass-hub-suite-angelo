@@ -21,6 +21,7 @@
  * Raw REST + service key, same as the other server jobs.
  */
 import { readEnv, refreshAccessToken, type EnvBag } from "./gmailBridge";
+import { routedRecipientsServer } from "./notificationLogServer";
 
 export type ConnectionHealth = "ok" | "expired" | "error" | "not_connected";
 
@@ -139,9 +140,15 @@ export async function runEmailConnectionAlert(rawEnv: Record<string, string | un
       const bad = rows.filter((r) => r.status === "expired");
       if (bad.length === 0) continue;
       summary.expired += bad.length;
-      const itPeople = await rest<Array<{ id: string }>>(
-        env, `profiles?select=id&company_id=eq.${c.id}&is_active=eq.true&or=(role.eq.IT,extra_roles.cs.{IT})`,
-      );
+      // Who gets it: Admin → Notification Organizer → Routing ("it_email_connection_expired", IT by default).
+      let itPeople: Array<{ id: string }>;
+      try {
+        itPeople = await routedRecipientsServer({ supabaseUrl: env.supabaseUrl, serviceKey: env.supabaseServiceKey }, c.id, "it_email_connection_expired");
+      } catch {
+        itPeople = await rest<Array<{ id: string }>>(
+          env, `profiles?select=id&company_id=eq.${c.id}&is_active=eq.true&or=(role.eq.IT,extra_roles.cs.{IT})`,
+        );
+      }
       for (const r of bad) {
         const body = `📧 Email connection expired: ${r.label}${r.email ? ` (${r.email})` : ""}. ${r.usedFor} won't send until it's connected again.`;
         for (const p of itPeople) {

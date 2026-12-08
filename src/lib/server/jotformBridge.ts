@@ -29,6 +29,7 @@
  *     what the client's notification listener (NotificationsMenu) subscribes
  *     with (useAuth().uid), and profiles.firebase_uid is exactly that value.
  */
+import { bellForNonHrRecipients } from "./notificationLogServer";
 
 // ---- base64url helpers (no Buffer dependency; Worker-safe) ----
 function bytesToB64url(bytes: Uint8Array): string {
@@ -1054,6 +1055,10 @@ export async function handleJotformRequest(
 
     const dedupeId = submissionID ? `jotform_${submissionID}` : `jotform_${crypto.randomUUID()}`;
     const notificationLink = `/m/hr/hr-dashboard?tab=jotformDocuments&submissionId=${encodeURIComponent(submissionID)}`;
+    // Non-HR recipients (Admin, Manager …) can't see the Firebase bell — give them the normal bell too.
+    await bellForNonHrRecipients({ supabaseUrl, serviceKey: supabaseServiceKey }, companyId, hrUids, {
+      title, body, link: notificationLink, eventKey: "hr.jotform_submission", idempotencyKey: dedupeId,
+    });
     const results = await Promise.all(
       hrUids.map((uid) =>
         writeNotification(projectId!, accessToken, uid, dedupeId, {

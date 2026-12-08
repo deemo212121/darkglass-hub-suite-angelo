@@ -20,7 +20,7 @@ export interface SubModuleDef {
   // Custom seed generator; receives index
   seed: (i: number) => Record<string, unknown>;
   count?: number;
-  custom?: "part-return" | "part-return-status" | "claims-pipeline" | "work-map" | "part-order" | "part-receive" | "return-pickup" | "repair-statuses" | "ticket-list" | "user-management" | "account-management" | "location-management" | "csr-main-dashboard" | "csr-team-daily-report" | "csr-daily-report" | "call-tracker" | "csr-status-summary" | "reserved-part-list-custom" | "part-daily-report-ebay" | "parts-dashboard" | "claims-dashboard" | "staff-list" | "it-tickets" | "company-settings" | "universal-activity-log"; // hook for special pages
+  custom?: "part-return" | "part-return-status" | "claims-pipeline" | "work-map" | "part-order" | "part-receive" | "return-pickup" | "repair-statuses" | "ticket-list" | "user-management" | "account-management" | "location-management" | "csr-main-dashboard" | "csr-team-daily-report" | "csr-daily-report" | "call-tracker" | "csr-status-summary" | "reserved-part-list-custom" | "part-daily-report-ebay" | "parts-dashboard" | "claims-dashboard" | "staff-list" | "it-tickets" | "company-settings" | "universal-activity-log" | "notification-organizer"; // hook for special pages
   /** Still a real, routable submodule (role gates, custom dispatch — everything works) — just excluded from the module's own tile grid because another page links to it directly instead (e.g. Flash Tech Calendar via a button on Expense Tracking). Keeps the tile grid from accumulating every niche page. */
   hiddenFromGrid?: boolean;
 }
@@ -2064,6 +2064,15 @@ const adminMod: ModuleDef = {
       title: "Activity Logs",
       description: "Every department's recent activity in one feed — Claims, Parts, CSR, Triage, BizOps, Technician, HR, Accounting, IT, Admin, or ALL combined.",
       custom: "universal-activity-log",
+      fields: [],
+      count: 0,
+      seed: () => ({}),
+    },
+    {
+      slug: "notification-organizer",
+      title: "Notification Organizer",
+      description: "Every notification and alert in AHS in one place: what fires it, who gets it, whether it was sent, read or failed, and health checks. View only. Admin and above.",
+      custom: "notification-organizer",
       fields: [],
       count: 0,
       seed: () => ({}),

@@ -68,6 +68,7 @@ import {
 import { TECHNICIAN_PAY_ROLES, withIncludedRoles } from "../roleLabels";
 import { readEnv, fetchGmailConnection, refreshAccessToken, sendGmailMessage, fetchProfileByFirebaseUid } from "./gmailBridge";
 import { verifyFirebaseToken } from "./supabaseTokenBridge";
+import { withEmailLog, routedRecipientsServer } from "./notificationLogServer";
 import { localISODate } from "@/lib/localDate";
 
 type AlertType = "missing_clock_in" | "missing_clock_out";
@@ -351,7 +352,9 @@ export async function runAttendanceAlertCheck(
     return leader?.profile_id ?? null;
   }
 
-  // Per-company HR/Finance recipient list.
+  // Per-company HR/Finance recipient list. Set in Admin → Notification
+  // Organizer → Routing ("attendance_grace_alert"); the built-in role list
+  // below is only the fallback if routing can't be read.
   const notifyRolesByCompany = new Map<string, Set<string>>();
   profiles.forEach((p) => {
     const roles = [p.role, ...(p.extra_roles ?? [])].map((r) => normalizeRole(r));
@@ -360,6 +363,14 @@ export async function runAttendanceAlertCheck(
       notifyRolesByCompany.get(p.company_id)!.add(p.id);
     }
   });
+  for (const companyId of new Set(profiles.map((p) => p.company_id))) {
+    try {
+      const routed = await routedRecipientsServer({ supabaseUrl, serviceKey: supabaseServiceKey }, companyId, "attendance_grace_alert");
+      notifyRolesByCompany.set(companyId, new Set(routed.map((r) => r.id)));
+    } catch (e) {
+      console.warn("[attendance-alerts] routing lookup failed, using built-in roles:", e);
+    }
+  }
 
   function resolveManagerId(p: ServerProfile): string | null {
     if (isCsrRole(p.role, p.extra_roles)) {
@@ -597,7 +608,11 @@ export async function runAttendanceAlertCheck(
           }
           lines.push("This is an early heads-up before their grace time runs out — no action needed if they're already on their way.");
           const subject = `Attendance grace warning — ${dateISO}`;
-          await sendGmailMessage(accessToken, fromEmail, manager.email, subject, lines.join("\n"));
+          const toEmail = manager.email;
+          await withEmailLog(
+            { supabaseUrl, serviceKey: supabaseServiceKey, companyId: info.companyId, eventKey: "email.attendance_grace", to: toEmail, subject, recipientId: managerId },
+            () => sendGmailMessage(accessToken, fromEmail, toEmail, subject, lines.join("\n"))
+          );
           summary.graceWarningEmailsSent++;
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);

@@ -29,6 +29,7 @@
 import { readAdminPasswordEnv, getIdentityToolkitAccessToken, setUserPassword } from "./adminPasswordBridge";
 import { resolveDefaultPassword, getRandomResetEnabled, generateRandomPassword } from "./defaultPasswordBridge";
 import { readEnv as readGmailEnv, fetchGmailConnection, refreshAccessToken, sendGmailMessage, type Region } from "./gmailBridge";
+import { withEmailLog, routedRecipientsServer } from "./notificationLogServer";
 
 interface EnvBag {
   supabaseUrl: string;
@@ -144,12 +145,18 @@ function emailBody(name: string, password: string, random = false): string {
 
 async function notifyIt(env: EnvBag, companyId: string, senderName: string, body: string): Promise<void> {
   try {
-    const res = await sbFetch(env, `profiles?company_id=eq.${companyId}&is_active=eq.true&select=id,role,extra_roles`);
-    if (!res.ok) return;
-    const rows: { id: string; role: string; extra_roles: string[] | null }[] = await res.json();
-    const ids = rows
-      .filter((r) => [r.role, ...(r.extra_roles ?? [])].some((v) => IT_TICKET_NOTIFY_ROLE_CODES.has(String(v ?? "").trim().toUpperCase())))
-      .map((r) => r.id);
+    // Who gets it: Admin → Notification Organizer → Routing ("it_password_reset_request", IT + Admin + Super Admin by default).
+    let ids: string[];
+    try {
+      ids = (await routedRecipientsServer({ supabaseUrl: env.supabaseUrl, serviceKey: env.supabaseServiceKey }, companyId, "it_password_reset_request")).map((r) => r.id);
+    } catch {
+      const res = await sbFetch(env, `profiles?company_id=eq.${companyId}&is_active=eq.true&select=id,role,extra_roles`);
+      if (!res.ok) return;
+      const rows: { id: string; role: string; extra_roles: string[] | null }[] = await res.json();
+      ids = rows
+        .filter((r) => [r.role, ...(r.extra_roles ?? [])].some((v) => IT_TICKET_NOTIFY_ROLE_CODES.has(String(v ?? "").trim().toUpperCase())))
+        .map((r) => r.id);
+    }
     await Promise.all(
       ids.map((id) =>
         sbFetch(env, "notifications", {
@@ -317,7 +324,10 @@ export async function handlePasswordResetRequest(request: Request, env?: Record<
         return json({ error: "Couldn't create a code right now — try again, or contact IT on Discord." }, 500);
       }
       try {
-        await sendGmailMessage(sender.accessToken, sender.fromEmail, e, "Password Reset Code AHS", codeEmailBody(name, code));
+        await withEmailLog(
+          { supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: profile.company_id, eventKey: "it.password_reset_email", to: e, subject: "Password Reset Code AHS", recipientId: profile.id },
+          () => sendGmailMessage(sender.accessToken, sender.fromEmail, e, "Password Reset Code AHS", codeEmailBody(name, code))
+        );
       } catch (err) {
         console.error("[password-reset-request] code email failed:", err);
         return json({ error: "Couldn't send the code email — try again, or contact IT on Discord." }, 502);
@@ -365,7 +375,10 @@ export async function handlePasswordResetRequest(request: Request, env?: Record<
     // 3. Email it to the address on file.
     let emailed = true;
     try {
-      await sendGmailMessage(sender.accessToken, sender.fromEmail, e, "Password Reset AHS", emailBody(name, defaultPassword, randomMode));
+      await withEmailLog(
+        { supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: profile.company_id, eventKey: "it.password_reset_email", to: e, subject: "Password Reset AHS", recipientId: profile.id },
+        () => sendGmailMessage(sender.accessToken, sender.fromEmail, e, "Password Reset AHS", emailBody(name, defaultPassword, randomMode))
+      );
     } catch (err) {
       emailed = false;
       console.error("[password-reset-request] email failed:", err);

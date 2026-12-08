@@ -23,6 +23,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import { db, isFirebaseReady } from "./config";
+import { logSends } from "../supabase/notificationLog";
 
 export type NotifKind =
   | "system"
@@ -73,6 +74,18 @@ export async function sendNotification(
   const cleanPayload = Object.fromEntries(
     Object.entries(payload).filter(([, v]) => v !== undefined)
   ) as typeof payload;
+  // Notification Organizer log (best-effort, never changes the send).
+  const preview = [payload.title, payload.body].filter(Boolean).join(" — ");
+  const log = (uid: string, err?: unknown) =>
+    void logSends([{
+      channel: "in_app_firebase",
+      status: err ? "failed" : "sent",
+      source: "firebase-sender",
+      recipientRef: uid,
+      body: preview,
+      linkTo: payload.link ?? null,
+      error: err ? (err instanceof Error ? err.message : String(err)) : null,
+    }]);
   await Promise.all(
     recipientUids.map((uid) =>
       addDoc(collection(db!, "notifications", uid, "items"), {
@@ -80,7 +93,10 @@ export async function sendNotification(
         uid,
         isRead: false,
         createdAt: serverTimestamp(),
-      })
+      }).then(
+        (ref) => { log(uid); return ref; },
+        (err) => { log(uid, err); throw err; }
+      )
     )
   );
 }

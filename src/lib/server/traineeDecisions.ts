@@ -32,6 +32,7 @@
 import { verifyFirebaseToken } from "./supabaseTokenBridge";
 import { DEFAULT_ATTENDANCE_TIMEZONE, nowInTimezone } from "../attendanceGrace";
 import { HIRE_NOTIFICATION_EXTRA_RECIPIENT_IDS } from "../hireNotificationRecipients";
+import { routedRecipientsServer } from "./notificationLogServer";
 import {
   addDaysISO,
   buildTraineeDecisionQueue,
@@ -317,11 +318,18 @@ export async function handleTraineeDecisionRequest(request: Request, env: Record
       const hrIds = (await hrRecipientIds(rest, item.companyId)).filter((id) => id !== caller.id);
       await notify(rest, hrIds.map((id) => ({ company_id: item.companyId, recipient_id: id, sender_id: caller.id, sender_name: callerName, body: hrBody, link_to: TRAINING_LIST_LINK })));
       if (choice === "hire" && item.candidateId) {
-        const managers = await rest.get<{ id: string }>(
-          `profiles?select=id&company_id=eq.${item.companyId}&is_active=eq.true&role=in.(BRANCH_MANAGER,SENIOR_BRANCH_MANAGER)`,
-        );
-        const extras = await rest.get<{ id: string }>(`profiles?select=id&company_id=eq.${item.companyId}&id=in.(${HIRE_NOTIFICATION_EXTRA_RECIPIENT_IDS.join(",")})`);
-        const ids = new Set([...managers, ...extras].map((r) => r.id));
+        // Who gets it: Admin → Notification Organizer → Routing ("hr_candidate_hired").
+        let ids: Set<string>;
+        try {
+          const key = (rest.headers as Record<string, string>).apikey;
+          ids = new Set((await routedRecipientsServer({ supabaseUrl: rest.url, serviceKey: key }, item.companyId, "hr_candidate_hired")).map((r) => r.id));
+        } catch {
+          const managers = await rest.get<{ id: string }>(
+            `profiles?select=id&company_id=eq.${item.companyId}&is_active=eq.true&role=in.(BRANCH_MANAGER,SENIOR_BRANCH_MANAGER)`,
+          );
+          const extras = await rest.get<{ id: string }>(`profiles?select=id&company_id=eq.${item.companyId}&id=in.(${HIRE_NOTIFICATION_EXTRA_RECIPIENT_IDS.join(",")})`);
+          ids = new Set([...managers, ...extras].map((r) => r.id));
+        }
         ids.delete(caller.id);
         const body = `🎉 ${item.name} was hired${item.position ? ` as ${item.position}` : ""}${item.branch ? ` (${item.branch})` : ""} — starting ${fmt(date)}.`;
         await notify(rest, [...ids].map((id) => ({ company_id: item.companyId, recipient_id: id, sender_id: caller.id, sender_name: callerName, body, link_to: `/m/hr/hr-dashboard?tab=hiring&viewCvCandidateId=${item.candidateId}` })));

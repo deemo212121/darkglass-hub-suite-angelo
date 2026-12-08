@@ -7,7 +7,6 @@
  */
 import { supabase } from "./client";
 import { createNotification } from "./notifications";
-import { getCompanyHrRoleProfileIds } from "./hrRoleNotify";
 import { createSignableDocument, getSignableDocumentsForRecipient, type SignableDocument } from "./signableDocuments";
 import { getOrCreateDmThread, sendMessage } from "./messaging";
 import { logActivity } from "./hrActivityLog";
@@ -191,10 +190,12 @@ export async function notifyHrOfNewInconsistencies(input: { docId: string; profi
       ...(missingParts.length ? [`${parts.length ? "and it's" : "is"} missing information — ${missingParts.join("; ")}`] : []),
     ].join(" ");
     const body = `Form check: ${input.signerName || "Someone"}'s ${signed?.label ?? "form"} ${what}. Review it on HR Paperworks → Form Inconsistencies.`;
-    const hrIds = (await getCompanyHrRoleProfileIds()).filter((id) => id !== input.profileId);
+    // Who gets it: Admin → Notification Organizer → Routing ("hr_form_inconsistency").
+    const { routedRecipientIds } = await import("@/lib/notify");
+    const hrIds = await routedRecipientIds("hr_form_inconsistency", [input.profileId]);
     await Promise.all(
       hrIds.map((recipientId) =>
-        createNotification({ recipientId, senderId: input.profileId, senderName: input.signerName || null, body, linkTo: FORM_INCONSISTENCIES_LINK }).catch((err) =>
+        createNotification({ recipientId, senderId: input.profileId, senderName: input.signerName || null, body, linkTo: FORM_INCONSISTENCIES_LINK, eventKey: "hr.form_inconsistency" }).catch((err) =>
           console.error("[formConsistency] notify failed", recipientId, err),
         ),
       ),

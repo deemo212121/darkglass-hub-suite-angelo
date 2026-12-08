@@ -86,6 +86,13 @@ export async function createItTicket(input: { subject: string; description: stri
 const IT_TICKET_NOTIFY_ROLE_CODES = new Set<string>(["IT", "ADMIN", "SUPERADMIN"]);
 
 async function findItTicketNotifyRecipientIds(): Promise<string[]> {
+  // Who gets it: Admin → Notification Organizer → Routing ("it_ticket_new", IT + Admin + Super Admin by default).
+  const { routedRecipientIds } = await import("@/lib/notify");
+  return routedRecipientIds("it_ticket_new");
+}
+
+/** Former role lookup, kept for reference / fallback. */
+export async function findItTicketNotifyRecipientIdsLegacy(): Promise<string[]> {
   const { data, error } = await supabase
     .from("profiles")
     .select("id, role, extra_roles")

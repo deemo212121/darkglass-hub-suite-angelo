@@ -48,6 +48,7 @@
  *     to have seen it without opening).
  */
 import { getGoogleAccessToken, uploadFileToStorage } from "./jotformBridge";
+import { bellForNonHrRecipients, routedRecipientsServer } from "./notificationLogServer";
 
 interface EnvBag {
   supabaseUrl: string;
@@ -132,6 +133,13 @@ function sv(s: string) {
 
 /** Same lookup pattern as findHrFirebaseUids in customFormsBridge.ts/jotformBridge.ts, duplicated locally rather than shared — see those files' header comments on why each bridge stays self-contained. */
 async function findLiveChatNotifyFirebaseUids(env: EnvBag, companyId: string): Promise<string[]> {
+  // Who gets it: Admin → Notification Organizer → Routing ("live_chat_new"); the role list above is the fallback.
+  try {
+    const routed = await routedRecipientsServer({ supabaseUrl: env.supabaseUrl, serviceKey: env.supabaseServiceKey }, companyId, "live_chat_new");
+    return routed.map((p) => p.firebase_uid).filter((uid): uid is string => Boolean(uid));
+  } catch {
+    /* fall through to the built-in role list */
+  }
   const url =
     `${env.supabaseUrl}/rest/v1/profiles?select=firebase_uid,role,extra_roles` +
     `&company_id=eq.${encodeURIComponent(companyId)}&is_active=eq.true`;
@@ -173,6 +181,14 @@ async function notifyNewLiveChatInquiry(env: EnvBag, companyId: string, sessionI
     const accessToken = await getGoogleAccessToken(env.serviceAccountEmail, env.privateKey);
     const uids = await findLiveChatNotifyFirebaseUids(env, companyId);
     const detail = [concern, appliance].filter(Boolean).join(" — ");
+    // CSR / BizOps / Admin can't see the Firebase bell (HR-only) — give them the normal bell.
+    await bellForNonHrRecipients({ supabaseUrl: env.supabaseUrl, serviceKey: env.supabaseServiceKey }, companyId, uids, {
+      title: "New Live Chat inquiry",
+      body: `${visitorName || "A visitor"}${detail ? `: ${detail}` : ""}`,
+      link: "/m/dashboard/live-chat-support",
+      eventKey: "admin.live_chat_new",
+      idempotencyKey: `livechat_${sessionId}`,
+    });
     await Promise.all(
       uids.map((uid) =>
         writeLiveChatNotification(env, accessToken, uid, `livechat_${sessionId}`, {

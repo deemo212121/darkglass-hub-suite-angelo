@@ -4,7 +4,7 @@
  * Wraps any async call (ServicePower, Marcone, Supabase, etc.) and tracks
  * per-endpoint failure streaks. When the same endpoint fails repeatedly
  * within a short window, it notifies the company's admins + parts /
- * claims managers via the existing Firebase notification channel so they
+ * claims managers via the normal bell (see notify.ts) so they
  * can investigate before users start reporting the outage.
  *
  * Usage:
@@ -18,7 +18,6 @@
  * so transient blips don't pile up.
  */
 
-import type { NotifKind } from "./firebase/notifications";
 
 interface StreakState {
   /** Number of consecutive failures since the last success. */
@@ -39,14 +38,12 @@ const FAILURE_THRESHOLD = 3;
 const NOTIFY_THROTTLE_MS = 10 * 60 * 1000;
 
 /**
- * Roles that should hear about API outages. Tuned to the existing
- * roleLabels list — admins + the people who actually use the API
- * (parts / claims) so they can swap modes / pause the syncs.
+ * Who hears about API outages is set in Admin → Notification Organizer →
+ * Routing (trigger "api_health_alert": Admin, Manager, Claims Manager,
+ * Parts Manager by default, plus Extra people — migration 0504 put the
+ * former hard-coded Naveen / Ian / Tina there).
  */
-const ALERT_ROLES = ["Admin", "Manager", "Claims Manager", "Parts Manager"];
-
-/** Optional named users to always alert in addition to roles. */
-const ALERT_USERS = ["Naveen", "Ian", "Tina"];
+const ALERT_TRIGGER = "api_health_alert";
 
 interface RunOptions {
   /**
@@ -84,27 +81,19 @@ async function notifyAdmins(
 ): Promise<void> {
   if (!companyId) return;
   try {
-    const { sendNotificationToRole, sendNotificationToUsers } = await import(
-      "./firebase/notifications"
-    );
-    const payload = {
-      kind: "system" as NotifKind,
-      title: `API failing: ${endpoint}`,
-      body:
-        `${endpoint} has failed ${state.count} times in a row. ` +
-        `Latest error: ${state.lastError || "(no message)"}. ` +
-        `First failure ${Math.round((Date.now() - state.firstFailureAt) / 1000)}s ago.`,
-    };
-    await Promise.all([
-      ...ALERT_ROLES.map((role) =>
-        sendNotificationToRole(role, companyId, payload).catch((e) =>
-          console.warn(`[apiHealth] notify role ${role} failed:`, e),
-        ),
-      ),
-      sendNotificationToUsers(ALERT_USERS, companyId, payload).catch((e) =>
-        console.warn("[apiHealth] notify users failed:", e),
-      ),
-    ]);
+    const { notifyTrigger } = await import("./notify");
+    const body =
+      `API failing: ${endpoint} — ${endpoint} has failed ${state.count} times in a row. ` +
+      `Latest error: ${state.lastError || "(no message)"}. ` +
+      `First failure ${Math.round((Date.now() - state.firstFailureAt) / 1000)}s ago.`;
+    // One alert per endpoint per 10 minutes per person, even when several
+    // open browsers hit the same outage at once.
+    const bucket = Math.floor(Date.now() / NOTIFY_THROTTLE_MS);
+    await notifyTrigger(ALERT_TRIGGER, "system.api_health", {
+      senderName: "API Monitor",
+      body,
+      idempotencyKey: `api_health:${endpoint}:${bucket}`,
+    });
   } catch (err) {
     console.warn("[apiHealth] admin notification failed:", err);
   }

@@ -39,6 +39,7 @@
  */
 import { getGoogleAccessToken, uploadFileToStorage } from "./jotformBridge";
 import { describeDevice } from "@/lib/deviceLabel";
+import { bellForNonHrRecipients } from "./notificationLogServer";
 
 function sv(s: string) {
   return { stringValue: s };
@@ -354,7 +355,13 @@ export async function handleSignableDocumentsRequest(request: Request, env?: Rec
         fetchNotifyHrOnWarningFormSetting(envBag, doc.company_id),
       ]);
 
-      if (creatorFirebaseUid) await writeSignableDocNotification(envBag, accessToken, creatorFirebaseUid, doc.id, notifyFields);
+      if (creatorFirebaseUid) {
+        // A non-HR sender (e.g. a manager) can't see the Firebase bell — give them the normal bell too.
+        await bellForNonHrRecipients({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey }, doc.company_id, [creatorFirebaseUid], {
+          ...notifyFields, eventKey: "hr.signable_doc_signed", idempotencyKey: `signed_${doc.id}`,
+        });
+        await writeSignableDocNotification(envBag, accessToken, creatorFirebaseUid, doc.id, notifyFields);
+      }
 
       // Opt-in broadcast — see Notifications Settings (migration 0090).
       if (notifyHrEnabled && hrFirebaseUids.length > 0) {

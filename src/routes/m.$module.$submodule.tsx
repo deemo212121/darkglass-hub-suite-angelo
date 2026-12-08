@@ -40,6 +40,7 @@ const DailyActivityPage = lazy(() => import("@/components/DailyActivityPage").th
 const PaystubsPage = lazy(() => import("@/components/PaystubsPage").then((m) => ({ default: m.PaystubsPage })));
 const TriageDashboardPage = lazy(() => import("@/components/TriageDashboardPage").then((m) => ({ default: m.TriageDashboardPage })));
 const UniversalActivityLogPage = lazy(() => import("@/components/UniversalActivityLogPage").then((m) => ({ default: m.UniversalActivityLogPage })));
+const NotificationOrganizerPage = lazy(() => import("@/components/NotificationOrganizerPage").then((m) => ({ default: m.NotificationOrganizerPage })));
 const IncentivesPage = lazy(() => import("@/components/IncentivesPage").then((m) => ({ default: m.IncentivesPage })));
 const ReportsLibraryPage = lazy(() => import("@/components/ReportsLibraryPage").then((m) => ({ default: m.ReportsLibraryPage })));
 const PayrollLocksPage = lazy(() => import("@/components/PayrollLocksPage").then((m) => ({ default: m.PayrollLocksPage })));
@@ -803,6 +804,8 @@ function SubModule() {
         ? <TechnicianWhereaboutsPage mod={mod} sub={sub} />
         : (sub as any).custom === "universal-activity-log"
         ? <UniversalActivityLogPage mod={mod} sub={sub} />
+        : (sub as any).custom === "notification-organizer"
+        ? <NotificationOrganizerPage mod={mod} sub={sub} />
         : (sub as any).custom === "incentives"
         ? <IncentivesPage mod={mod} sub={sub} />
         : (sub as any).custom === "reports-library"

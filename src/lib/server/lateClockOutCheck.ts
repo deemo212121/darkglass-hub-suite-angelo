@@ -32,6 +32,7 @@
 import { timezoneForBranch, nowInTimezone, DEFAULT_ATTENDANCE_TIMEZONE } from "../attendanceGrace";
 import { TECHNICIAN_PAY_ROLES, normalizeRole } from "../roleLabels";
 import { branchMatchKey } from "../branchName";
+import { routedRecipientsServer } from "./notificationLogServer";
 
 const EXTENSION_MINUTES = 10;
 // HR is only alerted past this many minutes over the expected Time Out
@@ -217,15 +218,20 @@ export async function runLateClockOutCheck(env: Record<string, string | undefine
     return rows[0]?.id ?? null; // null = another run already recorded it
   };
 
+  // Who gets it: Admin → Notification Organizer → Routing ("attendance_late_clock_out",
+  // HR + HR Manager by default). The built-in HR filter is the fallback if routing can't be read.
   const hrByCompany = new Map<string, string[]>();
-  const hrFor = (companyId: string) => {
+  const hrFor = async (companyId: string) => {
     if (!hrByCompany.has(companyId)) {
-      hrByCompany.set(
-        companyId,
-        profiles
+      let ids: string[];
+      try {
+        ids = (await routedRecipientsServer({ supabaseUrl: supabaseUrl!, serviceKey: serviceKey! }, companyId, "attendance_late_clock_out")).map((r) => r.id);
+      } catch {
+        ids = profiles
           .filter((x) => x.company_id === companyId && x.is_active && [x.role, ...(x.extra_roles ?? [])].some((r) => ["HR", "HR_MANAGER"].includes(normalizeRole(r))))
-          .map((x) => x.id),
-      );
+          .map((x) => x.id);
+      }
+      hrByCompany.set(companyId, ids);
     }
     return hrByCompany.get(companyId)!;
   };
@@ -326,7 +332,7 @@ export async function runLateClockOutCheck(env: Record<string, string | undefine
       `Please check their tickets first: a job finished without tapping Work Done makes the day look shorter than it was.\n` +
       items.map((i) => `• ${i.line}`).join("\n");
     let sent = 0;
-    for (const hrId of hrFor(companyId)) {
+    for (const hrId of await hrFor(companyId)) {
       const res = await fetch(`${supabaseUrl}/rest/v1/notifications`, {
         method: "POST",
         headers,

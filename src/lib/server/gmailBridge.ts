@@ -38,6 +38,7 @@
  *    to a plain-text numbers summary.
  */
 
+import { withEmailLog } from "./notificationLogServer";
 import { withIncludedRoles } from "../roleLabels";
 import { resolveDefaultPassword } from "./defaultPasswordBridge";
 import { verifyFirebaseToken } from "./supabaseTokenBridge";
@@ -753,11 +754,11 @@ export async function handleGmailRequest(request: Request, env?: Record<string, 
           "If you have any questions about your payslip, please contact HR or Finance.",
         ].join("\n");
         const filename = `Payslip-${periodStart}-to-${periodEnd}.pdf`;
-        await sendGmailMessageWithAttachment(accessToken, fromEmail, target.email, subject, body, {
+        await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.payslip", to: target.email, subject, recipientId: target.id }, () => sendGmailMessageWithAttachment(accessToken, fromEmail, target.email, subject, body, {
           filename,
           mimeType: "application/pdf",
           base64Data: pdfBase64,
-        });
+        }));
       } else {
         // Fallback: no PDF supplied, send the same plain-text summary as before.
         const body = [
@@ -772,7 +773,7 @@ export async function handleGmailRequest(request: Request, env?: Record<string, 
           "",
           "If you have any questions about your payslip, please contact HR or Finance.",
         ].join("\n");
-        await sendGmailMessage(accessToken, fromEmail, target.email, subject, body);
+        await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.payslip", to: target.email, subject, recipientId: target.id }, () => sendGmailMessage(accessToken, fromEmail, target.email, subject, body));
       }
 
       return json({ ok: true, sentTo: target.email, region });
@@ -845,7 +846,7 @@ export async function handleGmailRequest(request: Request, env?: Record<string, 
         throw err;
       }
       const fromEmail = connection.connectedEmail || "me";
-      await sendGmailMessage(accessToken, fromEmail, to, subject, body, ccHeader || undefined);
+      await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.dropship_request", to: to, subject }, () => sendGmailMessage(accessToken, fromEmail, to, subject, body, ccHeader || undefined));
 
       return json({ ok: true, sentTo: to });
     } catch (err) {
@@ -967,7 +968,7 @@ export async function handleGmailRequest(request: Request, env?: Record<string, 
         throw err;
       }
       const fromEmail = connection.connectedEmail || "me";
-      await sendGmailMessage(accessToken, fromEmail, to, subject, body, ccHeader || undefined);
+      await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.it_ticket", to: to, subject }, () => sendGmailMessage(accessToken, fromEmail, to, subject, body, ccHeader || undefined));
 
       return json({ ok: true, sentTo: to, sentFrom: fromEmail });
     } catch (err) {
@@ -1030,7 +1031,7 @@ export async function handleGmailRequest(request: Request, env?: Record<string, 
       ]
         .filter((line): line is string => line !== null)
         .join("\n");
-      await sendGmailMessage(accessToken, fromEmail, target.email, subject, body);
+      await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.account_details", to: target.email, subject, recipientId: target.id }, () => sendGmailMessage(accessToken, fromEmail, target.email, subject, body));
 
       return json({ ok: true, sentTo: target.email });
     } catch (err) {
@@ -1094,9 +1095,9 @@ export async function handleGmailRequest(request: Request, env?: Record<string, 
         // Stops rather than quietly sending without it — HR asked for this signature.
         const signature = await resolveHiringSignature(envBag, caller, signatureId);
         if (!signature.ok) return json({ error: signature.error }, signature.status);
-        await sendGmailMessageWithSignature(sender.accessToken, sender.fromEmail, to, subject, body, cc, signature.image);
+        await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.candidate", to: to, subject }, () => sendGmailMessageWithSignature(sender.accessToken, sender.fromEmail, to, subject, body, cc, signature.image));
       } else {
-        await sendGmailMessage(sender.accessToken, sender.fromEmail, to, subject, body, cc);
+        await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.candidate", to: to, subject }, () => sendGmailMessage(sender.accessToken, sender.fromEmail, to, subject, body, cc));
       }
       return json({ ok: true, sentTo: to, sentFrom: sender.fromEmail });
     } catch (err) {
@@ -1160,7 +1161,7 @@ export async function handleGmailRequest(request: Request, env?: Record<string, 
         "",
         "No action is needed right now. If you weren't expecting this, please reply to this email or contact IT.",
       ].join("\n");
-      await sendGmailMessage(accessToken, fromEmail, manager.email, subject, body);
+      await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.attendance_enrollment", to: manager.email, subject, recipientId: manager.id }, () => sendGmailMessage(accessToken, fromEmail, manager.email, subject, body));
 
       return json({ ok: true, sentTo: manager.email });
     } catch (err) {
@@ -1228,7 +1229,7 @@ export async function handleGmailRequest(request: Request, env?: Record<string, 
         "",
         "This is what a real grace-warning email looks like.",
       ].join("\n");
-      await sendGmailMessage(accessToken, fromEmail, manager.email, subject, body);
+      await withEmailLog({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey, companyId: caller.companyId, eventKey: "email.attendance_grace", to: manager.email, subject, recipientId: manager.id, isTest: true }, () => sendGmailMessage(accessToken, fromEmail, manager.email, subject, body));
 
       return json({ ok: true, sentTo: manager.email });
     } catch (err) {

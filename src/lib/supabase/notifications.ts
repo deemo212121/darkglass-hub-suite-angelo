@@ -52,23 +52,57 @@ export async function getMyNotifications(profileId: string, limit = 30): Promise
   return (data ?? []).map(mapRow);
 }
 
-/** Send a bell notification to one recipient. */
+// Set once a send finds the 0504 columns missing, so later sends skip them.
+let tagColumnsMissing = false;
+
+/**
+ * Send a bell notification to one recipient.
+ *
+ * Optional (Notification Organizer, migration 0504):
+ *  - eventKey: the registry event (src/lib/notificationRegistry.ts) it belongs to
+ *  - idempotencyKey: the same key never lands twice for one person (a repeat is skipped quietly)
+ *  - isTest: a test send from the Organizer
+ * A failed send is recorded in the Organizer's log before the error is thrown as before.
+ */
 export async function createNotification(input: {
   recipientId: string;
   senderId: string | null;
   senderName: string | null;
   body: string;
   linkTo?: string | null;
+  eventKey?: string | null;
+  idempotencyKey?: string | null;
+  isTest?: boolean;
 }): Promise<void> {
-  const { error } = await supabase.from("notifications").insert({
+  const base = {
     recipient_id: input.recipientId,
     sender_id: input.senderId,
     sender_name: input.senderName,
     body: input.body,
     link_to: input.linkTo || null,
-  });
+  };
+  const tags: Record<string, unknown> = {};
+  if (input.eventKey) tags.event_key = input.eventKey;
+  if (input.idempotencyKey) tags.idempotency_key = input.idempotencyKey;
+  if (input.isTest) tags.is_test = true;
+  const hasTags = Object.keys(tags).length > 0 && !tagColumnsMissing;
+
+  let { error } = await supabase.from("notifications").insert(hasTags ? { ...base, ...tags } : base);
+  // 0504 not run yet: send without the tags rather than not at all.
+  if (error && hasTags && /(event_key|idempotency_key|is_test)/.test(error.message)) {
+    tagColumnsMissing = true;
+    ({ error } = await supabase.from("notifications").insert(base));
+  }
   if (error) {
+    // Same alert already delivered to this person (idempotency key) — not a failure.
+    if (input.idempotencyKey && (error as { code?: string }).code === "23505") return;
     console.error("createNotification error:", error.message);
+    const { logSends } = await import("./notificationLog");
+    void logSends([{
+      channel: "in_app", status: "failed", source: "bell-sender", eventKey: input.eventKey ?? null,
+      recipientId: input.recipientId, senderId: input.senderId, senderName: input.senderName,
+      body: input.body, linkTo: input.linkTo ?? null, error: error.message,
+    }]);
     throw new Error(error.message);
   }
 }

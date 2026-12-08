@@ -13,6 +13,7 @@
  */
 import { supabase } from "./client";
 import { getOrCreateDmThread, sendMessage } from "./messaging";
+import { logSends } from "./notificationLog";
 
 export async function getCompanyHrRoleProfileIds(): Promise<string[]> {
   const { data, error } = await supabase
@@ -36,15 +37,22 @@ export async function getCompanyHrRoleProfileIds(): Promise<string[]> {
  * app's "notify" calls).
  */
 export async function notifyHrRoleUsers(senderId: string, senderName: string, excludeIds: string[], body: string): Promise<void> {
-  const hrIds = await getCompanyHrRoleProfileIds();
+  // Who gets it: Admin → Notification Organizer → Routing ("hr_form_signed", HR + HR Manager by default).
+  const { routedRecipientIds } = await import("@/lib/notify");
+  const hrIds = await routedRecipientIds("hr_form_signed");
   const targets = hrIds.filter((id) => id !== senderId && !excludeIds.includes(id));
   await Promise.all(
     targets.map(async (hrId) => {
       try {
         const thread = await getOrCreateDmThread(senderId, hrId);
         await sendMessage({ dmThreadId: thread.id, senderId, senderName, body });
+        void logSends([{ channel: "dm", status: "sent", source: "hr-dm-sender", recipientId: hrId, senderId, senderName, body }]);
       } catch (err) {
         console.error("[notifyHrRoleUsers] failed to notify", hrId, err);
+        void logSends([{
+          channel: "dm", status: "failed", source: "hr-dm-sender", recipientId: hrId, senderId, senderName, body,
+          error: err instanceof Error ? err.message : String(err),
+        }]);
       }
     })
   );

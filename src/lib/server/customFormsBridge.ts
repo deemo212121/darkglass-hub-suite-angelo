@@ -43,6 +43,7 @@ import { postDiscordSubmissionNotice, postDiscordTestMessage } from "./discordNo
 // keeps that decoupling obvious rather than incidental.
 import type { CustomFormField } from "@/lib/formElements/types";
 import type { DocumentTemplate } from "@/lib/documentTemplates/types";
+import { bellForNonHrRecipients, routedRecipientsServer } from "./notificationLogServer";
 
 function sv(s: string) {
   return { stringValue: s };
@@ -173,7 +174,13 @@ async function findHrFirebaseUids(env: EnvBag, companyId: string): Promise<strin
 /** A form with no explicit picks (see CustomFormBuilder.tsx's "Set Notifications" picker) falls back to the existing default — every HR/Admin/Manager account. Picking specific people narrows that down to just them for that one form. */
 async function resolveNotifyRecipients(env: EnvBag, companyId: string, explicitUids: string[] | null | undefined): Promise<string[]> {
   if (explicitUids && explicitUids.length > 0) return explicitUids;
-  return findHrFirebaseUids(env, companyId);
+  // Who gets it: Admin → Notification Organizer → Routing ("custom_form_submission"); built-in HR list is the fallback.
+  try {
+    const routed = await routedRecipientsServer({ supabaseUrl: env.supabaseUrl, serviceKey: env.supabaseServiceKey }, companyId, "custom_form_submission");
+    return routed.map((p) => p.firebase_uid).filter((uid): uid is string => Boolean(uid));
+  } catch {
+    return findHrFirebaseUids(env, companyId);
+  }
 }
 
 async function writeNotification(env: EnvBag, accessToken: string, uid: string, docId: string, fields: { title: string; body: string; formId: string; submissionId: string; link: string }): Promise<void> {
@@ -235,6 +242,9 @@ export async function handleCustomFormsRequest(request: Request, env?: Record<st
       const hrUids = await resolveNotifyRecipients(envBag, submission.companyId, formExtras.notifyFirebaseUids);
       const dedupeId = `customform_${body.submissionId}`;
       const link = `/m/hr/hr-dashboard?tab=customForms`;
+      await bellForNonHrRecipients({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey }, submission.companyId, hrUids, {
+        title: submission.formTitle, body: `Submitted by ${submission.submitterName || "Someone"}`, link, eventKey: "hr.custom_form_submission", idempotencyKey: dedupeId,
+      });
       await Promise.all(
         hrUids.map((uid) =>
           writeNotification(envBag, accessToken, uid, dedupeId, {
@@ -330,6 +340,9 @@ export async function handleCustomFormsRequest(request: Request, env?: Record<st
       const hrUids = await resolveNotifyRecipients(envBag, form.company_id, form.notify_firebase_uids);
       const dedupeId = `customform_${submissionId}`;
       const link = `/m/hr/hr-dashboard?tab=customForms`;
+      await bellForNonHrRecipients({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey }, form.company_id, hrUids, {
+        title: form.title, body: `Submitted by ${submitterName || "Someone"}`, link, eventKey: "hr.custom_form_submission", idempotencyKey: dedupeId,
+      });
       await Promise.all(
         hrUids.map((uid) =>
           writeNotification(envBag, accessToken!, uid, dedupeId, {

@@ -48,6 +48,7 @@
 
 import { withIncludedRoles } from "../roleLabels";
 import { readEnv, fetchGmailConnection, refreshAccessToken, sendGmailMessage } from "./gmailBridge";
+import { withEmailLog } from "./notificationLogServer";
 
 interface AlertSummary {
   tripsChecked: number;
@@ -311,7 +312,10 @@ export async function runFlashTechOpenAlertCheck(
         const body = bodyLines.join("\n");
         try {
           const [firstRecipient, ...rest] = recipients;
-          await sendGmailMessage(accessToken, fromEmail, firstRecipient, subject, body, rest.join(",") || undefined);
+          await withEmailLog(
+            { supabaseUrl, serviceKey: supabaseServiceKey, companyId, eventKey: "flashtech.trip_open", to: recipients.join(", "), subject, isTest: !!simulate },
+            () => sendGmailMessage(accessToken, fromEmail, firstRecipient, subject, body, rest.join(",") || undefined)
+          );
           if (!simulate) {
             await fetch(`${supabaseUrl}/rest/v1/flash_tech_trips?id=eq.${t.id}`, {
               method: "PATCH",

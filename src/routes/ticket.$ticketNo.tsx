@@ -5035,20 +5035,18 @@ function TicketDetailsPage() {
   const notifyUnauthorizedPartEdit = useCallback(async (attemptedRow: PartTransactionRow | null) => {
     if (!currentCompanyId) return;
     try {
-      const { sendNotificationToUsers } = await import("@/lib/firebase/notifications");
-      await sendNotificationToUsers(
-        ["Naveen", "Ian", "Tina"],
-        currentCompanyId,
-        {
-          title: "Locked ticket: unauthorized part edit attempt",
-          body:
-            `${currentUserName || currentUserEmail || "A user"} (${currentUserRole || "no role"}) tried to change a part on ticket ${ticketNo} ` +
-            `while it was in status "${ticket?.status || "?"}". ` +
-            (attemptedRow ? `Part: ${attemptedRow.partNo || "(new)"} → ${partDraft.status || "(no status)"}.` : ""),
-          kind: "part_lock_violation",
-          ticketNo,
-        } as any,
-      );
+      // Who gets it: Admin → Notification Organizer → Routing ("locked_ticket_part_edit").
+      // Migration 0504 moved the former hard-coded Naveen / Ian / Tina there as Extra people.
+      const { notifyTrigger } = await import("@/lib/notify");
+      await notifyTrigger("locked_ticket_part_edit", "tickets.locked_part_edit", {
+        senderName: currentUserName || currentUserEmail || null,
+        body:
+          `Locked ticket: unauthorized part edit attempt — ` +
+          `${currentUserName || currentUserEmail || "A user"} (${currentUserRole || "no role"}) tried to change a part on ticket ${ticketNo} ` +
+          `while it was in status "${ticket?.status || "?"}". ` +
+          (attemptedRow ? `Part: ${attemptedRow.partNo || "(new)"} → ${partDraft.status || "(no status)"}.` : ""),
+        linkTo: `/ticket/${ticketNo}`,
+      });
     } catch (err) {
       console.warn("notifyUnauthorizedPartEdit failed:", err);
     }

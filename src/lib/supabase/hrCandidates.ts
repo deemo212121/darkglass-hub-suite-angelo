@@ -12,7 +12,6 @@ import { LOCATIONS_DATA } from "@/lib/zipCoverage";
 import { INACTIVE_BRANCHES, normalizeLocationForRegionMatch } from "@/lib/locations";
 import { storageFileName } from "@/lib/storageFileName";
 import { localISODate } from "@/lib/localDate";
-import { HIRE_NOTIFICATION_EXTRA_RECIPIENT_IDS } from "@/lib/hireNotificationRecipients";
 
 // "training" and "on_hold" added for EOD/EOM hiring reports (0048); "phone_screening",
 // "withdrawn", and "cancelled" added (and "on_hold" removed) by 0221_hr_candidates_status_update.sql.
@@ -567,15 +566,11 @@ export async function notifyOnCandidateHired(
   senderId: string | null,
   senderName: string | null
 ): Promise<void> {
-  const { data: bmSbm, error } = await supabase
-    .from("profiles")
-    .select("id")
-    .in("role", ["BRANCH_MANAGER", "SENIOR_BRANCH_MANAGER"])
-    .eq("is_active", true);
-  if (error) console.error("notifyOnCandidateHired (BM/SBM lookup) error:", error.message);
-
-  const recipientIds = new Set<string>([...(bmSbm ?? []).map((r) => r.id), ...HIRE_NOTIFICATION_EXTRA_RECIPIENT_IDS]);
-  if (senderId) recipientIds.delete(senderId);
+  // Who gets it: Admin → Notification Organizer → Routing ("hr_candidate_hired":
+  // Branch Manager + Senior Branch Manager, plus Extra people — Naveen, Chris
+  // and Lou, formerly hard-coded, are Extra people since migration 0504).
+  const { routedRecipientIds } = await import("@/lib/notify");
+  const recipientIds = new Set<string>(await routedRecipientIds("hr_candidate_hired", [senderId]));
 
   const dateLabel = (() => {
     const d = new Date(startDate);
@@ -586,7 +581,7 @@ export async function notifyOnCandidateHired(
 
   await Promise.all(
     Array.from(recipientIds).map((recipientId) =>
-      createNotification({ recipientId, senderId, senderName, body, linkTo }).catch((err) =>
+      createNotification({ recipientId, senderId, senderName, body, linkTo, eventKey: "hr.candidate_hired" }).catch((err) =>
         console.error(`notifyOnCandidateHired: failed for recipient ${recipientId}:`, err)
       )
     )
@@ -615,17 +610,9 @@ export async function notifyOnCandidateTraining(
     return;
   }
   if (!TRAINING_NOTIFY_POSITIONS.test(candidate.position ?? "")) return;
-  const { data, error } = await supabase
-    .from("profiles")
-    .select("id")
-    .eq("is_active", true)
-    .or("role.eq.SENIOR_MANAGER,extra_roles.cs.{SENIOR_MANAGER}");
-  if (error) {
-    console.error("notifyOnCandidateTraining (Senior Manager lookup) error:", error.message);
-    return;
-  }
-  const recipientIds = new Set((data ?? []).map((r) => r.id as string));
-  if (senderId) recipientIds.delete(senderId);
+  // Who gets it: Admin → Notification Organizer → Routing ("hr_trainee_started", Senior Manager by default).
+  const { routedRecipientIds } = await import("@/lib/notify");
+  const recipientIds = new Set(await routedRecipientIds("hr_trainee_started", [senderId]));
 
   const fmt = (iso: string) => {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
@@ -661,17 +648,9 @@ export async function notifyHrOfNewPhTrainee(
   senderId: string | null,
   senderName: string | null
 ): Promise<void> {
-  const { data, error } = await supabase
-    .from("profiles")
-    .select("id")
-    .eq("is_active", true)
-    .or("role.eq.HR,role.eq.HR_MANAGER,extra_roles.cs.{HR},extra_roles.cs.{HR_MANAGER}");
-  if (error) {
-    console.error("notifyHrOfNewPhTrainee (HR lookup) error:", error.message);
-    return;
-  }
-  const recipientIds = new Set((data ?? []).map((r) => r.id as string));
-  if (senderId) recipientIds.delete(senderId);
+  // Who gets it: Admin → Notification Organizer → Routing ("hr_ph_trainee", HR + HR Manager by default).
+  const { routedRecipientIds } = await import("@/lib/notify");
+  const recipientIds = new Set(await routedRecipientIds("hr_ph_trainee", [senderId]));
 
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trainee.startDate ?? "");
   const starts = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : null;
