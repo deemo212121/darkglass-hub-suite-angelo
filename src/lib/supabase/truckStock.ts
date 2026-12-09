@@ -387,6 +387,43 @@ export async function bulkUpsertTruckStockUsed(
   return { errors };
 }
 
+/**
+ * Revert Used: the part wasn't used after all. The units go back on the
+ * branch's row as IN STOCK (a row left at 0 under another status takes them
+ * back as IN STOCK; no row → added again), then the Used line is removed.
+ * A row with units under another status (SOLD, EBAY …) is left alone and
+ * nothing changes. The part's status on the ticket itself is not touched.
+ */
+export async function revertTruckStockUsed(row: TruckStockUsedRow): Promise<{ ok: true; quantity: number } | { ok: false; message: string }> {
+  const qty = Math.max(0, Math.trunc(row.quantity));
+  if (qty > 0) {
+    const stock = await truckStockRowFor(row.branch, row.partNo);
+    if (stock && stock.status !== "in_stock" && stock.quantity > 0) {
+      return { ok: false, message: `${row.partNo} at ${row.branch} has ${stock.quantity} under another status — change that row first.` };
+    }
+    if (stock) {
+      const patch: Record<string, unknown> = { quantity: stock.quantity + qty, status: "in_stock" };
+      if (!stock.storageLocation.trim() && row.storageLocation.trim()) patch.storage_location = row.storageLocation.trim();
+      const { data, error } = await supabase.from("truck_stock").update(patch).eq("id", stock.id).eq("quantity", stock.quantity).select("id");
+      if (error) throw new Error(error.message);
+      if ((data ?? []).length === 0) return { ok: false, message: "That stock row changed just now. Try again." };
+    } else {
+      const res = await addPartToTruckStock({
+        branch: row.branch,
+        partNo: row.partNo,
+        qty,
+        description: row.description,
+        storageLocation: row.storageLocation,
+        notes: `Reverted from Used${row.ticketNo ? ` (ticket ${row.ticketNo})` : ""}`,
+      });
+      if (res.outcome === "blocked") return { ok: false, message: `${row.partNo} at ${row.branch} is under another status — change that row first.` };
+    }
+  }
+  const { error } = await supabase.from("truck_stock_used").delete().eq("id", row.id);
+  if (error) throw new Error(`back on stock, but the Used line couldn't be removed (${error.message})`);
+  return { ok: true, quantity: qty };
+}
+
 export async function deleteTruckStockUsedRow(id: string): Promise<void> {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return;
   const { error } = await supabase.from("truck_stock_used").delete().eq("id", id);
@@ -1092,6 +1129,10 @@ export async function markStatusLineReturned(id: string, byName: string): Promis
  * left alone.
  */
 export async function returnStatusLineToStock(line: TruckStockStatusLine): Promise<{ ok: true } | { ok: false; message: string }> {
+  // An eBay order's line follows its order (0499): changing the order gives back exactly what it took.
+  if (line.ebayOrderId) {
+    return { ok: false, message: "This line comes from an eBay order — change the order on Parts Daily Report eBAY instead (Cancelled / Returned / Delete gives back exactly what it took)." };
+  }
   const row = await truckStockRowFor(line.branch, line.partNo);
   if (row && row.status !== "in_stock" && row.quantity > 0) {
     return { ok: false, message: `${line.partNo} at ${line.branch} has ${row.quantity} under another status — change that row first.` };

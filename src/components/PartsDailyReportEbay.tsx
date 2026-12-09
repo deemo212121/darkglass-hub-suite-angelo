@@ -8,6 +8,8 @@ import { normalizeRole } from "@/lib/roleLabels";
 import { getCompanyUsers, type ProfileRow } from "@/lib/supabase/users";
 import { logActivity, getActivityLog, activityActionLabel, type HrActivityLogEntry } from "@/lib/supabase/hrActivityLog";
 import { getEbayListingsSoldBetween,
+  getListingsSoldByOrders,
+  makeEbayOrderIndependent,
   EBAY_ORDER_STATUSES,
   EBAY_LISTING_STATUSES,
   EBAY_LISTINGS_STATUSES,
@@ -72,6 +74,30 @@ const ORDER_FIELD_LABELS: Record<string, string> = {
   orderExtId: "Order ID", partNo: "Part #", quantity: "Qty", status: "Status",
   orderEarnings: "Earnings", salesAccount: "Account", branch: "Branch", orderDate: "Order Date", notes: "Notes",
 };
+/** Every order field but Notes is required. Earnings must be above 0 only when
+ *  Shipped — a Cancelled / Returned / Refunded order can be 0 or negative. */
+const REQUIRED_ORDER_FIELDS = ["orderExtId", "partNo", "quantity", "status", "orderEarnings", "orderDate", "salesAccount", "branch"] as const;
+type RequiredOrderField = (typeof REQUIRED_ORDER_FIELDS)[number];
+type OrderRequiredDraft = { orderExtId: string; partNo: string; quantity: number; status: string; orderEarnings: number; orderDate: string; salesAccount: string; branch: string };
+function orderMissingFields(d: OrderRequiredDraft): Record<RequiredOrderField, boolean> {
+  const earnings = Number(d.orderEarnings);
+  return {
+    orderExtId: !d.orderExtId.trim(),
+    partNo: !d.partNo.trim(),
+    quantity: !(Number(d.quantity) >= 1),
+    status: !d.status,
+    orderEarnings: d.status === "Shipped" ? !(earnings > 0) : !Number.isFinite(earnings),
+    orderDate: !d.orderDate,
+    salesAccount: !d.salesAccount,
+    branch: !d.branch,
+  };
+}
+function missingOrderLabels(d: OrderRequiredDraft): string[] {
+  const m = orderMissingFields(d);
+  return REQUIRED_ORDER_FIELDS.filter((k) => m[k]).map((k) => ORDER_FIELD_LABELS[k] || k);
+}
+const RED_RING = " ring-2 ring-red-500 border-red-500";
+
 const LISTING_STATUS_TONE: Record<string, string> = {
   Listed: "border-teal-500/40 bg-teal-500/10 text-teal-300",
   Sold: "border-green-500/40 bg-green-500/10 text-green-300",
@@ -951,7 +977,11 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
   };
   // An order saved / deleted can sell a listing (or put one back) in the
   // database — re-read the listings and Truck Stock so the Listings tab shows it.
+  // Orders tab Source flag: the Sold listing each order sold (From listing), else Independent.
+  const [soldListingByOrder, setSoldListingByOrder] = useState<Map<string, EbayListingRow>>(() => new Map());
+  const [soldLinksNonce, setSoldLinksNonce] = useState(0);
   const refreshListingsAfterOrder = () => {
+    setSoldLinksNonce((n) => n + 1);
     getEbayListings(startDate, endDate)
       .then((l) => { for (const r of l) originalListingsRef.current.set(r.id, r); setListings(l); })
       .catch((err) => console.error("Couldn't refresh listings:", err));
@@ -972,6 +1002,25 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [orderSearchOn, orderResults, orderDateBasis, addedOrders, orders, branchFilter]
   );
+  const orderIdsKey = useMemo(() => orderTableRows.map((o) => o.id).sort().join(","), [orderTableRows]);
+  useEffect(() => {
+    let alive = true;
+    const ids = orderIdsKey ? orderIdsKey.split(",") : [];
+    if (ids.length === 0) {
+      setSoldListingByOrder(new Map());
+      return;
+    }
+    getListingsSoldByOrders(ids)
+      .then((ls) => {
+        if (!alive) return;
+        const m = new Map<string, EbayListingRow>();
+        for (const l of ls) if (l.soldOrderId && l.status === "Sold") m.set(l.soldOrderId, l);
+        setSoldListingByOrder(m);
+      })
+      .catch((err) => console.warn("Couldn't load which listings the orders sold:", err));
+    return () => { alive = false; };
+  }, [orderIdsKey, soldLinksNonce]);
+  const orderFromListing = (o: EbayOrderRow) => soldListingByOrder.has(o.id) || (!!o.listingId && !o.noListing);
   // The Listings table: search hits (any date) or the range, then the Status chips.
   const listingRowsBeforeStatus = useMemo(
     () => newestAddedFirst(byBranch(listingSearchOn ? listingResults ?? [] : listings)),
@@ -1218,15 +1267,52 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
     }
   };
 
-  const handleAddOrder = async () => {
+  // Adding an order for a part that has a Listed listing asks first which
+  // listing sold (or none — an independent sale). Migration 0505.
+  const [listingAsk, setListingAsk] = useState<EbayListingRow[] | null>(null);
+  // Add Order: every field but Notes is required; missing ones turn red after Add is clicked.
+  const [orderAddTried, setOrderAddTried] = useState(false);
+  const orderFieldMissing = orderMissingFields(orderDraft);
+  const orderMissingLabels = missingOrderLabels(orderDraft);
+  const redIf = (k: RequiredOrderField) => (orderAddTried && orderFieldMissing[k] ? RED_RING : "");
+  const listedListingsFor = (partNo: string) => {
+    const pk = ebayPartKey(partNo);
+    if (!pk) return [];
+    return allActiveListings
+      .filter((l) => l.status === "Listed" && ebayPartKey(l.partNo) === pk)
+      .sort((a, b) => Number(branchMatchKey(b.branch) === branchMatchKey(orderDraft.branch)) - Number(branchMatchKey(a.branch) === branchMatchKey(orderDraft.branch)) || a.listedDate.localeCompare(b.listedDate));
+  };
+
+  const handleAddOrder = async (choice?: { listing?: EbayListingRow; noListing?: boolean }) => {
+    if (soldFromListing && soldOrderMissing.length > 0) {
+      setError(`Fill in the missing info first: ${soldOrderMissing.join(", ")}.`);
+      return;
+    }
+    if (!soldFromListing && orderMissingLabels.length > 0) {
+      setOrderAddTried(true);
+      setError(`Fill in the missing info: ${orderMissingLabels.join(", ")}.`);
+      return;
+    }
+    if (!choice && !soldFromListing) {
+      setOrderAddTried(false);
+      const candidates = listedListingsFor(orderDraft.partNo);
+      if (candidates.length > 0) {
+        setListingAsk(candidates);
+        return;
+      }
+    }
+    setListingAsk(null);
+    const listing = choice?.listing ?? soldFromListing ?? null;
+    // Yes → the order is for that listing's branch.
+    const draft = listing ? { ...orderDraft, branch: ebayBranchFor(listing.branch) ?? listing.branch } : orderDraft;
     // A Shipped order whose part isn't on that branch's Truck Stock (or is at 0)
     // gets flagged on Truck Stock → Sold — ask first, it's usually a typo.
-    if (orderDraft.status === "Shipped") {
-      const chk = orderStockCheck(orderDraft);
+    if (draft.status === "Shipped" && !listing) {
+      const chk = orderStockCheck(draft);
       const why =
         chk?.kind === "nopart" ? "There's no part # on this order."
-          : chk?.kind === "missing" ? `${orderDraft.partNo.trim()} isn't on ${orderDraft.branch}'s Truck Stock${chk.elsewhere ? ` (it is at: ${chk.elsewhere})` : ""}.`
-            : chk?.kind === "zero" ? `${orderDraft.branch}'s Truck Stock row for ${chk.row.partNo} is already at 0.`
+          : chk?.kind === "missing" ? `${draft.partNo.trim()} isn't on ${draft.branch}'s Truck Stock${chk.elsewhere ? ` (it is at: ${chk.elsewhere})` : ""}.`
+            : chk?.kind === "zero" ? `${draft.branch}'s Truck Stock row for ${chk.row.partNo} is already at 0.`
               : null;
       if (why && !confirm(`${why}
 
@@ -1236,18 +1322,54 @@ Check the part # and branch. Save anyway?`)) return;
     setAddingOrder(true);
     setError(null);
     try {
-      const created = await createEbayOrder(orderDraft);
+      // Fewer units sold than the listing has: split it — the sold units become
+      // their own listing (marked Sold by the order), the rest stay Listed.
+      // If the order can't be saved, the split is undone (nothing half-done).
+      let listingId: string | null = null;
+      let splitPiece: string | null = null;
+      let splitShrunk = false;
+      let created: EbayOrderRow;
+      try {
+        if (listing) {
+          const sold = Math.max(1, Math.trunc(Number(draft.quantity) || 1));
+          listingId = listing.id;
+          if (sold < listing.quantity) {
+            const piece = await createEbayListing({
+              partNo: listing.partNo,
+              ebayAccount: listing.ebayAccount,
+              branch: listing.branch,
+              price: listing.price,
+              quantity: sold,
+              listedDate: listing.listedDate,
+              status: "Listed",
+            });
+            splitPiece = piece.id;
+            await updateEbayListing(listing.id, { quantity: listing.quantity - sold });
+            splitShrunk = true;
+            listingId = piece.id;
+          }
+        }
+        created = await createEbayOrder({ ...draft, listingId, noListing: !!choice?.noListing });
+      } catch (err) {
+        if (splitShrunk && listing) await updateEbayListing(listing.id, { quantity: listing.quantity }).catch(() => {});
+        if (splitPiece) await deleteEbayListing(splitPiece).catch(() => {});
+        throw err;
+      }
       setOrders((prev) => [created, ...prev]);
       loadAddedOrders();
       if (created.status === "Shipped") refreshListingsAfterOrder();
-      setOrderDraft({ ...emptyOrderDraft(), branch: orderDraft.branch });
+      setOrderDraft({ ...emptyOrderDraft(), branch: draft.branch });
+      setSoldFromListing(null);
+      setSoldPrevDraft(null);
+      setOrderAddTried(false);
+      loadActiveListings();
       originalOrdersRef.current.set(created.id, created);
       await logActivity({
         action: "ebay_order_added",
         targetType: EBAY_ACTIVITY_TARGET_TYPE,
         targetId: created.id,
         targetLabel: `${created.branch} — ${created.partNo || created.orderExtId || created.id}`,
-        details: { branch: created.branch, orderDate: created.orderDate, earnings: created.orderEarnings },
+        details: { branch: created.branch, orderDate: created.orderDate, earnings: created.orderEarnings, listing: listing ? `${listing.branch} ${listing.partNo} listed ${listing.listedDate}` : choice?.noListing ? "independent sale (listing kept Listed)" : "none" },
       });
       loadRowActivity();
     } catch (err) {
@@ -1305,7 +1427,7 @@ Check the part # and branch. Save anyway?`)) return;
     setSavingRowId(row.id);
     try {
       await updateEbayOrder(row.id, patch);
-      if (patch.status !== undefined || patch.partNo !== undefined || patch.branch !== undefined || patch.orderDate !== undefined) refreshListingsAfterOrder();
+      if (patch.status !== undefined || patch.quantity !== undefined || patch.partNo !== undefined || patch.branch !== undefined || patch.orderDate !== undefined) refreshListingsAfterOrder();
       const before = originalOrdersRef.current.get(row.id) || row;
       const changes: { field: string; from: any; to: any }[] = [];
       for (const f of Object.keys(patch) as (keyof EbayOrderRow)[]) {
@@ -1327,6 +1449,37 @@ Check the part # and branch. Save anyway?`)) return;
       }
     } catch (err) {
       setError(errMsg(err, "Failed to save order"));
+    } finally {
+      setSavingRowId(null);
+    }
+  };
+  // Revert to listing: the listing goes back to Listed (stock back); the order
+  // stays and becomes Independent — its Qty comes straight off Truck Stock (0505).
+  const revertOrderToListing = async (o: EbayOrderRow) => {
+    const linked = soldListingByOrder.get(o.id);
+    const what = linked ? `The ${linked.branch} listing for ${linked.partNo || o.partNo} (listed ${linked.listedDate}, Qty ${linked.quantity})` : `The listing for ${o.partNo}`;
+    if (!confirm(`Revert to listing?
+
+${what} goes back to Listed${linked && linked.stockTaken > 0 ? ` and its ${linked.stockTaken} goes back on Truck Stock` : ""}.
+
+This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? ` — its Qty ${o.quantity} comes straight off ${o.branch}'s Truck Stock instead` : ""}.`)) return;
+    setSavingRowId(o.id);
+    setError(null);
+    try {
+      await makeEbayOrderIndependent(o.id);
+      patchOrder(o.id, { noListing: true, listingId: null });
+      originalOrdersRef.current.set(o.id, { ...(originalOrdersRef.current.get(o.id) || o), noListing: true, listingId: null });
+      refreshListingsAfterOrder();
+      await logActivity({
+        action: "ebay_order_edited",
+        targetType: EBAY_ACTIVITY_TARGET_TYPE,
+        targetId: o.id,
+        targetLabel: `${o.branch} — ${o.partNo || o.orderExtId || o.id} (Source)`,
+        details: { from: "From listing", to: "Independent (reverted to listing)", ...(linked ? { listing: `${linked.branch} listed ${linked.listedDate}` } : {}) },
+      });
+      loadRowActivity();
+    } catch (err) {
+      setError(errMsg(err, "Couldn't revert to listing"));
     } finally {
       setSavingRowId(null);
     }
@@ -1455,6 +1608,65 @@ Check the part # and branch. Save anyway?`)) return;
       setSavingRowId(null);
     }
   };
+  // Sold on a listing → the "Sold — add the order" popup, filled from the
+  // listing (Shipped, today, listing price × Qty). Order ID etc. must be filled
+  // before Save. Saving the Shipped order marks exactly this listing Sold and
+  // takes it off Truck Stock (0505 / 0477).
+  const [soldFromListing, setSoldFromListing] = useState<EbayListingRow | null>(null);
+  // Earnings start at the listing price × Qty and follow Qty until typed over.
+  const [soldEarningsEdited, setSoldEarningsEdited] = useState(false);
+  // Opened from the Orders tab's "Yes, this one sold": the Add Order form as it was, put back on Cancel.
+  const [soldPrevDraft, setSoldPrevDraft] = useState<ReturnType<typeof emptyOrderDraft> | null>(null);
+  // Orders tab → "Yes, this one sold": the same Sold popup, keeping what was typed on the form.
+  const openSoldFromOrderForm = (row: EbayListingRow) => {
+    const max = Math.max(1, row.quantity || 1);
+    const qty = Math.min(max, Math.max(1, Math.trunc(Number(orderDraft.quantity) || 1)));
+    const typedEarnings = Number(orderDraft.orderEarnings) > 0;
+    setSoldPrevDraft(orderDraft);
+    setListingAsk(null);
+    setSoldFromListing(row);
+    setOrderDraft({
+      ...orderDraft,
+      partNo: row.partNo,
+      quantity: qty,
+      branch: ebayBranchFor(row.branch) ?? row.branch,
+      salesAccount: orderDraft.salesAccount || row.ebayAccount || EBAY_SALES_ACCOUNTS[0],
+      orderDate: orderDraft.orderDate && orderDraft.orderDate >= row.listedDate ? orderDraft.orderDate : (todayIso() < row.listedDate ? row.listedDate : todayIso()),
+      orderEarnings: typedEarnings ? orderDraft.orderEarnings : soldPriceFor(row, qty),
+    });
+    setSoldEarningsEdited(typedEarnings);
+    setError(null);
+  };
+  const soldPriceFor = (row: EbayListingRow, qty: number) => Math.round((Number(row.price) || 0) * qty * 100) / 100;
+  const startSoldOrder = (row: EbayListingRow) => {
+    setSoldFromListing(row);
+    setOrderDraft({
+      ...emptyOrderDraft(),
+      partNo: row.partNo,
+      quantity: Math.max(1, row.quantity || 1),
+      status: "Shipped",
+      salesAccount: row.ebayAccount || EBAY_SALES_ACCOUNTS[0],
+      branch: ebayBranchFor(row.branch) ?? row.branch,
+      orderDate: todayIso() < row.listedDate ? row.listedDate : todayIso(),
+      orderEarnings: soldPriceFor(row, Math.max(1, row.quantity || 1)),
+    });
+    setSoldEarningsEdited(false);
+    setSoldPrevDraft(null);
+    setError(null);
+  };
+  const soldOrderMissing: string[] = soldFromListing
+    ? [
+        !orderDraft.orderDate ? "Order Date" : "",
+        !orderDraft.orderExtId.trim() ? "Order ID" : "",
+        !(Number(orderDraft.quantity) >= 1) ? "Qty" : Number(orderDraft.quantity) > Math.max(1, soldFromListing.quantity || 1) ? `Qty (only ${soldFromListing.quantity} listed)` : "",
+        !orderDraft.status ? "Status" : "",
+        orderMissingFields(orderDraft).orderEarnings ? "Earnings" : "",
+        !orderDraft.salesAccount ? "Account" : "",
+        !orderDraft.partNo.trim() ? "Part #" : "",
+        !orderDraft.branch ? "Branch" : "",
+      ].filter(Boolean)
+    : [];
+
   const markListingSold = (row: EbayListingRow) => {
     const match = stockMatchFor(row);
     if (match && match.quantity > 0) setSoldAsk({ row, match });
@@ -1472,10 +1684,15 @@ Check the part # and branch. Save anyway?`)) return;
   const [editingOrder, setEditingOrder] = useState<EbayOrderRow | null>(null);
   const [orderEditDraft, setOrderEditDraft] = useState<EbayOrderRow | null>(null);
   const [savingOrderEdit, setSavingOrderEdit] = useState(false);
-  const openEditOrder = (o: EbayOrderRow) => { setEditingOrder(o); setOrderEditDraft({ ...o }); };
+  const [orderEditTried, setOrderEditTried] = useState(false);
+  const openEditOrder = (o: EbayOrderRow) => { setEditingOrder(o); setOrderEditDraft({ ...o }); setOrderEditTried(false); };
 
   const handleSaveOrderEdit = async () => {
     if (!editingOrder || !orderEditDraft) return;
+    if (missingOrderLabels(orderEditDraft).length > 0) {
+      setOrderEditTried(true);
+      return;
+    }
     const fields = Object.keys(ORDER_FIELD_LABELS) as (keyof EbayOrderRow)[];
     const patch: Partial<EbayOrderRow> = {};
     const changes: { field: string; from: any; to: any }[] = [];
@@ -1491,7 +1708,7 @@ Check the part # and branch. Save anyway?`)) return;
     try {
       await updateEbayOrder(editingOrder.id, patch);
       patchOrder(editingOrder.id, patch);
-      if (patch.status !== undefined || patch.partNo !== undefined || patch.branch !== undefined || patch.orderDate !== undefined) refreshListingsAfterOrder();
+      if (patch.status !== undefined || patch.quantity !== undefined || patch.partNo !== undefined || patch.branch !== undefined || patch.orderDate !== undefined) refreshListingsAfterOrder();
       originalOrdersRef.current.set(editingOrder.id, { ...editingOrder, ...patch });
       await Promise.all(changes.map((c) =>
         logActivity({
@@ -1778,6 +1995,7 @@ Check the part # and branch. Save anyway?`)) return;
     "Part #": (o) => o.partNo,
     Qty: (o) => String(o.quantity),
     Status: (o) => o.status,
+    Source: (o) => (orderFromListing(o) ? "From listing" : "Independent"),
     Earnings: (o) => money(o.orderEarnings),
     Account: (o) => o.salesAccount,
     Branch: (o) => o.branch,
@@ -2228,39 +2446,39 @@ Check the part # and branch. Save anyway?`)) return;
               <h2 className="text-sm font-semibold mb-3 text-blue-300 flex items-center gap-2"><Plus className="h-4 w-4" /> Add Order</h2>
               <div className="flex flex-wrap items-end gap-2">
                 <Field label="Order ID (or pasted eBay link)">
-                  <input placeholder="e.g. 03-12345-67890" value={orderDraft.orderExtId} onChange={(e) => setOrderDraft((d) => ({ ...d, orderExtId: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md w-36" />
+                  <input placeholder="e.g. 03-12345-67890" value={orderDraft.orderExtId} onChange={(e) => setOrderDraft((d) => ({ ...d, orderExtId: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-36${redIf("orderExtId")}`} />
                 </Field>
                 <Field label="Part #">
-                  <input placeholder="Part number" value={orderDraft.partNo} onChange={(e) => setOrderDraft((d) => ({ ...d, partNo: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md w-32" />
+                  <input placeholder="Part number" value={orderDraft.partNo} onChange={(e) => setOrderDraft((d) => ({ ...d, partNo: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-32${redIf("partNo")}`} />
                 </Field>
                 <Field label="Qty">
-                  <input type="number" min={1} value={orderDraft.quantity} onChange={(e) => setOrderDraft((d) => ({ ...d, quantity: Number(e.target.value) }))} className="glass-input text-sm py-1.5 px-2 rounded-md w-20" />
+                  <input type="number" min={1} value={orderDraft.quantity} onChange={(e) => setOrderDraft((d) => ({ ...d, quantity: Number(e.target.value) }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-20${redIf("quantity")}`} />
                 </Field>
                 <Field label="Status">
-                  <select value={orderDraft.status} onChange={(e) => setOrderDraft((d) => ({ ...d, status: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md">
+                  <select value={orderDraft.status} onChange={(e) => setOrderDraft((d) => ({ ...d, status: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${redIf("status")}`}>
                     {EBAY_ORDER_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                   </select>
                 </Field>
                 <Field label="Earnings ($)">
-                  <input type="number" step="0.01" value={orderDraft.orderEarnings} onChange={(e) => setOrderDraft((d) => ({ ...d, orderEarnings: Number(e.target.value) }))} className="glass-input text-sm py-1.5 px-2 rounded-md w-28 text-green-400 font-medium" />
+                  <input type="number" step="0.01" value={orderDraft.orderEarnings || ""} placeholder="0.00" onChange={(e) => setOrderDraft((d) => ({ ...d, orderEarnings: Number(e.target.value) }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-28 text-green-400 font-medium${redIf("orderEarnings")}`} />
                 </Field>
                 <Field label="Order Date">
-                  <input type="date" value={orderDraft.orderDate} onChange={(e) => setOrderDraft((d) => ({ ...d, orderDate: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md" />
+                  <input type="date" value={orderDraft.orderDate} onChange={(e) => setOrderDraft((d) => ({ ...d, orderDate: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${redIf("orderDate")}`} />
                 </Field>
                 <Field label="eBay Account">
-                  <select value={orderDraft.salesAccount} onChange={(e) => setOrderDraft((d) => ({ ...d, salesAccount: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md">
+                  <select value={orderDraft.salesAccount} onChange={(e) => setOrderDraft((d) => ({ ...d, salesAccount: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${redIf("salesAccount")}`}>
                     {ebayAccountNames.map((a) => <option key={a} value={a}>{a}</option>)}
                   </select>
                 </Field>
                 <Field label="Branch">
-                  <select value={orderDraft.branch} onChange={(e) => setOrderDraft((d) => ({ ...d, branch: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md">
+                  <select value={orderDraft.branch} onChange={(e) => setOrderDraft((d) => ({ ...d, branch: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${redIf("branch")}`}>
                     {EBAY_BRANCHES.map((l) => <option key={l} value={l}>{l}</option>)}
                   </select>
                 </Field>
-                <Field label="Notes">
+                <Field label="Notes (optional)">
                   <GrowingTextarea placeholder="Optional" value={orderDraft.notes} onChange={(v) => setOrderDraft((d) => ({ ...d, notes: v }))} className="glass-input text-sm py-1.5 px-2 rounded-md" />
                 </Field>
-                <button onClick={handleAddOrder} disabled={addingOrder} className="btn flex items-center gap-2 px-4 bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50">
+                <button onClick={() => void handleAddOrder()} disabled={addingOrder} className="btn flex items-center gap-2 px-4 bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50">
                   {addingOrder ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />} Add
                 </button>
               </div>
@@ -2390,6 +2608,7 @@ Check the part # and branch. Save anyway?`)) return;
                         { h: "Part #", align: "text-left" },
                         { h: "Qty", align: "text-center" },
                         { h: "Status", align: "text-left" },
+                        { h: "Source", align: "text-left" },
                         { h: "Earnings", align: "text-right" },
                         { h: "Account", align: "text-left" },
                         { h: "Branch", align: "text-left" },
@@ -2409,7 +2628,7 @@ Check the part # and branch. Save anyway?`)) return;
                   </thead>
                   <tbody>
                     {orderFunnels.visible.length === 0 ? (
-                      <tr><td colSpan={12} className="px-3 py-6 text-center text-muted-foreground">
+                      <tr><td colSpan={13} className="px-3 py-6 text-center text-muted-foreground">
                         {orderSearchOn && orderResults === null
                           ? "Searching every date…"
                           : orderTableRows.length > 0
@@ -2443,6 +2662,37 @@ Check the part # and branch. Save anyway?`)) return;
                             <select value={o.status} onChange={(e) => { patchOrder(o.id, { status: e.target.value }); saveOrderField(o, { status: e.target.value }); }} className="glass-input text-xs py-0.5 px-1.5 rounded">
                               {EBAY_ORDER_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                             </select>
+                          </td>
+                          <td className="px-2 py-2 whitespace-nowrap">
+                            {(() => {
+                              if (!orderFromListing(o)) {
+                                return (
+                                  <span className="rounded-full border border-slate-500/40 bg-slate-500/10 px-2 py-0.5 text-[10px] font-semibold text-slate-300" title="Not tied to a listing — a Shipped order takes its Qty straight off Truck Stock">
+                                    Independent
+                                  </span>
+                                );
+                              }
+                              const linked = soldListingByOrder.get(o.id);
+                              return (
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span
+                                    className="rounded-full border border-teal-500/40 bg-teal-500/10 px-2 py-0.5 text-[10px] font-semibold text-teal-300"
+                                    title={linked ? `Sold through the ${linked.branch} listing (listed ${linked.listedDate}, ${Number(linked.price).toFixed(2)}, Qty ${linked.quantity})` : "Tied to a listing — it turns Sold when this order is Shipped"}
+                                  >
+                                    From listing
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void revertOrderToListing(o)}
+                                    disabled={savingRowId === o.id}
+                                    className="rounded border border-white/15 px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-white/10 hover:text-white disabled:opacity-50"
+                                    title="The listing goes back to Listed; this order stays and becomes Independent (its Qty comes straight off Truck Stock)"
+                                  >
+                                    Revert to listing
+                                  </button>
+                                </span>
+                              );
+                            })()}
                           </td>
                           <td className="px-2 py-2 text-right">
                             <input type="number" step="0.01" value={o.orderEarnings} onChange={(e) => patchOrder(o.id, { orderEarnings: Number(e.target.value) })} onBlur={() => saveOrderField(o, { orderEarnings: o.orderEarnings })} className="glass-input text-xs py-0.5 px-1.5 rounded w-20 text-right font-medium text-green-400" />
@@ -2673,7 +2923,7 @@ Check the part # and branch. Save anyway?`)) return;
                               <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${LISTING_STATUS_TONE[l.status] ?? LISTING_STATUS_TONE.Ended}`}>{l.status}</span>
                               {l.status === "Listed" ? (
                                 <>
-                                  <button type="button" onClick={() => markListingSold(l)} disabled={savingRowId === l.id} className="rounded border border-green-500/40 bg-green-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-green-300 hover:bg-green-500/20 disabled:opacity-50" title="It sold — takes it off Truck Stock">Sold</button>
+                                  <button type="button" onClick={() => startSoldOrder(l)} disabled={savingRowId === l.id} className="rounded border border-green-500/40 bg-green-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-green-300 hover:bg-green-500/20 disabled:opacity-50" title="It sold — asks for the order details, adds it to Orders, marks this Sold and takes it off Truck Stock">Sold</button>
                                   <button type="button" onClick={() => void changeListingStatus(l, "Ended")} disabled={savingRowId === l.id} className="rounded border border-slate-500/40 bg-slate-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 hover:bg-slate-500/20 disabled:opacity-50" title="Taken down without selling — Truck Stock doesn't change, it just stops counting as On eBay">Ended</button>
                                 </>
                               ) : (
@@ -2915,32 +3165,32 @@ Check the part # and branch. Save anyway?`)) return;
             </div>
             <div className="flex flex-wrap gap-3">
               <Field label="Order ID (or pasted eBay link)">
-                <input value={orderEditDraft.orderExtId} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderExtId: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md w-40" />
+                <input value={orderEditDraft.orderExtId} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderExtId: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-40${orderEditTried && orderMissingFields(orderEditDraft).orderExtId ? RED_RING : ""}`} />
               </Field>
               <Field label="Part #">
-                <input value={orderEditDraft.partNo} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, partNo: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md w-32" />
+                <input value={orderEditDraft.partNo} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, partNo: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-32${orderEditTried && orderMissingFields(orderEditDraft).partNo ? RED_RING : ""}`} />
               </Field>
               <Field label="Qty">
-                <input type="number" min={1} value={orderEditDraft.quantity} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, quantity: Number(e.target.value) }))} className="glass-input text-sm py-1.5 px-2 rounded-md w-20" />
+                <input type="number" min={1} value={orderEditDraft.quantity} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, quantity: Number(e.target.value) }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-20${orderEditTried && orderMissingFields(orderEditDraft).quantity ? RED_RING : ""}`} />
               </Field>
               <Field label="Status">
-                <select value={orderEditDraft.status} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, status: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md">
+                <select value={orderEditDraft.status} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, status: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${orderEditTried && orderMissingFields(orderEditDraft).status ? RED_RING : ""}`}>
                   {EBAY_ORDER_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                 </select>
               </Field>
               <Field label="Earnings ($)">
-                <input type="number" step="0.01" value={orderEditDraft.orderEarnings} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderEarnings: Number(e.target.value) }))} className="glass-input text-sm py-1.5 px-2 rounded-md w-28" />
+                <input type="number" step="0.01" value={orderEditDraft.orderEarnings} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderEarnings: Number(e.target.value) }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-28${orderEditTried && orderMissingFields(orderEditDraft).orderEarnings ? RED_RING : ""}`} />
               </Field>
               <Field label="Order Date">
-                <input type="date" value={orderEditDraft.orderDate} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderDate: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md" />
+                <input type="date" value={orderEditDraft.orderDate} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderDate: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${orderEditTried && orderMissingFields(orderEditDraft).orderDate ? RED_RING : ""}`} />
               </Field>
               <Field label="eBay Account">
-                <select value={orderEditDraft.salesAccount} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, salesAccount: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md">
+                <select value={orderEditDraft.salesAccount} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, salesAccount: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${orderEditTried && orderMissingFields(orderEditDraft).salesAccount ? RED_RING : ""}`}>
                   {ebayAccountNames.map((a) => <option key={a} value={a}>{a}</option>)}
                 </select>
               </Field>
               <Field label="Branch">
-                <select value={orderEditDraft.branch} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, branch: e.target.value }))} className="glass-input text-sm py-1.5 px-2 rounded-md">
+                <select value={orderEditDraft.branch} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, branch: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${orderEditTried && orderMissingFields(orderEditDraft).branch ? RED_RING : ""}`}>
                   {EBAY_BRANCHES.map((b) => <option key={b} value={b}>{b}</option>)}
                 </select>
               </Field>
@@ -2956,6 +3206,9 @@ Check the part # and branch. Save anyway?`)) return;
                 />
               </Field>
             </div>
+            {orderEditTried && missingOrderLabels(orderEditDraft).length > 0 && (
+              <p className="mt-3 text-xs text-red-400">Fill in: {missingOrderLabels(orderEditDraft).join(", ")}.</p>
+            )}
             <div className="flex justify-end gap-2 mt-5">
               <button onClick={() => setEditingOrder(null)} className="btn px-4 text-sm">Cancel</button>
               <button onClick={handleSaveOrderEdit} disabled={savingOrderEdit} className="btn flex items-center gap-2 px-4 bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50 text-sm">
@@ -3094,6 +3347,140 @@ Check the part # and branch. Save anyway?`)) return;
                     </div>
                   )}
                 </section>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {listingAsk && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setListingAsk(null)}>
+          <div className="w-full max-w-lg rounded-lg border border-white/10 bg-slate-900 p-6" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-lg font-bold text-white flex items-center gap-2"><Package className="h-4 w-4 text-teal-400" /> Is this the listing that sold?</h3>
+            <p className="mt-2 text-sm text-slate-300">
+              There's a current listing in Listings for <span className="font-mono">{orderDraft.partNo.trim()}</span>. Is that the one that sold?
+            </p>
+            <div className="mt-3 rounded-md border border-blue-500/30 bg-blue-500/5 px-3 py-2 text-sm">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Your order (saved as entered)</div>
+              <div className="mt-0.5 text-slate-200">
+                Order {orderDraft.orderExtId.trim()} · Qty {orderDraft.quantity} · {orderDraft.status} · {orderDraft.orderDate} · {orderDraft.salesAccount}
+              </div>
+              <div className="mt-0.5">
+                Sold for <b className="text-green-400 tabular-nums">${Number(orderDraft.orderEarnings || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b>
+              </div>
+            </div>
+            <div className="mt-4 space-y-2">
+              {listingAsk.map((l) => (
+                <div key={l.id} className="flex flex-wrap items-center gap-2 rounded-md border border-teal-500/30 bg-teal-500/5 px-3 py-2 text-sm">
+                  <span className="text-slate-200">
+                    <b>{l.branch}</b> · {l.ebayAccount} · listed {l.listedDate} · Qty {l.quantity}
+                    <span className="block text-xs text-slate-400">
+                      Listed at ${Number(l.price).toFixed(2)}{" "}
+                      → sold for <b className="text-green-400 tabular-nums">${Number(orderDraft.orderEarnings || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b>
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openSoldFromOrderForm(l)}
+                    disabled={addingOrder}
+                    className="ml-auto rounded border border-green-500/40 bg-green-500/15 px-2.5 py-1 text-xs font-semibold text-green-200 hover:bg-green-500/25 disabled:opacity-50"
+                    title="Opens the order details for this listing (Qty up to what's listed). Saving marks it Sold and takes it off Truck Stock"
+                  >
+                    Yes, this one sold
+                  </button>
+                </div>
+              ))}
+            </div>
+            <p className="mt-3 text-xs text-muted-foreground">
+              Yes: the listing turns <b>Sold</b> once the order is Shipped. It stays in Listings under Sold so you can still see it. If the order is for fewer units than the listing has, only those units are marked Sold and the rest stay Listed.
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button type="button" onClick={() => setListingAsk(null)} className="btn text-sm text-muted-foreground mr-auto">Cancel</button>
+              <button
+                type="button"
+                onClick={() => void handleAddOrder({ noListing: true })}
+                disabled={addingOrder}
+                className="btn text-sm"
+                title="A separate sale: the listing stays Listed; the order takes its Qty straight off Truck Stock"
+              >
+                No, it's a separate sale
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {soldFromListing && (() => {
+        const row = soldFromListing;
+        const close = () => { setSoldFromListing(null); setOrderDraft(soldPrevDraft ?? { ...emptyOrderDraft(), branch: orderDraft.branch }); setSoldPrevDraft(null); setError(null); };
+        const need = (missing: boolean) => (missing ? " ring-2 ring-red-500 border-red-500" : "");
+        const inp = "glass-input text-sm py-1.5 px-2 rounded-md w-full";
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={close}>
+            <div className="w-full max-w-lg rounded-lg border border-white/10 bg-slate-900 p-6" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-center justify-between">
+                <h3 className="text-lg font-bold text-white flex items-center gap-2"><Package className="h-4 w-4 text-green-400" /> Sold — add the order</h3>
+                <button type="button" onClick={close} className="text-slate-400 hover:text-white text-xl leading-none">×</button>
+              </div>
+              <p className="mt-1 text-sm text-slate-300">
+                <span className="font-mono">{row.partNo || "(no part #)"}</span> · {row.branch} · listed {row.listedDate} · Qty {row.quantity}
+              </p>
+              <div className="mt-4 grid grid-cols-2 gap-3">
+                <Field label="Order Date">
+                  <input type="date" value={orderDraft.orderDate} min={row.listedDate} onChange={(e) => setOrderDraft((d) => ({ ...d, orderDate: e.target.value }))} className={inp + need(!orderDraft.orderDate)} />
+                </Field>
+                <Field label="Order ID (or pasted eBay link)">
+                  <input autoFocus placeholder="e.g. 03-12345-67890" value={orderDraft.orderExtId} onChange={(e) => setOrderDraft((d) => ({ ...d, orderExtId: e.target.value }))} className={inp + need(!orderDraft.orderExtId.trim())} />
+                </Field>
+                <Field label={`Qty (max ${Math.max(1, row.quantity || 1)} listed)`}>
+                  <input type="number" min={1} max={Math.max(1, row.quantity || 1)} value={orderDraft.quantity} onChange={(e) => { const max = Math.max(1, row.quantity || 1); const typed = Number(e.target.value); const q = e.target.value === "" ? 0 : Math.min(max, Math.max(0, Math.trunc(typed) || 0)); setOrderDraft((d) => ({ ...d, quantity: q, ...(soldEarningsEdited ? {} : { orderEarnings: soldPriceFor(row, Math.max(1, q || 1)) }) })); }} className={inp + need(!(Number(orderDraft.quantity) >= 1))} />
+                </Field>
+                <Field label="Status">
+                  <select value={orderDraft.status} onChange={(e) => setOrderDraft((d) => ({ ...d, status: e.target.value }))} className={inp + need(!orderDraft.status)}>
+                    {EBAY_ORDER_STATUSES.map((st) => <option key={st} value={st}>{st}</option>)}
+                  </select>
+                </Field>
+                <Field label={Number(row.price) > 0 ? `Earnings ($) · listed at ${Number(row.price).toFixed(2)} each` : "Earnings ($)"}>
+                  <input type="number" step="0.01" value={orderDraft.orderEarnings || ""} placeholder="0.00" title="Filled from the listing price — change it if it sold for a different amount" onChange={(e) => { setSoldEarningsEdited(true); setOrderDraft((d) => ({ ...d, orderEarnings: Number(e.target.value) })); }} className={inp + " text-green-400 font-medium" + need(orderMissingFields(orderDraft).orderEarnings)} />
+                </Field>
+                <Field label="Account">
+                  <select value={orderDraft.salesAccount} onChange={(e) => setOrderDraft((d) => ({ ...d, salesAccount: e.target.value }))} className={inp + need(!orderDraft.salesAccount)}>
+                    {(ebayAccountNames.includes(orderDraft.salesAccount) ? ebayAccountNames : [orderDraft.salesAccount, ...ebayAccountNames]).map((a) => <option key={a} value={a}>{a}</option>)}
+                  </select>
+                </Field>
+                <div className="col-span-2">
+                  <Field label="Notes (optional)">
+                    <GrowingTextarea placeholder="Optional" value={orderDraft.notes} onChange={(v) => setOrderDraft((d) => ({ ...d, notes: v }))} className={inp} />
+                  </Field>
+                </div>
+              </div>
+              {orderDraft.status !== "Shipped" && (
+                <p className="mt-3 text-xs text-amber-300">Only a Shipped order marks the listing Sold and takes it off Truck Stock. As {orderDraft.status}, the listing stays Listed.</p>
+              )}
+              {soldOrderMissing.length > 0 ? (
+                <p className="mt-3 text-xs text-red-400">Fill in: {soldOrderMissing.join(", ")}.</p>
+              ) : orderDraft.status === "Shipped" ? (
+                <p className="mt-3 text-xs text-emerald-300">Saving adds the order to Orders, marks this listing Sold and takes it off Truck Stock.</p>
+              ) : null}
+              {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
+              <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => { const r = row; close(); markListingSold(r); }}
+                  className="btn text-xs text-muted-foreground mr-auto"
+                  title="No order to record — just mark the listing Sold (the old way)"
+                >
+                  Mark Sold without an order
+                </button>
+                <button type="button" onClick={close} className="btn text-sm text-muted-foreground">Cancel</button>
+                <button
+                  type="button"
+                  onClick={() => void handleAddOrder()}
+                  disabled={addingOrder || soldOrderMissing.length > 0}
+                  className="btn flex items-center gap-2 px-4 bg-green-600 hover:bg-green-700 text-white text-sm disabled:opacity-50"
+                >
+                  {addingOrder ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />} Save order
+                </button>
               </div>
             </div>
           </div>

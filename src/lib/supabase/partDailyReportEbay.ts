@@ -70,6 +70,10 @@ export interface EbayOrderRow {
   branch: string;
   notes: string;
   createdAt: string;
+  /** Migration 0505: the listing picked as the one that sold ("Yes, that one"). */
+  listingId?: string | null;
+  /** Migration 0505: Independent sale — never sells a listing. */
+  noListing?: boolean;
 }
 
 export interface EbayListingRow {
@@ -105,6 +109,8 @@ function mapOrder(r: any): EbayOrderRow {
     branch: r.branch || "",
     notes: r.notes || "",
     createdAt: r.created_at || "",
+    listingId: r.listing_id ?? null,
+    noListing: r.no_listing === true,
   };
 }
 
@@ -211,22 +217,35 @@ export async function createEbayOrder(input: {
   salesAccount: string;
   branch: string;
   notes?: string;
+  /** The listing that sold ("Yes, that one" — migration 0505). */
+  listingId?: string | null;
+  /** Independent sale: no listing is marked Sold (migration 0505). */
+  noListing?: boolean;
 }): Promise<EbayOrderRow> {
-  const { data, error } = await supabase
-    .from("ebay_orders")
-    .insert({
-      order_ext_id: input.orderExtId || null,
-      part_no: input.partNo || null,
-      quantity: input.quantity,
-      status: input.status,
-      order_earnings: input.orderEarnings,
-      order_date: input.orderDate,
-      sales_account: input.salesAccount,
-      branch: input.branch,
-      notes: input.notes || null,
-    })
-    .select("*")
-    .single();
+  const base = {
+    order_ext_id: input.orderExtId || null,
+    part_no: input.partNo || null,
+    quantity: input.quantity,
+    status: input.status,
+    order_earnings: input.orderEarnings,
+    order_date: input.orderDate,
+    sales_account: input.salesAccount,
+    branch: input.branch,
+    notes: input.notes || null,
+  };
+  const choice: Record<string, unknown> = {};
+  if (input.listingId) choice.listing_id = input.listingId;
+  if (input.noListing) choice.no_listing = true;
+  if (Object.keys(choice).length > 0) {
+    const { data, error } = await supabase.from("ebay_orders").insert({ ...base, ...choice }).select("*").single();
+    if (!error) return mapOrder(data);
+    // Migration 0505 not run yet: refuse rather than let the database pick a listing on its own.
+    if (/listing_id|no_listing/.test(error.message || "")) {
+      throw new Error("Run migration 0505_ebay_order_listing_choice.sql in Supabase first (it lets an order say which listing sold).");
+    }
+    throw error;
+  }
+  const { data, error } = await supabase.from("ebay_orders").insert(base).select("*").single();
   if (error) throw error;
   return mapOrder(data);
 }
@@ -247,6 +266,33 @@ export async function updateEbayOrder(
   if (patch.notes !== undefined) payload.notes = patch.notes || null;
   const { error } = await supabase.from("ebay_orders").update(payload).eq("id", id);
   if (error) throw error;
+}
+
+/** The Sold listings these orders sold (ebay_listings.sold_order_id), 200 orders per request. */
+export async function getListingsSoldByOrders(orderIds: string[]): Promise<EbayListingRow[]> {
+  const ids = [...new Set(orderIds.filter((id) => /^[0-9a-f-]{36}$/i.test(id)))];
+  const out: EbayListingRow[] = [];
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await supabase.from("ebay_listings").select("*").in("sold_order_id", ids.slice(i, i + 200));
+    if (error) throw error;
+    out.push(...(data ?? []).map(mapListing));
+  }
+  return out;
+}
+
+/**
+ * Revert to listing: the order's listing goes back to Listed (and its stock
+ * back), and the order becomes Independent — still Shipped, its Qty now comes
+ * straight off Truck Stock. The database does both (migration 0505).
+ */
+export async function makeEbayOrderIndependent(id: string): Promise<void> {
+  const { error } = await supabase.from("ebay_orders").update({ no_listing: true, listing_id: null }).eq("id", id);
+  if (error) {
+    if (/listing_id|no_listing/.test(error.message || "")) {
+      throw new Error("Run migration 0505_ebay_order_listing_choice.sql in Supabase first.");
+    }
+    throw error;
+  }
 }
 
 export async function deleteEbayOrder(id: string): Promise<void> {

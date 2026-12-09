@@ -35,6 +35,7 @@ import {
   type TruckStockHistoryEntry,
   bulkUpsertTruckStockUsed,
   deleteTruckStockUsedRow,
+  revertTruckStockUsed,
   ticketNosInApp,
   toTruckStockStatus,
   getTruckStockMissing,
@@ -1086,6 +1087,27 @@ ${noteAdd}` : noteAdd });
     }
   };
 
+  const handleRevertUsed = async (row: TruckStockUsedRow) => {
+    if (!confirm(`Revert Used: put ${row.quantity} × ${row.partNo} back on ${row.branch} stock (IN STOCK) and take it off the Used list?${row.ticketNo ? `
+
+The part's status on ticket ${row.ticketNo} is not changed.` : ""}`)) return;
+    setBusy(true);
+    try {
+      const res = await revertTruckStockUsed(row);
+      if (!res.ok) {
+        alert(res.message);
+        return;
+      }
+      const [stock, used] = await Promise.all([getTruckStock(), getTruckStockUsed()]);
+      setRows(stock);
+      setUsedRows(used);
+    } catch (err) {
+      alert(`Couldn't revert it: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDeleteUsed = async (row: TruckStockUsedRow) => {
     if (!await askDelete(`Remove ${row.partNo}${row.ticketNo ? ` (ticket ${row.ticketNo})` : ""} from the Used list at ${row.branch}?`)) return;
     setBusy(true);
@@ -1660,7 +1682,7 @@ ${noteAdd}` : noteAdd });
             </div>
           ) : (
             groupedUsed.map(([branch, branchRows]) => (
-              <UsedBranchSection key={branch} funnel={usedFunnels.funnel} branch={branch} rows={branchRows} ticketsInApp={ticketsInApp} onDelete={handleDeleteUsed} busy={busy} />
+              <UsedBranchSection key={branch} funnel={usedFunnels.funnel} branch={branch} rows={branchRows} ticketsInApp={ticketsInApp} onDelete={handleDeleteUsed} onRevert={handleRevertUsed} busy={busy} />
             ))
           )
         ) : view === "missing" ? (
@@ -2241,12 +2263,14 @@ function UsedBranchSection({
   rows,
   ticketsInApp,
   onDelete,
+  onRevert,
   busy,
 }: {
   branch: string;
   rows: TruckStockUsedRow[];
   ticketsInApp: Set<string> | null;
   onDelete: (r: TruckStockUsedRow) => void;
+  onRevert: (r: TruckStockUsedRow) => void;
   busy: boolean;
   /** Header funnel for a column (useColumnFunnels). */
   funnel: (col: string) => React.ReactNode;
@@ -2271,7 +2295,7 @@ function UsedBranchSection({
             <col className="w-[9%]" />
             <col className="w-[14%]" />
             <col className="" />
-            <col className="w-12" />
+            <col className="w-32" />
           </colgroup>
           <thead className="bg-slate-900/60 text-slate-300">
             <tr>
@@ -2283,7 +2307,7 @@ function UsedBranchSection({
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Stored At{funnel("Stored At")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Description{funnel("Description")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Notes{funnel("Notes")}</span></th>
-              <th className="px-3 py-2 w-12"></th>
+              <th className="px-3 py-2 w-32"></th>
             </tr>
           </thead>
           <tbody>
@@ -2316,6 +2340,16 @@ function UsedBranchSection({
                 <td className="px-3 py-2">{row.description || "—"}</td>
                 <td className="px-3 py-2 text-slate-300">{row.notes}</td>
                 <td className="px-3 py-2 text-right">
+                  <div className="flex items-center justify-end gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onRevert(row)}
+                    disabled={busy}
+                    className="rounded border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40 whitespace-nowrap"
+                    title="Not used after all — puts the units back on Truck Stock as IN STOCK"
+                  >
+                    Revert Used
+                  </button>
                   <button
                     type="button"
                     onClick={() => onDelete(row)}
@@ -2325,6 +2359,7 @@ function UsedBranchSection({
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
+                  </div>
                 </td>
               </tr>
             ))}
@@ -2848,9 +2883,9 @@ function StatusLinesBlock({
                         <button
                           type="button"
                           onClick={() => onBack(l)}
-                          disabled={busy}
+                          disabled={busy || !!l.ebayOrderId}
                           className="rounded border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40 whitespace-nowrap"
-                          title="Mistake — puts the units back on Truck Stock as IN STOCK"
+                          title={l.ebayOrderId ? "Comes from an eBay order — change the order on Parts Daily Report eBAY instead (Cancelled / Returned / Delete gives back exactly what it took)" : "Mistake — puts the units back on Truck Stock as IN STOCK"}
                         >
                           Back to stock
                         </button>
