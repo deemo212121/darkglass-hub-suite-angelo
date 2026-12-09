@@ -74,6 +74,12 @@ export interface EbayOrderRow {
   listingId?: string | null;
   /** Migration 0505: Independent sale — never sells a listing. */
   noListing?: boolean;
+  /** Migration 0507: the Shipped order this return / refund is for. */
+  returnOf?: string | null;
+  /** Migration 0507: ticked "put it back on Truck Stock". */
+  returnRestock?: boolean;
+  /** Migration 0507: units this return actually put back on Truck Stock. */
+  returnRestockedQty?: number;
 }
 
 export interface EbayListingRow {
@@ -111,6 +117,9 @@ function mapOrder(r: any): EbayOrderRow {
     createdAt: r.created_at || "",
     listingId: r.listing_id ?? null,
     noListing: r.no_listing === true,
+    returnOf: r.return_of ?? null,
+    returnRestock: r.return_restock === true,
+    returnRestockedQty: Number(r.return_restocked_qty) || 0,
   };
 }
 
@@ -221,6 +230,10 @@ export async function createEbayOrder(input: {
   listingId?: string | null;
   /** Independent sale: no listing is marked Sold (migration 0505). */
   noListing?: boolean;
+  /** The Shipped order this return / refund is for (migration 0507). */
+  returnOf?: string | null;
+  /** Put the returned units back on Truck Stock (migration 0507). */
+  returnRestock?: boolean;
 }): Promise<EbayOrderRow> {
   const base = {
     order_ext_id: input.orderExtId || null,
@@ -236,12 +249,19 @@ export async function createEbayOrder(input: {
   const choice: Record<string, unknown> = {};
   if (input.listingId) choice.listing_id = input.listingId;
   if (input.noListing) choice.no_listing = true;
+  if (input.returnOf) {
+    choice.return_of = input.returnOf;
+    choice.return_restock = !!input.returnRestock;
+  }
   if (Object.keys(choice).length > 0) {
     const { data, error } = await supabase.from("ebay_orders").insert({ ...base, ...choice }).select("*").single();
     if (!error) return mapOrder(data);
     // Migration 0505 not run yet: refuse rather than let the database pick a listing on its own.
     if (/listing_id|no_listing/.test(error.message || "")) {
       throw new Error("Run migration 0505_ebay_order_listing_choice.sql in Supabase first (it lets an order say which listing sold).");
+    }
+    if (/return_of|return_restock/.test(error.message || "")) {
+      throw new Error("Run migration 0507_ebay_order_return_link.sql in Supabase first (it lets a return say which order it is for).");
     }
     throw error;
   }
@@ -278,6 +298,92 @@ export async function getListingsSoldByOrders(orderIds: string[]): Promise<EbayL
     out.push(...(data ?? []).map(mapListing));
   }
   return out;
+}
+
+/** Like-for-like text: trimmed, any case, only letters and digits. */
+function ebayMatchKey(raw: string): string {
+  return (raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+/**
+ * The Shipped orders a new return / refund could be for: same Order ID
+ * first, then the same Part # (dated on or before the return). Any date.
+ */
+export async function findOrdersForReturn(input: { orderExtId: string; partNo: string; orderDate: string }): Promise<{ order: EbayOrderRow; sameOrderId: boolean }[]> {
+  const idKey = ebayMatchKey(input.orderExtId);
+  const partKey = ebayMatchKey(input.partNo);
+  const found = new Map<string, EbayOrderRow>();
+  const look = async (column: "order_ext_id" | "part_no", raw: string) => {
+    const pattern = ebaySearchPattern(raw);
+    if (!pattern) return;
+    const { data, error } = await supabase
+      .from("ebay_orders")
+      .select("*")
+      .eq("status", "Shipped")
+      .ilike(column, pattern)
+      .order("order_date", { ascending: false })
+      .limit(50);
+    if (error) throw error;
+    for (const r of data || []) found.set(r.id, mapOrder(r));
+  };
+  await Promise.all([look("order_ext_id", input.orderExtId), look("part_no", input.partNo)]);
+  const out: { order: EbayOrderRow; sameOrderId: boolean }[] = [];
+  for (const o of found.values()) {
+    if (o.returnOf) continue;
+    const oKey = ebayMatchKey(o.orderExtId);
+    const sameOrderId = !!idKey && (oKey === idKey || (idKey.length >= 10 && oKey.includes(idKey)));
+    const samePart = !!partKey && ebayMatchKey(o.partNo).startsWith(partKey);
+    if (sameOrderId || (samePart && (!input.orderDate || !o.orderDate || o.orderDate <= input.orderDate))) out.push({ order: o, sameOrderId });
+  }
+  out.sort((a, b) => Number(b.sameOrderId) - Number(a.sameOrderId) || b.order.orderDate.localeCompare(a.order.orderDate));
+  return out.slice(0, 10);
+}
+
+/** Orders with this same Order ID (also when saved as a full eBay link) and one of these statuses — any date. */
+export async function findOrdersByOrderId(orderExtId: string, statuses: string[]): Promise<EbayOrderRow[]> {
+  const idKey = ebayMatchKey(orderExtId);
+  const pattern = ebaySearchPattern(orderExtId);
+  if (!idKey || !pattern) return [];
+  const { data, error } = await supabase
+    .from("ebay_orders")
+    .select("*")
+    .in("status", statuses)
+    .ilike("order_ext_id", pattern)
+    .order("order_date", { ascending: false })
+    .limit(50);
+  if (error) throw error;
+  return (data || []).map(mapOrder).filter((o) => {
+    const k = ebayMatchKey(o.orderExtId);
+    return k === idKey || (idKey.length >= 10 && k.includes(idKey));
+  });
+}
+
+/** Return links for these orders: their returns (return_of in ids) and the orders they return. */
+export async function getReturnLinks(orders: EbayOrderRow[]): Promise<{ returnsByOrder: Map<string, EbayOrderRow[]>; originals: Map<string, EbayOrderRow> }> {
+  const returnsByOrder = new Map<string, EbayOrderRow[]>();
+  const originals = new Map<string, EbayOrderRow>();
+  const uuid = (id: string | null | undefined): id is string => !!id && /^[0-9a-f-]{36}$/i.test(id);
+  const ids = [...new Set(orders.map((o) => o.id).filter(uuid))];
+  const origIds = [...new Set(orders.map((o) => o.returnOf).filter(uuid))];
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await supabase.from("ebay_orders").select("*").in("return_of", ids.slice(i, i + 200));
+    if (error) {
+      if (/return_of/.test(error.message || "")) return { returnsByOrder, originals }; // 0507 not run yet
+      throw error;
+    }
+    for (const r of data || []) {
+      const row = mapOrder(r);
+      const list = returnsByOrder.get(row.returnOf!) || [];
+      list.push(row);
+      returnsByOrder.set(row.returnOf!, list);
+    }
+  }
+  for (let i = 0; i < origIds.length; i += 200) {
+    const { data, error } = await supabase.from("ebay_orders").select("*").in("id", origIds.slice(i, i + 200));
+    if (error) throw error;
+    for (const r of data || []) originals.set(r.id, mapOrder(r));
+  }
+  return { returnsByOrder, originals };
 }
 
 /**

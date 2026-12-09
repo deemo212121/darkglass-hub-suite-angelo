@@ -9,6 +9,9 @@ import { getCompanyUsers, type ProfileRow } from "@/lib/supabase/users";
 import { logActivity, getActivityLog, activityActionLabel, type HrActivityLogEntry } from "@/lib/supabase/hrActivityLog";
 import { getEbayListingsSoldBetween,
   getListingsSoldByOrders,
+  findOrdersForReturn,
+  findOrdersByOrderId,
+  getReturnLinks,
   makeEbayOrderIndependent,
   EBAY_ORDER_STATUSES,
   EBAY_LISTING_STATUSES,
@@ -626,6 +629,8 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
   const [addingOrder, setAddingOrder] = useState(false);
   const [addingListing, setAddingListing] = useState(false);
   const [savingRowId, setSavingRowId] = useState<string | null>(null);
+  // Orders table: the row whose switch to Shipped was refused for $0 Earnings (its Earnings box turns red).
+  const [needEarningsId, setNeedEarningsId] = useState<string | null>(null);
 
   // Clicking a row's "Changed By" cell shows that row's full change
   // history — every field edit, newest first, each with its own
@@ -1021,6 +1026,34 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
     return () => { alive = false; };
   }, [orderIdsKey, soldLinksNonce]);
   const orderFromListing = (o: EbayOrderRow) => soldListingByOrder.has(o.id) || (!!o.listingId && !o.noListing);
+  // Returns linked to the order they return (migration 0507): each order's returns, and each return's order.
+  const [returnLinks, setReturnLinks] = useState<{ returnsByOrder: Map<string, EbayOrderRow[]>; originals: Map<string, EbayOrderRow> }>(
+    () => ({ returnsByOrder: new Map(), originals: new Map() })
+  );
+  useEffect(() => {
+    let alive = true;
+    if (orderTableRows.length === 0) {
+      setReturnLinks({ returnsByOrder: new Map(), originals: new Map() });
+      return;
+    }
+    getReturnLinks(orderTableRows)
+      .then((links) => { if (alive) setReturnLinks(links); })
+      .catch((err) => console.warn("Couldn't load which orders the returns are for:", err));
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orderIdsKey, soldLinksNonce]);
+  const isReturnOrder = (o: { status: string }) => o.status === "Returned" || o.status === "Refunded";
+  // A return / refund is money back: its amount is always saved as minus (56.05 → -56.05).
+  const asReturnAmount = (status: string, amount: number) => (isReturnOrder({ status }) && amount > 0 ? -amount : amount);
+  // Changing a Shipped order to Returned / Refunded is the old way — ask first.
+  const confirmShippedToReturn = (o: EbayOrderRow, next: string) =>
+    !(o.status === "Shipped" && isReturnOrder({ status: next })) ||
+    confirm(
+      `To record a ${next === "Refunded" ? "refund" : "return"}, add a NEW ${next} order instead: it asks which order it's for and whether the part goes back on Truck Stock.\n\n` +
+        `Changing this Shipped order to ${next} takes its sale out of Sales and puts all ${o.quantity} back on Truck Stock (even a defective part).\n\nChange it anyway?`
+    );
+  const orderSourceLabel = (o: EbayOrderRow) =>
+    isReturnOrder(o) ? (o.returnOf ? "Return of an order" : "Independent return") : orderFromListing(o) ? "From listing" : "Independent";
   // The Listings table: search hits (any date) or the range, then the Status chips.
   const listingRowsBeforeStatus = useMemo(
     () => newestAddedFirst(byBranch(listingSearchOn ? listingResults ?? [] : listings)),
@@ -1270,6 +1303,13 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
   // Adding an order for a part that has a Listed listing asks first which
   // listing sold (or none — an independent sale). Migration 0505.
   const [listingAsk, setListingAsk] = useState<EbayListingRow[] | null>(null);
+  // Adding a Returned / Refunded order asks which Shipped order it is for (or none — an
+  // independent return), and whether the part goes back on Truck Stock. Migration 0507.
+  const [returnAsk, setReturnAsk] = useState<{ order: EbayOrderRow; sameOrderId: boolean; returned: number }[] | null>(null);
+  const [returnRestock, setReturnRestock] = useState(false);
+  // Adding a Cancelled order whose Order ID is already in Orders (Shipped / Pending) asks to
+  // change that order to Cancelled instead of adding a second row.
+  const [cancelAsk, setCancelAsk] = useState<EbayOrderRow[] | null>(null);
   // Add Order: every field but Notes is required; missing ones turn red after Add is clicked.
   const [orderAddTried, setOrderAddTried] = useState(false);
   const orderFieldMissing = orderMissingFields(orderDraft);
@@ -1283,7 +1323,7 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
       .sort((a, b) => Number(branchMatchKey(b.branch) === branchMatchKey(orderDraft.branch)) - Number(branchMatchKey(a.branch) === branchMatchKey(orderDraft.branch)) || a.listedDate.localeCompare(b.listedDate));
   };
 
-  const handleAddOrder = async (choice?: { listing?: EbayListingRow; noListing?: boolean }) => {
+  const handleAddOrder = async (choice?: { listing?: EbayListingRow; noListing?: boolean; returnOf?: EbayOrderRow; independentReturn?: boolean; separateCancel?: boolean }) => {
     if (soldFromListing && soldOrderMissing.length > 0) {
       setError(`Fill in the missing info first: ${soldOrderMissing.join(", ")}.`);
       return;
@@ -1293,7 +1333,9 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
       setError(`Fill in the missing info: ${orderMissingLabels.join(", ")}.`);
       return;
     }
-    if (!choice && !soldFromListing) {
+    // Only a Shipped (or Pending, to be Shipped) order can sell a listing —
+    // a Cancelled / Returned / Refunded order never asks.
+    if (!choice && !soldFromListing && (orderDraft.status === "Shipped" || orderDraft.status === "Pending")) {
       setOrderAddTried(false);
       const candidates = listedListingsFor(orderDraft.partNo);
       if (candidates.length > 0) {
@@ -1301,10 +1343,64 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
         return;
       }
     }
+    // Cancelled: is this order already here (same Order ID, Shipped / Pending)? Change that one instead.
+    if (!choice && !soldFromListing && orderDraft.status === "Cancelled" && orderDraft.orderExtId.trim()) {
+      setOrderAddTried(false);
+      setAddingOrder(true);
+      let same: EbayOrderRow[] = [];
+      try {
+        same = await findOrdersByOrderId(orderDraft.orderExtId, ["Shipped", "Pending"]);
+      } catch (err) {
+        console.warn("Couldn't look up the order being cancelled:", err);
+      } finally {
+        setAddingOrder(false);
+      }
+      if (same.length > 0) {
+        setCancelAsk(same);
+        return;
+      }
+    }
+    // A return / refund: is it for a Shipped order already here (same Order ID or Part #)?
+    if (!choice && !soldFromListing && isReturnOrder(orderDraft)) {
+      setOrderAddTried(false);
+      setAddingOrder(true);
+      let found: { order: EbayOrderRow; sameOrderId: boolean; returned: number }[] = [];
+      try {
+        const matches = await findOrdersForReturn({ orderExtId: orderDraft.orderExtId, partNo: orderDraft.partNo, orderDate: orderDraft.orderDate });
+        // Units of each match already returned before (so a partial / second return is flagged).
+        let before = new Map<string, EbayOrderRow[]>();
+        if (matches.length > 0) {
+          try {
+            before = (await getReturnLinks(matches.map((m) => m.order))).returnsByOrder;
+          } catch (err) {
+            console.warn("Couldn't load earlier returns:", err);
+          }
+        }
+        found = matches.map((m) => ({ ...m, returned: (before.get(m.order.id) || []).reduce((n, r) => n + (r.quantity || 0), 0) }));
+      } catch (err) {
+        console.warn("Couldn't look up the order being returned:", err);
+      } finally {
+        setAddingOrder(false);
+      }
+      if (found.length > 0) {
+        setReturnRestock(false);
+        setReturnAsk(found);
+        return;
+      }
+    }
     setListingAsk(null);
+    setReturnAsk(null);
+    setCancelAsk(null);
     const listing = choice?.listing ?? soldFromListing ?? null;
-    // Yes → the order is for that listing's branch.
-    const draft = listing ? { ...orderDraft, branch: ebayBranchFor(listing.branch) ?? listing.branch } : orderDraft;
+    const returnOf = choice?.returnOf ?? null;
+    // Yes → the order is for that listing's (or returned order's) branch.
+    const draft = listing
+      ? { ...orderDraft, branch: ebayBranchFor(listing.branch) ?? listing.branch }
+      : returnOf
+        ? { ...orderDraft, branch: returnOf.branch }
+        : { ...orderDraft };
+    draft.orderEarnings = asReturnAmount(draft.status, Number(draft.orderEarnings) || 0);
+    const restock = !!returnOf && returnRestock;
     // A Shipped order whose part isn't on that branch's Truck Stock (or is at 0)
     // gets flagged on Truck Stock → Sold — ask first, it's usually a typo.
     if (draft.status === "Shipped" && !listing) {
@@ -1349,7 +1445,7 @@ Check the part # and branch. Save anyway?`)) return;
             listingId = piece.id;
           }
         }
-        created = await createEbayOrder({ ...draft, listingId, noListing: !!choice?.noListing });
+        created = await createEbayOrder({ ...draft, listingId, noListing: !!choice?.noListing, returnOf: returnOf?.id ?? null, returnRestock: restock });
       } catch (err) {
         if (splitShrunk && listing) await updateEbayListing(listing.id, { quantity: listing.quantity }).catch(() => {});
         if (splitPiece) await deleteEbayListing(splitPiece).catch(() => {});
@@ -1358,6 +1454,8 @@ Check the part # and branch. Save anyway?`)) return;
       setOrders((prev) => [created, ...prev]);
       loadAddedOrders();
       if (created.status === "Shipped") refreshListingsAfterOrder();
+      if (returnOf) setSoldLinksNonce((n) => n + 1);
+      setReturnRestock(false);
       setOrderDraft({ ...emptyOrderDraft(), branch: draft.branch });
       setSoldFromListing(null);
       setSoldPrevDraft(null);
@@ -1369,11 +1467,55 @@ Check the part # and branch. Save anyway?`)) return;
         targetType: EBAY_ACTIVITY_TARGET_TYPE,
         targetId: created.id,
         targetLabel: `${created.branch} — ${created.partNo || created.orderExtId || created.id}`,
-        details: { branch: created.branch, orderDate: created.orderDate, earnings: created.orderEarnings, listing: listing ? `${listing.branch} ${listing.partNo} listed ${listing.listedDate}` : choice?.noListing ? "independent sale (listing kept Listed)" : "none" },
+        details: {
+          branch: created.branch,
+          orderDate: created.orderDate,
+          earnings: created.orderEarnings,
+          listing: listing ? `${listing.branch} ${listing.partNo} listed ${listing.listedDate}` : choice?.noListing ? "independent sale (listing kept Listed)" : "none",
+          ...(returnOf
+            ? { returnOf: `order ${parseEbayOrderRef(returnOf.orderExtId).display || returnOf.id} (${returnOf.partNo}, shipped ${returnOf.orderDate})`, backOnTruckStock: created.returnRestockedQty ?? 0 }
+            : choice?.independentReturn ? { returnOf: "independent return" } : {}),
+        },
       });
       loadRowActivity();
     } catch (err) {
       setError(errMsg(err, "Failed to add order"));
+    } finally {
+      setAddingOrder(false);
+    }
+  };
+
+  // Cancelled check "Yes": the order already in Orders becomes Cancelled — no duplicate row.
+  const cancelExistingOrder = async (o: EbayOrderRow) => {
+    const typedNotes = orderDraft.notes.trim();
+    const patch: Partial<EbayOrderRow> = {
+      status: "Cancelled",
+      orderEarnings: Number(orderDraft.orderEarnings) || 0,
+      ...(typedNotes && !o.notes.includes(typedNotes) ? { notes: [o.notes.trim(), typedNotes].filter(Boolean).join(" · ") } : {}),
+    };
+    setAddingOrder(true);
+    setError(null);
+    try {
+      await updateEbayOrder(o.id, patch);
+      setCancelAsk(null);
+      patchOrder(o.id, patch);
+      originalOrdersRef.current.set(o.id, { ...o, ...patch });
+      refreshListingsAfterOrder();
+      load();
+      loadAddedOrders();
+      setOrderDraft({ ...emptyOrderDraft(), branch: orderDraft.branch });
+      setOrderAddTried(false);
+      await logActivity({
+        action: "ebay_order_status_changed",
+        targetType: EBAY_ACTIVITY_TARGET_TYPE,
+        targetId: o.id,
+        targetLabel: `${o.branch} — ${o.partNo || o.orderExtId || o.id}`,
+        details: { from: o.status, to: "Cancelled", via: "Add Order (Cancelled): changed the order already in Orders instead of adding a second row", earnings: { from: o.orderEarnings, to: patch.orderEarnings } },
+      });
+      loadRowActivity();
+    } catch (err) {
+      setCancelAsk(null);
+      setError(errMsg(err, "Failed to change the order to Cancelled"));
     } finally {
       setAddingOrder(false);
     }
@@ -1448,6 +1590,9 @@ Check the part # and branch. Save anyway?`)) return;
         loadRowActivity();
       }
     } catch (err) {
+      // Not saved (e.g. the order has a return that put units back): show the saved value again.
+      const before = originalOrdersRef.current.get(row.id);
+      if (before) patchOrder(row.id, Object.fromEntries(Object.keys(patch).map((k) => [k, (before as any)[k]])) as Partial<EbayOrderRow>);
       setError(errMsg(err, "Failed to save order"));
     } finally {
       setSavingRowId(null);
@@ -1516,8 +1661,9 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
   };
 
   const removeOrder = async (id: string) => {
-    if (!confirm("Delete this order row?")) return;
     const row = [...orders, ...addedOrders, ...(orderResults ?? [])].find((o) => o.id === id);
+    const back = row?.returnRestockedQty ?? 0;
+    if (!confirm(back > 0 ? `Delete this return? The ${back} it put back on Truck Stock comes off again.` : "Delete this order row?")) return;
     const drop = (rows: EbayOrderRow[]) => rows.filter((o) => o.id !== id);
     setOrders(drop);
     setAddedOrders(drop);
@@ -1666,6 +1812,17 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
         !orderDraft.branch ? "Branch" : "",
       ].filter(Boolean)
     : [];
+  // Keep the "Fill in the missing info" message in step with the form: it
+  // shrinks as fields are filled in and goes away once nothing is missing.
+  const soldOpen = !!soldFromListing;
+  const missingKey = (soldOpen ? soldOrderMissing : orderAddTried ? orderMissingLabels : []).join(", ");
+  useEffect(() => {
+    setError((prev) => {
+      if (!prev || !prev.startsWith("Fill in the missing info")) return prev;
+      if (!missingKey) return null;
+      return soldOpen ? `Fill in the missing info first: ${missingKey}.` : `Fill in the missing info: ${missingKey}.`;
+    });
+  }, [missingKey, soldOpen]);
 
   const markListingSold = (row: EbayListingRow) => {
     const match = stockMatchFor(row);
@@ -1693,13 +1850,15 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
       setOrderEditTried(true);
       return;
     }
+    if (!confirmShippedToReturn(editingOrder, orderEditDraft.status)) return;
+    const editDraft = { ...orderEditDraft, orderEarnings: asReturnAmount(orderEditDraft.status, Number(orderEditDraft.orderEarnings) || 0) };
     const fields = Object.keys(ORDER_FIELD_LABELS) as (keyof EbayOrderRow)[];
     const patch: Partial<EbayOrderRow> = {};
     const changes: { field: string; from: any; to: any }[] = [];
     for (const f of fields) {
-      if (editingOrder[f] !== orderEditDraft[f]) {
-        (patch as any)[f] = orderEditDraft[f];
-        changes.push({ field: f as string, from: editingOrder[f], to: orderEditDraft[f] });
+      if (editingOrder[f] !== editDraft[f]) {
+        (patch as any)[f] = editDraft[f];
+        changes.push({ field: f as string, from: editingOrder[f], to: editDraft[f] });
       }
     }
     if (changes.length === 0) { setEditingOrder(null); return; }
@@ -1995,7 +2154,7 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
     "Part #": (o) => o.partNo,
     Qty: (o) => String(o.quantity),
     Status: (o) => o.status,
-    Source: (o) => (orderFromListing(o) ? "From listing" : "Independent"),
+    Source: (o) => orderSourceLabel(o),
     Earnings: (o) => money(o.orderEarnings),
     Account: (o) => o.salesAccount,
     Branch: (o) => o.branch,
@@ -2455,12 +2614,12 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                   <input type="number" min={1} value={orderDraft.quantity} onChange={(e) => setOrderDraft((d) => ({ ...d, quantity: Number(e.target.value) }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-20${redIf("quantity")}`} />
                 </Field>
                 <Field label="Status">
-                  <select value={orderDraft.status} onChange={(e) => setOrderDraft((d) => ({ ...d, status: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${redIf("status")}`}>
+                  <select value={orderDraft.status} onChange={(e) => { const next = e.target.value; setOrderDraft((d) => ({ ...d, status: next, orderEarnings: asReturnAmount(next, Number(d.orderEarnings) || 0) })); }} className={`glass-input text-sm py-1.5 px-2 rounded-md${redIf("status")}`}>
                     {EBAY_ORDER_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                   </select>
                 </Field>
-                <Field label="Earnings ($)">
-                  <input type="number" step="0.01" value={orderDraft.orderEarnings || ""} placeholder="0.00" onChange={(e) => setOrderDraft((d) => ({ ...d, orderEarnings: Number(e.target.value) }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-28 text-green-400 font-medium${redIf("orderEarnings")}`} />
+                <Field label={isReturnOrder(orderDraft) ? "Earnings ($, minus)" : "Earnings ($)"}>
+                  <input type="number" step="0.01" value={orderDraft.orderEarnings || ""} placeholder={isReturnOrder(orderDraft) ? "-0.00" : "0.00"} onChange={(e) => setOrderDraft((d) => ({ ...d, orderEarnings: Number(e.target.value) }))} onBlur={() => setOrderDraft((d) => ({ ...d, orderEarnings: asReturnAmount(d.status, Number(d.orderEarnings) || 0) }))} title={isReturnOrder(orderDraft) ? "Returns / refunds are saved as minus (56.05 → -56.05)" : undefined} className={`glass-input text-sm py-1.5 px-2 rounded-md w-28 text-green-400 font-medium${redIf("orderEarnings")}`} />
                 </Field>
                 <Field label="Order Date">
                   <input type="date" value={orderDraft.orderDate} onChange={(e) => setOrderDraft((d) => ({ ...d, orderDate: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${redIf("orderDate")}`} />
@@ -2527,6 +2686,17 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                     </div>
                     {(() => {
                       // Truck Stock at the picked branch — what a Shipped order takes from.
+                      if (orderDraft.status !== "Shipped" && orderDraft.status !== "Pending") {
+                        return (
+                          <div className="mt-1.5 text-muted-foreground">
+                            {isReturnOrder(orderDraft)
+                              ? `${orderDraft.status}: no listing is marked Sold. If it's for an order already in Orders, you'll be asked which one, and whether the part goes back on Truck Stock.`
+                              : orderDraft.status === "Cancelled"
+                                ? "Cancelled: nothing comes off Truck Stock. If this Order ID is already in Orders, you'll be asked to change that order to Cancelled instead of adding a second row."
+                                : `${orderDraft.status}: nothing comes off Truck Stock and no listing is marked Sold.`}
+                          </div>
+                        );
+                      }
                       const chk = orderStockCheck(orderDraft);
                       if (!chk) return null;
                       const tag = "mr-2 inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold";
@@ -2659,16 +2829,67 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                             <input type="number" value={o.quantity} onChange={(e) => patchOrder(o.id, { quantity: Number(e.target.value) })} onBlur={() => saveOrderField(o, { quantity: o.quantity })} className="glass-input text-xs py-0.5 px-1.5 rounded w-14 text-center" />
                           </td>
                           <td className="px-2 py-2">
-                            <select value={o.status} onChange={(e) => { patchOrder(o.id, { status: e.target.value }); saveOrderField(o, { status: e.target.value }); }} className="glass-input text-xs py-0.5 px-1.5 rounded">
+                            <select value={o.status} onChange={(e) => {
+                              const next = e.target.value;
+                              if (next === "Shipped" && !(Number(o.orderEarnings) > 0)) {
+                                setNeedEarningsId(o.id);
+                                setError("Enter Earnings first: a Shipped order needs Earnings above $0. Type the amount in that row's Earnings box, then switch it to Shipped.");
+                                return;
+                              }
+                              if (!confirmShippedToReturn(o, next)) return;
+                              patchOrder(o.id, { status: next });
+                              saveOrderField(o, { status: next });
+                            }} className="glass-input text-xs py-0.5 px-1.5 rounded">
                               {EBAY_ORDER_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                             </select>
                           </td>
                           <td className="px-2 py-2 whitespace-nowrap">
                             {(() => {
+                              const chip = "rounded-full border px-2 py-0.5 text-[10px] font-semibold";
+                              if (isReturnOrder(o)) {
+                                if (!o.returnOf) {
+                                  return <span className={`${chip} border-slate-500/40 bg-slate-500/10 text-slate-300`} title="Not linked to an order">Independent return</span>;
+                                }
+                                const orig = returnLinks.originals.get(o.returnOf);
+                                const origId = orig ? parseEbayOrderRef(orig.orderExtId).display || "(no order ID)" : "an order";
+                                return (
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span
+                                      className={`${chip} border-rose-500/40 bg-rose-500/10 text-rose-300`}
+                                      title={orig ? `Return of order ${origId}: ${orig.partNo}, Qty ${orig.quantity}, shipped ${orig.orderDate}, ${orig.branch}, sold for ${orig.orderEarnings.toFixed(2)}` : "Linked to the order it returns"}
+                                    >
+                                      Return of {origId}
+                                    </span>
+                                    {orig && o.quantity < orig.quantity && (
+                                      <span className={`${chip} border-amber-400/50 bg-amber-500/15 text-amber-200`} title={`Partial return: ${o.quantity} of the ${orig.quantity} sold on that order`}>
+                                        Partial {o.quantity} of {orig.quantity}
+                                      </span>
+                                    )}
+                                    {(o.returnRestockedQty ?? 0) > 0 && (
+                                      <span className={`${chip} border-emerald-500/40 bg-emerald-500/10 text-emerald-300`} title="Put back IN STOCK on Truck Stock. Deleting this return (or changing its Qty / Status) takes it back off.">
+                                        {o.returnRestockedQty} back on stock
+                                      </span>
+                                    )}
+                                  </span>
+                                );
+                              }
+                              const rets = returnLinks.returnsByOrder.get(o.id) || [];
+                              const retQty = rets.reduce((n, r) => n + (r.quantity || 0), 0);
+                              const retChip = rets.length > 0 ? (
+                                <span
+                                  className={`${chip} ${retQty < o.quantity ? "border-amber-400/50 bg-amber-500/15 text-amber-200" : "border-rose-500/40 bg-rose-500/10 text-rose-300"}`}
+                                  title={rets.map((r) => `${r.status} ${r.orderDate}: Qty ${r.quantity}, ${r.orderEarnings.toFixed(2)}${(r.returnRestockedQty ?? 0) > 0 ? `, ${r.returnRestockedQty} back on stock` : ""}`).join("\n")}
+                                >
+                                  Returned {retQty} of {o.quantity}
+                                </span>
+                              ) : null;
                               if (!orderFromListing(o)) {
                                 return (
-                                  <span className="rounded-full border border-slate-500/40 bg-slate-500/10 px-2 py-0.5 text-[10px] font-semibold text-slate-300" title="Not tied to a listing — a Shipped order takes its Qty straight off Truck Stock">
-                                    Independent
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span className={`${chip} border-slate-500/40 bg-slate-500/10 text-slate-300`} title="Not tied to a listing — a Shipped order takes its Qty straight off Truck Stock">
+                                      Independent
+                                    </span>
+                                    {retChip}
                                   </span>
                                 );
                               }
@@ -2690,12 +2911,29 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                                   >
                                     Revert to listing
                                   </button>
+                                  {retChip}
                                 </span>
                               );
                             })()}
                           </td>
                           <td className="px-2 py-2 text-right">
-                            <input type="number" step="0.01" value={o.orderEarnings} onChange={(e) => patchOrder(o.id, { orderEarnings: Number(e.target.value) })} onBlur={() => saveOrderField(o, { orderEarnings: o.orderEarnings })} className="glass-input text-xs py-0.5 px-1.5 rounded w-20 text-right font-medium text-green-400" />
+                            <input type="number" step="0.01" value={o.orderEarnings} onChange={(e) => patchOrder(o.id, { orderEarnings: Number(e.target.value) })} onBlur={() => {
+                              const amt = asReturnAmount(o.status, o.orderEarnings);
+                              if (o.status === "Shipped" && !(amt > 0)) {
+                                const saved = originalOrdersRef.current.get(o.id)?.orderEarnings;
+                                if (saved !== undefined && saved !== amt) {
+                                  patchOrder(o.id, { orderEarnings: saved });
+                                  setError("A Shipped order needs Earnings above $0. Change its Status first if it wasn't shipped.");
+                                }
+                                return;
+                              }
+                              if (amt !== o.orderEarnings) patchOrder(o.id, { orderEarnings: amt });
+                              if (needEarningsId === o.id && amt > 0) {
+                                setNeedEarningsId(null);
+                                setError((prev) => (prev && prev.startsWith("Enter Earnings first") ? null : prev));
+                              }
+                              saveOrderField(o, { orderEarnings: amt });
+                            }} className={`glass-input text-xs py-0.5 px-1.5 rounded w-20 text-right font-medium text-green-400${needEarningsId === o.id && !(Number(o.orderEarnings) > 0) ? RED_RING : ""}`} />
                           </td>
                           <td className="px-2 py-2 whitespace-nowrap">{o.salesAccount}</td>
                           <td className="px-2 py-2 whitespace-nowrap">{o.branch}</td>
@@ -3179,7 +3417,7 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                 </select>
               </Field>
               <Field label="Earnings ($)">
-                <input type="number" step="0.01" value={orderEditDraft.orderEarnings} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderEarnings: Number(e.target.value) }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-28${orderEditTried && orderMissingFields(orderEditDraft).orderEarnings ? RED_RING : ""}`} />
+                <input type="number" step="0.01" value={orderEditDraft.orderEarnings} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderEarnings: Number(e.target.value) }))} onBlur={() => setOrderEditDraft((d) => d && ({ ...d, orderEarnings: asReturnAmount(d.status, Number(d.orderEarnings) || 0) }))} className={`glass-input text-sm py-1.5 px-2 rounded-md w-28${orderEditTried && orderMissingFields(orderEditDraft).orderEarnings ? RED_RING : ""}`} />
               </Field>
               <Field label="Order Date">
                 <input type="date" value={orderEditDraft.orderDate} onChange={(e) => setOrderEditDraft((d) => d && ({ ...d, orderDate: e.target.value }))} className={`glass-input text-sm py-1.5 px-2 rounded-md${orderEditTried && orderMissingFields(orderEditDraft).orderDate ? RED_RING : ""}`} />
@@ -3404,6 +3642,144 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                 title="A separate sale: the listing stays Listed; the order takes its Qty straight off Truck Stock"
               >
                 No, it's a separate sale
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {returnAsk && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setReturnAsk(null)}>
+          <div className="w-full max-w-lg rounded-lg border border-white/10 bg-slate-900 p-6" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-lg font-bold text-white flex items-center gap-2"><Package className="h-4 w-4 text-rose-400" /> Is this the order being {orderDraft.status === "Refunded" ? "refunded" : "returned"}?</h3>
+            <p className="mt-2 text-sm text-slate-300">
+              These Shipped orders match your {orderDraft.status === "Refunded" ? "refund" : "return"}. Is it for one of them?
+            </p>
+            <div className="mt-3 rounded-md border border-rose-500/30 bg-rose-500/5 px-3 py-2 text-sm">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Your {orderDraft.status === "Refunded" ? "refund" : "return"} (saved as entered)</div>
+              <div className="mt-0.5 text-slate-200">
+                Order {orderDraft.orderExtId.trim()} · <span className="font-mono">{orderDraft.partNo.trim()}</span> · <b className="text-white">Qty {orderDraft.quantity}</b> · {orderDraft.orderDate} · {orderDraft.salesAccount}
+              </div>
+              <div className="mt-0.5">
+                Amount <b className="text-green-400 tabular-nums">${asReturnAmount(orderDraft.status, Number(orderDraft.orderEarnings) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b>
+              </div>
+            </div>
+            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto">
+              {returnAsk.map(({ order: o, sameOrderId, returned }) => {
+                const q = Math.max(0, Math.trunc(Number(orderDraft.quantity) || 0));
+                const left = Math.max(0, o.quantity - returned);
+                const tooMany = q > left;
+                const partial = !tooMany && (q < o.quantity || returned > 0);
+                return (
+                  <div key={o.id} className={`rounded-md border px-3 py-2 text-sm ${tooMany ? "border-rose-500/50 bg-rose-500/5" : partial ? "border-amber-400/50 bg-amber-500/5" : "border-white/10 bg-white/5"}`}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-slate-200">
+                        <b>Order {parseEbayOrderRef(o.orderExtId).display || "(no order ID)"}</b>
+                        {sameOrderId && <span className="ml-2 rounded-full border border-blue-400/50 bg-blue-500/15 px-2 py-0.5 text-[10px] font-semibold text-blue-200">Same Order ID</span>}
+                        <span className="block text-xs text-slate-400">
+                          <span className="font-mono">{o.partNo}</span> · <b className="text-slate-200">Qty {o.quantity}</b> · shipped {o.orderDate} · {o.branch} · {o.salesAccount} · sold for{" "}
+                          <b className="text-green-400 tabular-nums">${o.orderEarnings.toFixed(2)}</b>
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleAddOrder({ returnOf: o })}
+                        disabled={addingOrder || tooMany}
+                        className="ml-auto rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40 disabled:cursor-not-allowed"
+                        title={tooMany ? `Only ${left} of this order can still be returned. Cancel and lower your Qty first.` : "Saves your return linked to this order"}
+                      >
+                        Yes, this is it
+                      </button>
+                    </div>
+                    {tooMany ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-rose-200">
+                        <span className="rounded-full border border-rose-400/60 bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white">TOO MANY</span>
+                        Returning {q}, but {left === 0 ? "nothing is left to return" : `only ${left} ${left === 1 ? "is" : "are"} left to return`} ({o.quantity} sold{returned > 0 ? `, ${returned} already returned` : ""}). Lower your Qty.
+                      </div>
+                    ) : partial ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-amber-200">
+                        <span className="rounded-full border border-amber-400/60 bg-amber-500/25 px-2 py-0.5 text-[10px] font-bold text-amber-100">PARTIAL RETURN · {q} OF {o.quantity}</span>
+                        {returned > 0 ? `${returned} already returned before. ` : ""}
+                        {o.quantity - returned - q > 0
+                          ? `The other ${o.quantity - returned - q} stay${o.quantity - returned - q === 1 ? "s" : ""} sold. Check the Qty and the amount are only for the returned unit${q === 1 ? "" : "s"}.`
+                          : `That returns the rest of this order.`}
+                      </div>
+                    ) : (
+                      <div className="mt-2 text-xs text-slate-400">Full return: all {o.quantity} of this order.</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <label className="mt-4 flex cursor-pointer items-start gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-sm text-slate-200">
+              <input type="checkbox" checked={returnRestock} onChange={(e) => setReturnRestock(e.target.checked)} className="mt-1" />
+              <span>
+                Part came back and can be sold again: put it back on Truck Stock
+                <span className="block text-xs text-muted-foreground">
+                  Ticked: Qty {orderDraft.quantity} goes back IN STOCK where that sale came off. Leave it unticked for a defective part, or a refund where the part didn't come back.
+                </span>
+              </span>
+            </label>
+            <p className="mt-3 text-xs text-muted-foreground">
+              Yes: your {orderDraft.status === "Refunded" ? "refund" : "return"} is linked to that order. The order stays Shipped, so its sale still counts in Sales and this one counts in Returns.
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button type="button" onClick={() => setReturnAsk(null)} className="btn text-sm text-muted-foreground mr-auto">Cancel</button>
+              <button
+                type="button"
+                onClick={() => void handleAddOrder({ independentReturn: true })}
+                disabled={addingOrder}
+                className="btn text-sm"
+                title="Not for any of these orders: it's just listed in Orders, nothing is linked and Truck Stock doesn't change"
+              >
+                No, independent return
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {cancelAsk && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setCancelAsk(null)}>
+          <div className="w-full max-w-lg rounded-lg border border-white/10 bg-slate-900 p-6" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-lg font-bold text-white flex items-center gap-2"><Package className="h-4 w-4 text-amber-400" /> This order is already in Orders</h3>
+            <p className="mt-2 text-sm text-slate-300">
+              Order <span className="font-mono">{orderDraft.orderExtId.trim()}</span> is already here. A cancelled order never shipped, so change that one to <b>Cancelled</b> instead of adding a second row.
+            </p>
+            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto">
+              {cancelAsk.map((o) => (
+                <div key={o.id} className="flex flex-wrap items-center gap-2 rounded-md border border-white/10 bg-white/5 px-3 py-2 text-sm">
+                  <span className="text-slate-200">
+                    <b>Order {parseEbayOrderRef(o.orderExtId).display || "(no order ID)"}</b> · <b className="text-white">{o.status}</b>
+                    <span className="block text-xs text-slate-400">
+                      <span className="font-mono">{o.partNo}</span> · Qty {o.quantity} · {o.orderDate} · {o.branch} · {o.salesAccount} · Earnings ${o.orderEarnings.toFixed(2)} → <b className="text-green-400 tabular-nums">${(Number(orderDraft.orderEarnings) || 0).toFixed(2)}</b>
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void cancelExistingOrder(o)}
+                    disabled={addingOrder}
+                    className="ml-auto rounded border border-amber-400/50 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-50"
+                    title="This order becomes Cancelled; no second row is added"
+                  >
+                    Change this one to Cancelled
+                  </button>
+                </div>
+              ))}
+            </div>
+            <p className="mt-3 text-xs text-muted-foreground">
+              Cancelled takes it out of Sales. If it was Shipped, its units go back on Truck Stock (and its listing back to Listed). Its Earnings become what you entered, and your notes are added to its notes.
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button type="button" onClick={() => setCancelAsk(null)} className="btn text-sm text-muted-foreground mr-auto">Cancel</button>
+              <button
+                type="button"
+                onClick={() => void handleAddOrder({ separateCancel: true })}
+                disabled={addingOrder}
+                className="btn text-sm"
+                title="Adds the Cancelled order as its own row; the order above stays as it is"
+              >
+                No, add it as its own row
               </button>
             </div>
           </div>
