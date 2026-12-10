@@ -52,10 +52,30 @@ export interface MarconePartsOrderModalProps {
   onPlaceOrder: (payload: MarconeOrderPayload) => Promise<void>;
   /** Which distributor this popup orders from — sets the title and the Make (Marcone) / MFG (Encompass) column. */
   vendor?: "Marcone" | "Encompass";
+  /** The ticket's customer + address, for "Ship to customer's home" (null / no street = not offered). */
+  customerShipTo?: ShipToAddress | null;
 }
 
 /** Default email on every Marcone / Encompass order form. */
 const DEFAULT_ORDER_EMAIL = "logistics@usinhomeservices.com";
+
+/** Full US state name (or a code already) → 2-letter code; anything else is left as typed. */
+const STATE_CODES: Record<string, string> = {
+  ALABAMA: "AL", ALASKA: "AK", ARIZONA: "AZ", ARKANSAS: "AR", CALIFORNIA: "CA", COLORADO: "CO",
+  CONNECTICUT: "CT", DELAWARE: "DE", "DISTRICT OF COLUMBIA": "DC", FLORIDA: "FL", GEORGIA: "GA",
+  HAWAII: "HI", IDAHO: "ID", ILLINOIS: "IL", INDIANA: "IN", IOWA: "IA", KANSAS: "KS", KENTUCKY: "KY",
+  LOUISIANA: "LA", MAINE: "ME", MARYLAND: "MD", MASSACHUSETTS: "MA", MICHIGAN: "MI", MINNESOTA: "MN",
+  MISSISSIPPI: "MS", MISSOURI: "MO", MONTANA: "MT", NEBRASKA: "NE", NEVADA: "NV", "NEW HAMPSHIRE": "NH",
+  "NEW JERSEY": "NJ", "NEW MEXICO": "NM", "NEW YORK": "NY", "NORTH CAROLINA": "NC", "NORTH DAKOTA": "ND",
+  OHIO: "OH", OKLAHOMA: "OK", OREGON: "OR", PENNSYLVANIA: "PA", "RHODE ISLAND": "RI",
+  "SOUTH CAROLINA": "SC", "SOUTH DAKOTA": "SD", TENNESSEE: "TN", TEXAS: "TX", UTAH: "UT",
+  VERMONT: "VT", VIRGINIA: "VA", WASHINGTON: "WA", "WEST VIRGINIA": "WV", WISCONSIN: "WI", WYOMING: "WY",
+};
+function toStateCode(raw: string): string {
+  const s = (raw || "").trim().toUpperCase().replace(/\s+/g, " ");
+  if (s.length === 2) return s;
+  return STATE_CODES[s] ?? (raw || "").trim();
+}
 
 type BrandChoice = { code: string; name?: string; totalAvailable: number };
 
@@ -110,6 +130,7 @@ export function MarconePartsOrderModal({
   addressBook,
   onPlaceOrder,
   vendor = "Marcone",
+  customerShipTo = null,
 }: MarconePartsOrderModalProps) {
   const brandColumn = vendor === "Encompass" ? "MFG" : "Make";
   // Brands (with stock) per part number, loaded when the popup opens.
@@ -123,6 +144,9 @@ export function MarconePartsOrderModal({
   const [shipMethod, setShipMethod] = useState<string>("");
   const [selectedAddressId, setSelectedAddressId] = useState<string>("");
   const [shipTo, setShipTo] = useState<ShipToAddress>(defaultShipTo);
+  // "Ship to customer's home" ticked, and the Ship To it replaced (put back on untick).
+  const [toCustomerHome, setToCustomerHome] = useState(false);
+  const [beforeCustomerHome, setBeforeCustomerHome] = useState<ShipToAddress | null>(null);
   const [isPlacing, setIsPlacing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempted, setAttempted] = useState(false);
@@ -149,6 +173,8 @@ export function MarconePartsOrderModal({
     setShipMethod("");
     setSelectedAddressId("");
     setShipTo({ ...defaultShipTo, email: DEFAULT_ORDER_EMAIL });
+    setToCustomerHome(false);
+    setBeforeCustomerHome(null);
     setIsPlacing(false);
     setError(null);
     setAttempted(false);
@@ -226,8 +252,30 @@ export function MarconePartsOrderModal({
       ),
     );
 
+  // "Ship to customer's home": fills Ship To with the ticket's customer and
+  // address (the order email stays as it is). Unticking puts back what was there.
+  const canShipToCustomer = !!customerShipTo && !!customerShipTo.street1.trim();
+  const toggleCustomerHome = (on: boolean) => {
+    if (on && customerShipTo) {
+      setBeforeCustomerHome(shipTo);
+      setShipTo((prev) => ({
+        ...customerShipTo,
+        state: toStateCode(customerShipTo.state),
+        email: prev.email || DEFAULT_ORDER_EMAIL,
+      }));
+      setSelectedAddressId("");
+      setToCustomerHome(true);
+      return;
+    }
+    setToCustomerHome(false);
+    if (beforeCustomerHome) setShipTo((prev) => ({ ...beforeCustomerHome, email: prev.email || beforeCustomerHome.email }));
+    setBeforeCustomerHome(null);
+  };
+
   const pickAddress = (id: string) => {
     setSelectedAddressId(id);
+    setToCustomerHome(false);
+    setBeforeCustomerHome(null);
     const entry = addressBook.find((a) => a.id === id);
     // Keep the order email (logistics by default) when switching addresses.
     if (entry) setShipTo((prev) => ({ ...entry.shipTo, email: prev.email || DEFAULT_ORDER_EMAIL }));
@@ -408,14 +456,27 @@ export function MarconePartsOrderModal({
             ))}
           </select>
 
-          {/* Row: Ship To Name */}
+          {/* Row: Ship To Name + "Ship to customer's home" */}
           <label className="text-slate-400 uppercase text-[10px] tracking-wide">Ship To Name*</label>
           <input
             value={shipTo.name}
             onChange={(e) => updateShipTo("name", e.target.value)}
-            className={`col-span-3 rounded border bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500 ${attempted && !shipTo.name.trim() ? "border-rose-500/50" : "border-white/15"}`}
+            className={`col-span-2 rounded border bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500 ${attempted && !shipTo.name.trim() ? "border-rose-500/50" : "border-white/15"}`}
             placeholder="Recipient name"
           />
+          <label
+            className={`flex items-center gap-2 text-xs ${canShipToCustomer ? "cursor-pointer text-slate-200" : "cursor-not-allowed text-slate-500"}`}
+            title={canShipToCustomer ? "Fill Ship To with the customer's name, address and phone from this ticket" : "This ticket has no customer address"}
+          >
+            <input
+              type="checkbox"
+              checked={toCustomerHome}
+              disabled={!canShipToCustomer}
+              onChange={(e) => toggleCustomerHome(e.target.checked)}
+              className="h-4 w-4 accent-blue-500"
+            />
+            Ship to customer's home
+          </label>
 
           {/* Row: Ship To (5 cells) */}
           <label className="text-slate-400 uppercase text-[10px] tracking-wide">Ship To*</label>

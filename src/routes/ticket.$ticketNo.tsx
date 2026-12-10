@@ -2658,6 +2658,23 @@ function TicketDetailsPage() {
     });
   }, [partAddressBook, ticket?.location, currentUserEmail]);
 
+  // "Ship to customer's home" on the Marcone / Encompass order popup: this ticket's customer and address.
+  const customerShipTo = useMemo<ShipToAddress | null>(() => {
+    const street1 = String(ticket?.address || "").trim();
+    if (!ticket || !street1) return null;
+    return {
+      name: `${ticket.firstName || ""} ${ticket.lastName || ""}`.trim(),
+      street1,
+      street2: String(ticket.address2 || "").trim(),
+      city: String(ticket.city || "").trim(),
+      state: String(ticket.state || "").trim(),
+      zip: String(ticket.zip || "").trim(),
+      phone: String(ticket.homePhone || ticket.cellPhone || "").trim(),
+      email: "",
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ticket?.firstName, ticket?.lastName, ticket?.address, ticket?.address2, ticket?.city, ticket?.state, ticket?.zip, ticket?.homePhone, ticket?.cellPhone]);
+
 
   // Compute DRIVING miles from the office to this ticket's address (shared
   // with Need Claim List's bulk version — see computeOfficeDistanceMiles in
@@ -10376,6 +10393,7 @@ function TicketDetailsPage() {
         addressBook={partAddressBook}
         onPlaceOrder={handleMarconePlaceOrder}
         vendor="Marcone"
+        customerShipTo={customerShipTo}
       />
 
       {/* Encompass Parts Order modal — same component as Marcone's (its UI
@@ -10398,6 +10416,7 @@ function TicketDetailsPage() {
         addressBook={partAddressBook}
         onPlaceOrder={handleEncompassPlaceOrder}
         vendor="Encompass"
+        customerShipTo={customerShipTo}
       />
 
       {/* Parts on a cancelled ticket — see openCancelledPartsReview. */}
