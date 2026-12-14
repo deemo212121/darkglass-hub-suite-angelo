@@ -135,6 +135,35 @@ export async function createCustomForm(input: { title: string; description: stri
   return formFromRow(data);
 }
 
+/**
+ * What a copy of `form` is created with — same fields (same ids, so a Document
+ * Template's bindings still match), template, access and notification
+ * settings, titled "<title> (copy)". Everything is deep-copied so editing the
+ * copy can never touch the original. Never carries the public link: a public
+ * copy gets its own slug from createCustomForm.
+ */
+export function customFormCopyInput(form: Pick<CustomForm, "title" | "description" | "access" | "fields" | "documentTemplate" | "notifyFirebaseUids" | "discordWebhookUrl">) {
+  return {
+    title: `${form.title.trim()} (copy)`,
+    description: form.description ?? "",
+    access: form.access,
+    fields: structuredClone(form.fields),
+    documentTemplate: form.documentTemplate ? structuredClone(form.documentTemplate) : null,
+    notifyFirebaseUids: [...form.notifyFirebaseUids],
+    discordWebhookUrl: form.discordWebhookUrl,
+  };
+}
+
+/** Make a copy of a form. The copy is a draft (the table's default) — nothing is live until it's published. */
+export async function duplicateCustomForm(form: CustomForm): Promise<CustomForm> {
+  const copy = await createCustomForm(customFormCopyInput(form));
+  if (!form.driveUploadEnabled) {
+    await setCustomFormDriveUpload(copy.id, false);
+    return { ...copy, driveUploadEnabled: false };
+  }
+  return copy;
+}
+
 export async function updateCustomForm(
   id: string,
   input: { title: string; description: string; access: CustomFormAccess; fields: CustomFormField[]; documentTemplate?: DocumentTemplate | null; notifyFirebaseUids?: string[]; discordWebhookUrl?: string | null; currentPublicSlug: string | null }

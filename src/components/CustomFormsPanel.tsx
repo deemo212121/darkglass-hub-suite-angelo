@@ -6,7 +6,7 @@
  * Documents (Jotform) tab, since this is the self-built equivalent of it.
  */
 import { useEffect, useMemo, useState } from "react";
-import { Plus, Pencil, Trash2, Copy, Search, FileText, ExternalLink, X, FileDown, Loader2, HardDrive, Download, FileSpreadsheet, PenLine, CheckCircle2, Link2, Eye } from "lucide-react";
+import { Plus, Pencil, Trash2, Copy, CopyPlus, Search, FileText, ExternalLink, X, FileDown, Loader2, HardDrive, Download, FileSpreadsheet, PenLine, CheckCircle2, Link2, Eye } from "lucide-react";
 import { CustomFormSignersModal } from "./CustomFormSignersModal";
 import { useAuth } from "@/lib/auth";
 import { getMyProfileId } from "@/lib/supabase/users";
@@ -33,6 +33,7 @@ import {
   setCustomFormDraft,
   setCustomFormDriveUpload,
   deleteCustomForm,
+  duplicateCustomForm,
   getGoogleDriveConnectionStatus,
   disconnectGoogleDrive,
   companyFields,
@@ -326,6 +327,26 @@ export function CustomFormsPanel() {
     }
   };
 
+  // Duplicate: a draft copy ("<title> (copy)") added to the top of the list and
+  // opened in the builder, so it can be changed before anyone sees it.
+  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+  const [formsError, setFormsError] = useState<string | null>(null);
+  const handleDuplicateForm = async (form: CustomForm) => {
+    setDuplicatingId(form.id);
+    setFormsError(null);
+    try {
+      const copy = await duplicateCustomForm(form);
+      setForms((prev) => [copy, ...prev]);
+      setEditingForm(copy);
+      setBuilderOpen(true);
+    } catch (err) {
+      console.error("Failed to duplicate form:", err);
+      setFormsError(`Couldn't copy "${form.title}": ${err instanceof Error ? err.message : String((err as { message?: string })?.message ?? err)}`);
+    } finally {
+      setDuplicatingId(null);
+    }
+  };
+
   const handleDeleteForm = async (form: CustomForm) => {
     if (!confirm(`Delete "${form.title}"? Its past submissions are kept, but the form itself (and its public link, if any) will be gone.`)) return;
     setForms((prev) => prev.filter((f) => f.id !== form.id));
@@ -592,6 +613,7 @@ export function CustomFormsPanel() {
             </button>
           </div>
         </div>
+        {formsError && <p className="px-4 py-2 text-xs text-red-300 bg-red-500/10 border-b border-red-500/20">{formsError}</p>}
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
@@ -662,6 +684,9 @@ export function CustomFormsPanel() {
                         </button>
                         <button type="button" onClick={() => { setEditingForm(f); setBuilderOpen(true); }} title="Edit" className="text-muted-foreground hover:text-foreground transition-colors">
                           <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button type="button" onClick={() => void handleDuplicateForm(f)} disabled={!!duplicatingId} title="Make a copy of this form — saved as a draft and opened for editing" className="btn text-[10px] px-2 py-1 flex items-center gap-1 disabled:opacity-50">
+                          {duplicatingId === f.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <CopyPlus className="h-3 w-3" />} Duplicate
                         </button>
                         {f.status === "archived" ? (
                           <button type="button" onClick={() => handleUnarchiveForm(f)} className="btn text-xs px-2 py-1">Unarchive</button>
