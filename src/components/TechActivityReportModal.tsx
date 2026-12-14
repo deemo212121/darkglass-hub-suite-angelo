@@ -1751,6 +1751,15 @@ export function TechActivityReportModal({
                     <span className="text-slate-400">Minimum ({row.techGuaranteedPaidDays ?? 0} of 10 paid days)</span>
                     <span className="text-slate-200">{fmt(techGuaranteedSalaryTarget)}</span>
                   </div>
+                  {(row.paidDayCredits ?? []).map((c) => (
+                    <p
+                      key={c.id}
+                      className="text-[10px] text-violet-300 mt-0.5 pl-2 cursor-help"
+                      title={`Paid Day credit — ${c.reason}${c.addedByName ? ` · added by ${c.addedByName}` : ""} · ${new Date(c.addedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}. Counts as a paid day; no hours added.`}
+                    >
+                      └ includes paid day credit: {c.date.slice(5).replace("-", "/")} ★
+                    </p>
+                  ))}
                   <div className="flex items-center justify-between text-xs mt-1 pt-1 border-t border-white/10">
                     <span className="text-slate-400">Match to pay</span>
                     <span className={techGuaranteedSalaryMatch > 0.005 ? "text-amber-300 font-semibold" : "text-slate-200"}>{fmt(techGuaranteedSalaryMatch)}</span>

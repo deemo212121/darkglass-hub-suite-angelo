@@ -105,6 +105,7 @@ import { ExpenseTrackingPage } from "@/components/ExpenseTrackingPage";
 import { TicketAttendanceTab } from "@/components/TicketAttendanceTab";
 import { TicketTimeDisputesTab } from "@/components/TicketTimeDisputesTab";
 import { BranchManagerCommissionTab } from "@/components/BranchManagerCommissionTab";
+import { creditDatesByProfile, getPaidDayCredits, type PaidDayCredit } from "@/lib/supabase/payrollPaidDayCredits";
 import { getPayrollPeriodLocks, isLockedFor, isScopedReopen, lockStateOf, locksForGroup, formatCentral, payrollLockAreaLabel, payrollLockGroupLabel, payrollLockGroupOf, timeLeft, type PayrollLockGroup, type PayrollPeriodLock } from "@/lib/supabase/payrollPeriodLocks";
 import { ReviewedPeriodsTab } from "@/components/ReviewedPeriodsTab";
 import { PayrollHistoryTab } from "@/components/PayrollHistoryTab";
@@ -466,10 +467,24 @@ export interface EmployeePayrollRow {
   isTechPortion?: boolean;
   /** Credited paid dates for a fixed salary, capped at ten. */
   fixedPaidDays?: number;
+  /** Paid Day credits (migration 0523) counted in this row's paid days — days with no time that Accounting marked as paid. */
+  paidDayCredits?: PaidDayCredit[];
   /** Hourly earnings plus the prorated fixed salary. */
   mixedPay?: MixedPeriodFixedPay & { hourlyHours: number; hourlyPay: number };
   /** Tech row only: grossPay split into Finance's summary columns (Reviewed Periods). */
   techSummary?: PayrollReviewAmounts;
+}
+
+/** "· 1 credited" under a paid-days tag — hover for each Paid Day credit's date, reason and who added it. */
+function PaidDayCreditNote({ credits }: { credits: PaidDayCredit[] }) {
+  return (
+    <span
+      className="block text-violet-300"
+      title={credits.map((c) => `${c.date.slice(5).replace("-", "/")} — Paid Day: ${c.reason}${c.addedByName ? ` (${c.addedByName})` : ""}`).join("\n")}
+    >
+      · {credits.length} credited ★
+    </span>
+  );
 }
 
 // ─── Helper ──────────────────────────────────────────────────────────────────
@@ -1406,6 +1421,8 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   const [sentMarks, setSentMarks] = useState<Map<string, string>>(new Map());
   /** Per-technician "State" pay-mode overrides for the picked period — see payroll_hourly_ot_overrides (migration 0289) and the payrollRows flatMap below, which substitutes this in place of the flat company-rate techHourlyPay when present. */
   const [hourlyOtOverrides, setHourlyOtOverrides] = useState<Map<string, HourlyOtOverride>>(new Map());
+  // Paid Day credits for the picked period (migration 0523).
+  const [paidDayCredits, setPaidDayCredits] = useState<PaidDayCredit[]>([]);
   const [nextBusy, setNextBusy] = useState(false);
   // One connection per region (US/PH each send payslips from their own
   // connected Gmail account) — keyed the same way as the currency toggle.
@@ -2460,6 +2477,24 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   }, [genStart, genEnd, beginPeriodLoad, endPeriodLoad]);
   useEffect(() => { void loadHourlyOtOverrides(); }, [loadHourlyOtOverrides]);
 
+  // Paid Day credits (migration 0523) — days with no time that count as paid
+  // days for a salary guarantee / fixed salary. Same load-on-change pattern.
+  const loadPaidDayCredits = useCallback(async () => {
+    if (!genStart || !genEnd || genStart > genEnd) {
+      setPaidDayCredits([]);
+      return;
+    }
+    beginPeriodLoad();
+    try {
+      setPaidDayCredits(await getPaidDayCredits(genStart, genEnd));
+    } catch (err) {
+      console.error("Failed to load paid day credits:", err);
+    } finally {
+      endPeriodLoad();
+    }
+  }, [genStart, genEnd, beginPeriodLoad, endPeriodLoad]);
+  useEffect(() => { void loadPaidDayCredits(); }, [loadPaidDayCredits]);
+
   // Company holidays for the picked period (migration 0252) — used to pay
   // the Holiday Premium below for anyone who actually clocked in and
   // worked ON a recognized holiday (a day OFF on a holiday needs none of
@@ -2522,6 +2557,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   // calculation reads can't be left off it (2026-10-26).
   const payrollCalc = useMemo(() => {
     const hasHourlyEntry = new Set(salaryEntries.filter((se) => se.compensation_type === "hourly").map((se) => se.profile_id));
+    const paidDayCreditDates = creditDatesByProfile(paidDayCredits);
     const fixedIsGuaranteeFor = new Set(
       employees.filter((e) => hasHourlyEntry.has(e.id) && paysAsTechnician(e.role)).map((e) => e.id)
     );
@@ -3064,9 +3100,15 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
       // rate, same as the Attendance table already shows per day. See
       // blendedDailyPay/hourlyRateOnDate above.
       // Approved paid PTO rows come from computeHoursMap; actual work includes rest days.
-      const salaryPaidDates = (dailyHoursByEmployeeId.get(emp.id) ?? [])
+      const hoursPaidDates = (dailyHoursByEmployeeId.get(emp.id) ?? [])
         .filter((day) => day.date >= genStart && day.date <= genEnd && day.regular + day.overtime > 0.0005)
         .map((day) => day.date);
+      // Paid Day credits (0523): days with no time Accounting marked as paid —
+      // they count toward the paid days, never toward hours. Only the ones on
+      // a day without hours are listed as credits (the rest change nothing).
+      const creditedDates = [...(paidDayCreditDates.get(emp.id) ?? [])].filter((date) => date >= genStart && date <= genEnd);
+      const salaryPaidDates = [...new Set([...hoursPaidDates, ...creditedDates])].sort();
+      const empPaidDayCredits = paidDayCredits.filter((c) => c.profileId === emp.id && creditedDates.includes(c.date) && !hoursPaidDates.includes(c.date));
       const paidLeaveByDate = new Map((dailyHoursByEmployeeId.get(emp.id) ?? [])
         .filter((day) => day.paidLeave).map((day) => [day.date, day.regular + day.overtime]));
       const guaranteeOnDate = (date: string): SalaryEntry | null => {
@@ -3331,6 +3373,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
               techWeeklyOt,
               techGuaranteedSalaryTarget,
               techGuaranteedPaidDays: guaranteedAnnualSalary ? guaranteePaidDates.length : undefined,
+              paidDayCredits: empPaidDayCredits.filter((c) => (guaranteedAnnualSalary ? guaranteePaidDates.includes(c.date) : isFixed)),
               techGuaranteedWorkedDays: guaranteedAnnualSalary
                 ? guaranteePaidDates.filter((date) => workingDatesByProfile.get(emp.id)?.has(date)).length : undefined,
               techPaidLeavePay,
@@ -3378,6 +3421,10 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
       // worked out from $474.4069, giving $534.42 against $474.41 + $60.00).
       // Daily records include eligible paid PTO; count each paid date once, up to ten.
       const workedDays = (dailyHoursByEmployeeId.get(emp.id) ?? []).filter((d) => (!genStart || d.date >= genStart) && (!genEnd || d.date <= genEnd) && (d.regular + d.overtime > 0.0005 || !!d.paidHoliday));
+      // Worked / paid-leave dates plus Paid Day credits (0523) — for the fixed
+      // salary's paid days only; hourly pay still comes from hours.
+      const officePaidDates = [...new Set([...workedDays.map((d) => d.date), ...creditedDates])].sort();
+      const officeCredits = empPaidDayCredits.filter((c) => !workedDays.some((d) => d.date === c.date));
       // Preserve hourly earnings when compensation changes within the cutoff.
       const mixedFixed = mixedPeriodFixedPay(
         genStart,
@@ -3387,7 +3434,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
           return se ? { type: se.compensation_type === "fixed" ? "fixed" : "hourly", annualSalary: se.annual_salary ?? null } : null;
         },
         emp.country === "PH",
-        workedDays.map((d) => d.date)
+        officePaidDates
       );
       const mixedPay = mixedFixed
         ? {
@@ -3403,7 +3450,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
         : mixedPay
         ? cents(mixedPay.hourlyPay + mixedPay.fixedPay)
         : isFixed && annualSalary
-        ? cents(fixedSalaryForPaidDates(fullCutoffSalary, workedDays.map((d) => d.date)))
+        ? cents(fixedSalaryForPaidDates(fullCutoffSalary, officePaidDates))
         : cents(cents(officeDailyPay.regularPay) + cents(officeDailyPay.overtimePayAt1_5x));
       const officeRow: EmployeePayrollRow = {
         employee: emp,
@@ -3438,7 +3485,9 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
         grossPay: officeGrossPay,
         grossPayUSD: officeGrossPay,
         isTechPortion: false,
-        ...(isFixed ? { fixedPaidDays: Math.min(new Set(workedDays.map((d) => d.date)).size, 10) } : {}),
+        ...(isFixed ? { fixedPaidDays: Math.min(officePaidDates.length, 10) } : {}),
+        // Credits only matter to a fixed / mixed salary.
+        ...((isFixed || mixedPay) && officeCredits.length ? { paidDayCredits: officeCredits.filter((c) => !mixedPay || salaryEntryOnDate(emp.id, c.date)?.compensation_type === "fixed") } : {}),
         ...(mixedPay ? { mixedPay } : {}),
       };
       return techRow ? [officeRow, techRow] : [officeRow];
@@ -3455,7 +3504,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   }, [
     // Every input that affects pay (react-hooks/exhaustive-deps keeps this complete).
     genStart, genEnd, employees, timecardEntries, weekSeedTimecardEntries, ptoRequests, salaryEntries,
-    companyHolidays, hourlyOtOverrides, adjustmentsByProfile, employeeInfoByProfileId,
+    companyHolidays, hourlyOtOverrides, paidDayCredits, adjustmentsByProfile, employeeInfoByProfileId,
     techRepairRates, techRepairCounts, techCategoryOverrides, carryoverRepairCounts, techAssignedCounts,
     techSecondCounts, techManualPayItems, techCustomPayItemsAll, techAutoMileageByProfile,
     carIqHistory, carIqRateHistory,
@@ -5873,21 +5922,24 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
                               <td className="px-3 py-2 text-center text-slate-300" title={row.compensationType === "fixed" && row.annualSalary ? `$${perCutoffSalary(row.annualSalary, row.employee.country === "PH").toFixed(2)}/cutoff` : undefined}>
                                 {rateLabel(row)}
                                 {!row.mixedPay && row.fixedPaidDays != null && (
-                                  <div className="text-[10px] text-amber-300" title="Worked days plus eligible approved paid PTO; each date counts once.">
+                                  <div className="text-[10px] text-amber-300" title="Worked days plus eligible approved paid PTO and Paid Day credits; each date counts once.">
                                     {row.fixedPaidDays} of 10 paid days
+                                    {(row.paidDayCredits?.length ?? 0) > 0 && <PaidDayCreditNote credits={row.paidDayCredits!} />}
                                   </div>
                                 )}
                                 {row.techGuaranteedPaidDays != null && (
                                   <div className="text-[10px] text-amber-300" title="This cutoff's salary guarantee counts worked dates and eligible approved PTO dates once, capped at 10 paid days.">
                                     {row.techGuaranteedPaidDays} of 10 paid days
                                     <span className="block text-slate-400">
-                                      {row.techGuaranteedWorkedDays ?? 0} worked / {Math.max(row.techGuaranteedPaidDays - (row.techGuaranteedWorkedDays ?? 0), 0)} PTO
+                                      {row.techGuaranteedWorkedDays ?? 0} worked / {Math.max(row.techGuaranteedPaidDays - (row.techGuaranteedWorkedDays ?? 0) - (row.paidDayCredits?.length ?? 0), 0)} PTO
                                     </span>
+                                    {(row.paidDayCredits?.length ?? 0) > 0 && <PaidDayCreditNote credits={row.paidDayCredits!} />}
                                   </div>
                                 )}
                                 {row.mixedPay && (
                                   <div className="text-[10px] text-amber-300" title={`Hourly pay $${row.mixedPay.hourlyPay.toFixed(2)} + fixed salary $${row.mixedPay.fixedPay.toFixed(2)}/cutoff, before manual deductions`}>
                                     Hourly + {row.mixedPay.paidDays} of 10 fixed days
+                                    {(row.paidDayCredits?.length ?? 0) > 0 && <PaidDayCreditNote credits={row.paidDayCredits!} />}
                                   </div>
                                 )}
                               </td>
@@ -7452,6 +7504,8 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
           })()}
           nextBusy={nextBusy}
           payrollLocks={locksForGroup(payrollLocks, lockGroupOfEmp(detailEmployee))}
+          canManagePaidDays={!techScoped}
+          onPaidDayCreditsChanged={loadPaidDayCredits}
           // Next only opens the Tech Activity Report. The Company / State pay
           // mode is decided and saved there alone (it picks State itself when a
           // match is due, waits for the period to load, and saves only when the
