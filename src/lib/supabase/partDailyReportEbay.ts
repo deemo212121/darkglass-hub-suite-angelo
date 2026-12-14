@@ -80,6 +80,8 @@ export interface EbayOrderRow {
   returnRestock?: boolean;
   /** Migration 0516: units this return actually put back on Truck Stock. */
   returnRestockedQty?: number;
+  /** Migration 0524: the branch the returned part was put back at (null = the row the sale came off). */
+  returnRestockBranch?: string | null;
 }
 
 export interface EbayListingRow {
@@ -120,6 +122,7 @@ function mapOrder(r: any): EbayOrderRow {
     returnOf: r.return_of ?? null,
     returnRestock: r.return_restock === true,
     returnRestockedQty: Number(r.return_restocked_qty) || 0,
+    returnRestockBranch: r.return_restock_branch ?? null,
   };
 }
 
@@ -234,6 +237,8 @@ export async function createEbayOrder(input: {
   returnOf?: string | null;
   /** Put the returned units back on Truck Stock (migration 0516). */
   returnRestock?: boolean;
+  /** …at this branch — where eBay returns are mailed (migration 0524). Blank = the row the sale came off. */
+  returnRestockBranch?: string | null;
 }): Promise<EbayOrderRow> {
   const base = {
     order_ext_id: input.orderExtId || null,
@@ -252,6 +257,7 @@ export async function createEbayOrder(input: {
   if (input.returnOf) {
     choice.return_of = input.returnOf;
     choice.return_restock = !!input.returnRestock;
+    if (input.returnRestock && input.returnRestockBranch?.trim()) choice.return_restock_branch = input.returnRestockBranch.trim();
   }
   if (Object.keys(choice).length > 0) {
     const { data, error } = await supabase.from("ebay_orders").insert({ ...base, ...choice }).select("*").single();
@@ -259,6 +265,9 @@ export async function createEbayOrder(input: {
     // Migration 0514 not run yet: refuse rather than let the database pick a listing on its own.
     if (/listing_id|no_listing/.test(error.message || "")) {
       throw new Error("Run migration 0514_ebay_order_listing_choice.sql in Supabase first (it lets an order say which listing sold).");
+    }
+    if (/return_restock_branch/.test(error.message || "")) {
+      throw new Error("Run migration 0524_ebay_return_restock_branch.sql in Supabase first (it puts a returned part back at the branch it was mailed to).");
     }
     if (/return_of|return_restock/.test(error.message || "")) {
       throw new Error("Run migration 0516_ebay_order_return_link.sql in Supabase first (it lets a return say which order it is for).");
