@@ -105,6 +105,8 @@ export function ExternalSignActionPlanFormPage({ docId }: Props) {
   // Same permission rules as SignActionPlanFormPage.tsx — see
   // ActionPlanFormData.employeeIsManager's doc comment.
   const employeeIsManager = !!doc?.formData.employeeIsManager;
+  // Who the plan is about — shown under the title.
+  const planFor = doc?.formData;
   const canEditPlanItems = doc?.recipientSlot === "manager" || doc?.recipientSlot === "senior_manager";
   const canEditManagerComments =
     doc?.recipientSlot === "senior_manager" ||
@@ -183,6 +185,14 @@ export function ExternalSignActionPlanFormPage({ docId }: Props) {
           <div className="panel p-0 overflow-hidden">
             <div className="px-4 py-4 border-b border-white/10">
               <h2 className="font-semibold text-sm">Manager's Action Plan Form — {canEditAnything ? "Input & Signature Requested" : "Signature Requested"}</h2>
+              {planFor?.employeeName ? (
+                <p className="mt-1 text-sm">
+                  Employee: <span className="font-semibold">{planFor.employeeName}</span>
+                  {[planFor.position, planFor.branch].some(Boolean) ? (
+                    <span className="text-muted-foreground"> · {[planFor.position, planFor.branch].filter(Boolean).join(" · ")}</span>
+                  ) : null}
+                </p>
+              ) : null}
               <p className="text-[10px] text-muted-foreground mt-0.5">
                 {canEditPlanItems && canEditManagerComments
                   ? `Fill in the action plan and comments below, then sign as ${SLOT_LABEL[doc.recipientSlot] ?? doc.recipientSlot}${doc.recipientName ? ` (${doc.recipientName})` : ""}.`
