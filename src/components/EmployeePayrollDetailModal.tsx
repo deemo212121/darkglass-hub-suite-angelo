@@ -49,6 +49,7 @@ import { todayISO as userTodayISO, formatTimeInZone, timeZoneLabel } from "@/lib
 import { technicianTimeZone, timeZoneForState } from "@/lib/attendanceGrace";
 import type { AttendanceAdjustments } from "@/lib/payrollAttendanceExport";
 import { formatLockPeriod } from "@/lib/payPeriods";
+import { addPaidDayCredit, getPaidDayCredits, removePaidDayCredit, type PaidDayCredit } from "@/lib/supabase/payrollPaidDayCredits";
 
 interface Props {
   profileId: string;
@@ -111,6 +112,10 @@ interface Props {
   /** Payroll cutoffs (Admin → Payroll Locks, migration 0469). When the shown
    *  range is in a locked period, everything here is view-only. */
   payrollLocks?: PayrollPeriodLock[];
+  /** Accounting may mark a day with no time as a Paid Day (migration 0519) — counts toward a salary guarantee / fixed salary's paid days. Hidden when false. */
+  canManagePaidDays?: boolean;
+  /** Called after a Paid Day credit is added or removed, so the payroll totals reload. */
+  onPaidDayCreditsChanged?: () => void | Promise<void>;
   /** Prev / Next employee in the payroll table's order — "3 of 25" in the header. */
   employeeNav?: { position: number; total: number; onPrev?: () => void; onNext?: () => void };
   /** Reimbursements / deductions for the page's pay period (migration 0393) — PH payroll and US Office staff only; omitted for everyone else. */
@@ -257,6 +262,8 @@ export function EmployeePayrollDetailModal({
   onSyncReviewPeriod,
   employeeNav,
   payrollLocks,
+  canManagePaidDays = false,
+  onPaidDayCreditsChanged,
   adjustments,
 }: Props) {
   // PH staff work out of one office, not deployed across US states/field
@@ -302,6 +309,24 @@ export function EmployeePayrollDetailModal({
   const [downloadingAttendance, setDownloadingAttendance] = useState(false);
   const [loading, setLoading] = useState(true);
   const [attendance, setAttendance] = useState<AttendanceRow[]>([]);
+  // Paid Day credits (migration 0519) in the shown range — removed ones too,
+  // for the history list under the table.
+  const [paidDayCredits, setPaidDayCredits] = useState<PaidDayCredit[]>([]);
+  const [paidDayReload, setPaidDayReload] = useState(0);
+  /** The date the "Mark as paid day" dialog is open for. */
+  const [paidDayDialog, setPaidDayDialog] = useState<string | null>(null);
+  const [paidDayReason, setPaidDayReason] = useState("");
+  const [paidDayBusy, setPaidDayBusy] = useState(false);
+  const [paidDayError, setPaidDayError] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    if (!profileId || !rangeStart || !rangeEnd) { setPaidDayCredits([]); return; }
+    getPaidDayCredits(rangeStart, rangeEnd, { profileId, includeRemoved: true })
+      .then((c) => { if (!cancelled) setPaidDayCredits(c); })
+      .catch((err) => console.error("paid day credits:", err));
+    return () => { cancelled = true; };
+  }, [profileId, rangeStart, rangeEnd, paidDayReload]);
+  const liveCreditByDate = useMemo(() => new Map(paidDayCredits.filter((c) => !c.removedAt).map((c) => [c.date, c])), [paidDayCredits]);
   // Only the partial calendar week BEFORE rangeStart (empty when rangeStart
   // is already a Sunday) — kept separate from `attendance` so nothing else
   // here (the displayed table, totalHours) sees a widened range;
@@ -850,6 +875,21 @@ export function EmployeePayrollDetailModal({
   const currentGuarantee = useMemo(() => guaranteeEffectiveOn(history, isTechnicianTier, rangeEnd), [history, isTechnicianTier, rangeEnd]);
   const currentEntry = useMemo(() => entryEffectiveOn(rateHistory, rangeEnd), [rateHistory, rangeEnd]);
   const isCurrentlyFixed = currentEntry?.compensationType === "fixed";
+  /** What one paid day is worth on this date — a guaranteed minimum's or a fixed salary's 1/10 of the cutoff. Null: paid days don't matter that day (hourly). */
+  const paidDayValueOn = (date: string): number | null => {
+    const g = guaranteeEffectiveOn(history, isTechnicianTier, date);
+    if (g?.annualSalary) return perCutoffSalary(g.annualSalary, isPhPayroll) / 10;
+    const e = entryEffectiveOn(rateHistory, date);
+    if (e?.compensationType === "fixed" && e.annualSalary) return perCutoffSalary(e.annualSalary, isPhPayroll) / 10;
+    return null;
+  };
+  /** A day with no time (and no paid leave / holiday pay) on a guarantee or fixed salary. */
+  const canCreditDay = (row: AttendanceRow) =>
+    !row.clockIn && !(row.hoursWorked > 0) && row.status !== "paid-leave" && row.status !== "pending-correction"
+    && !row.paidHolidayHours && !row.paidHolidayFixed && paidDayValueOn(row.date) != null;
+  /** Paid Day credits are Timecard changes under the payroll lock (this employee's payroll). */
+  const paidDayLocked = (date: string) =>
+    (payrollLocks ?? []).some((l) => l.periodStart <= date && l.periodEnd >= date && isLockedFor(l, { editorId: myProfileId, employeeId: profileId ?? null, area: "timecard" }));
 
   // Regular vs overtime per day, reset every calendar week (Sunday-Saturday)
   // and capped at THAT week's own scheduled/duty hours
@@ -1017,6 +1057,7 @@ export function EmployeePayrollDetailModal({
       const fixed = fixedSalaryForPaidDates(perCutoffSalary(currentEntry.annualSalary, isPhPayroll), [
         ...[...dailyHoursSplitByDate].filter(([date, hours]) => date >= rangeStart && date <= rangeEnd && hours.regular + hours.overtime > 0.0005).map(([date]) => date),
         ...attendance.filter((r) => r.paidHolidayFixed && r.date >= rangeStart && r.date <= rangeEnd).map((r) => r.date),
+        ...[...liveCreditByDate.keys()],
       ]);
       return {
         calculated: { regularPay: fixed, overtimePay: 0, total: fixed },
@@ -1039,7 +1080,7 @@ export function EmployeePayrollDetailModal({
     totals.calculated.total = totals.calculated.regularPay + totals.calculated.overtimePay;
     totals.compliant.total = totals.compliant.regularPay + totals.compliant.overtimePay;
     return totals;
-  }, [attendance, rateHistory, dailyHoursSplitByDate, dailyPayByDate, isCurrentlyFixed, currentEntry, otMultiplier, isPhPayroll, mixedFixed, rangeStart, rangeEnd, isTechnicianTier]);
+  }, [attendance, rateHistory, dailyHoursSplitByDate, dailyPayByDate, isCurrentlyFixed, currentEntry, otMultiplier, isPhPayroll, mixedFixed, rangeStart, rangeEnd, isTechnicianTier, liveCreditByDate]);
   const downloadAttendanceExcel = async () => {
     if (downloadingAttendance || loading || attendance.length === 0 || attendanceEditing || savingRates || pendingRateChanges.length > 0) return;
     setDownloadingAttendance(true);
@@ -2117,7 +2158,39 @@ export function EmployeePayrollDetailModal({
                               </span>
                             );
                           })()}
-                          {row.status === "pending-correction" && pendingCorrectionByDate.has(row.date) ? (
+                          {liveCreditByDate.has(row.date) && !row.clockIn ? (() => {
+                            const c = liveCreditByDate.get(row.date)!;
+                            return (
+                              <div className="inline-flex flex-col items-end font-normal">
+                                <span className="font-semibold text-violet-300" title="Paid Day credit — counts as a paid day for the salary guarantee / fixed salary. No hours added.">★ Paid Day</span>
+                                <span className="max-w-[16rem] text-[10px] text-violet-200/80 break-words">“{c.reason}”</span>
+                                <span className="text-[10px] text-slate-500">
+                                  {c.addedByName || "Unknown"} · {new Date(c.addedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
+                                  {canManagePaidDays && !paidDayLocked(row.date) && (
+                                    <>
+                                      {" · "}
+                                      <button
+                                        type="button"
+                                        disabled={paidDayBusy}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          if (!confirm(`Remove the paid day credit for ${row.date}? It stops counting as a paid day.`)) return;
+                                          setPaidDayBusy(true);
+                                          removePaidDayCredit(c.id)
+                                            .then(async () => { setPaidDayReload((n) => n + 1); await onPaidDayCreditsChanged?.(); })
+                                            .catch((err) => alert(err instanceof Error ? err.message : "Couldn't remove the paid day."))
+                                            .finally(() => setPaidDayBusy(false));
+                                        }}
+                                        className="underline hover:text-red-300 disabled:opacity-50"
+                                      >
+                                        Remove
+                                      </button>
+                                    </>
+                                  )}
+                                </span>
+                              </div>
+                            );
+                          })() : row.status === "pending-correction" && pendingCorrectionByDate.has(row.date) ? (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -2149,6 +2222,19 @@ export function EmployeePayrollDetailModal({
                               </>
                             );
                           })()}
+                          {canManagePaidDays && !attendanceEditing && !liveCreditByDate.has(row.date) && canCreditDay(row) && (
+                            <div className="mt-0.5 flex justify-end font-normal">
+                              <button
+                                type="button"
+                                disabled={paidDayLocked(row.date)}
+                                title={paidDayLocked(row.date) ? "Locked — Paid Day credits need a Timecard reopen for this period" : "Count this day as a paid day for the salary guarantee / fixed salary — no hours added"}
+                                onClick={(e) => { e.stopPropagation(); setPaidDayReason(""); setPaidDayError(null); setPaidDayDialog(row.date); }}
+                                className="inline-block px-1.5 py-px rounded text-[10px] font-semibold border border-violet-400/40 text-violet-300 hover:bg-violet-500/15 disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                + Paid day
+                              </button>
+                            </div>
+                          )}
                         </td>
                         <td className="py-1.5 text-right" onClick={(e) => e.stopPropagation()}>
                           {dayIsFixed ? (
@@ -2431,8 +2517,83 @@ export function EmployeePayrollDetailModal({
                 </table>
               </div>
             )}
+            {paidDayCredits.length > 0 && (
+              <div className="mt-3 rounded-lg border border-violet-500/20 bg-violet-500/5 px-3 py-2">
+                <p className="text-[11px] font-semibold text-violet-200 mb-1">Paid day credits</p>
+                <ul className="divide-y divide-white/5 text-[11px]">
+                  {paidDayCredits.map((c) => (
+                    <li key={c.id} className="py-1 flex flex-wrap gap-x-2">
+                      <span className={c.removedAt ? "text-slate-500 line-through" : "text-violet-300 font-semibold"}>★ {c.date}</span>
+                      <span className="text-slate-300">“{c.reason}”</span>
+                      <span className="text-slate-500">added by {c.addedByName || "Unknown"} · {new Date(c.addedAt).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}</span>
+                      {c.removedAt && (
+                        <span className="text-red-300/80">removed by {c.removedByName || "Unknown"} · {new Date(c.removedAt).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
           </fieldset>
+          {paidDayDialog && (() => {
+            const date = paidDayDialog;
+            const value = paidDayValueOn(date) ?? 0;
+            // Paid days in the shown range: dates with hours or paid holiday, plus live credits — capped at 10.
+            const paidDates = new Set<string>([
+              ...[...dailyHoursSplitByDate].filter(([d, h]) => d >= rangeStart && d <= rangeEnd && h.regular + h.overtime > 0.0005).map(([d]) => d),
+              ...attendance.filter((r) => r.paidHolidayFixed && r.date >= rangeStart && r.date <= rangeEnd).map((r) => r.date),
+              ...liveCreditByDate.keys(),
+            ]);
+            const before = Math.min(paidDates.size, 10);
+            const after = Math.min(paidDates.size + 1, 10);
+            const close = () => { if (!paidDayBusy) setPaidDayDialog(null); };
+            return (
+              <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/70 p-4" onClick={close}>
+                <div className="w-full max-w-md rounded-xl border border-violet-400/30 bg-slate-900 p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+                  <h3 className="text-base font-semibold text-white">Mark {date} as a paid day — {employeeName}</h3>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Counts this date as a paid day for {employeeName.split(" ")[0]}'s {guaranteeEffectiveOn(history, isTechnicianTier, date) ? "salary guarantee" : "fixed salary"}. No hours or overtime are added — the timecard stays empty.
+                  </p>
+                  <label className="mt-4 block text-xs text-slate-400">
+                    Reason (required)
+                    <textarea
+                      autoFocus
+                      value={paidDayReason}
+                      onChange={(e) => setPaidDayReason(e.target.value)}
+                      placeholder="e.g. On call Thanksgiving — approved by Ops"
+                      className="mt-1 w-full min-h-[70px] rounded-md border border-white/10 bg-slate-950 px-2.5 py-2 text-sm text-slate-100 focus:outline-none focus:border-violet-400/60"
+                    />
+                  </label>
+                  <div className="mt-3 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs space-y-1">
+                    <div className="flex justify-between"><span className="text-slate-400">Paid days ({rangeStart} – {rangeEnd})</span><span className="text-slate-200">{before} → <b>{after}</b> of 10</span></div>
+                    <div className="flex justify-between"><span className="text-slate-400">One paid day is worth</span><span className="text-slate-200">${value.toFixed(2)}</span></div>
+                    <div className="flex justify-between"><span className="text-slate-400">Hours / overtime</span><span className="text-slate-200">unchanged</span></div>
+                    {after === before && <p className="text-amber-300">Already 10 of 10 paid days — this credit won't change pay.</p>}
+                  </div>
+                  {paidDayError && <p className="mt-2 text-xs text-red-300">{paidDayError}</p>}
+                  <div className="mt-4 flex justify-end gap-2">
+                    <button type="button" onClick={close} disabled={paidDayBusy} className="px-3 py-1.5 rounded-md border border-white/10 text-sm text-slate-200 hover:bg-white/10 disabled:opacity-50">Cancel</button>
+                    <button
+                      type="button"
+                      disabled={paidDayBusy || !paidDayReason.trim()}
+                      onClick={() => {
+                        setPaidDayBusy(true);
+                        setPaidDayError(null);
+                        addPaidDayCredit(profileId, date, paidDayReason)
+                          .then(async () => { setPaidDayDialog(null); setPaidDayReload((n) => n + 1); await onPaidDayCreditsChanged?.(); })
+                          .catch((err) => setPaidDayError(err instanceof Error ? err.message : "Couldn't save the paid day."))
+                          .finally(() => setPaidDayBusy(false));
+                      }}
+                      className="px-3 py-1.5 rounded-md bg-violet-600 hover:bg-violet-700 text-sm font-semibold text-white disabled:opacity-50"
+                    >
+                      {paidDayBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Mark as paid day"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
         {onNext && (
