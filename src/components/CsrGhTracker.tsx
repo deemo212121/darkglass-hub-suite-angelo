@@ -25,7 +25,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useSmartBack } from "@/hooks/useSmartBack";
-import { AlertTriangle, ChevronLeft, ChevronRight, ChevronLeft as ChevronLeftNav, Loader2, Plus, Search, Trash2, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, ChevronLeft as ChevronLeftNav, Loader2, Plus, Search, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useAuth } from "@/lib/auth";
@@ -46,6 +46,7 @@ import { todayIso } from "@/components/CSRTeamDailyReport";
 import { addDaysISO } from "@/lib/localDate";
 import { getServerNow } from "@/lib/serverTime";
 import { StickyHorizontalScrollbar } from "@/components/StickyHorizontalScrollbar";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 interface Props { mod: ModuleDef; sub: SubModuleDef; }
 
@@ -91,6 +92,74 @@ const DIRECTION_LABEL: Record<GhDirection, string> = { inbound: "Inbound", outbo
 const DIRECTION_ON: Record<GhDirection, string> = { inbound: "bg-emerald-600", outbound: "bg-blue-600", gen_update: "bg-violet-600" };
 const DIRECTION_BADGE: Record<GhDirection, string> = { inbound: "bg-emerald-500/15 text-emerald-300", outbound: "bg-blue-500/15 text-blue-300", gen_update: "bg-violet-500/15 text-violet-300" };
 const DIRECTION_SHORT: Record<GhDirection, string> = { inbound: "IN", outbound: "OUT", gen_update: "GEN UPD" };
+
+/** Manager view's call type filter; "none" = logged before the call type was required. */
+type TypeFilter = "all" | GhDirection | "none";
+const TYPE_FILTERS: readonly TypeFilter[] = ["all", "inbound", "outbound", "gen_update", "none"];
+const typeFilterLabel = (t: TypeFilter) => (t === "all" ? "All" : t === "none" ? "No type" : DIRECTION_LABEL[t]);
+/** Logged calls per type — every entry counts, repeats (call backs) included, same as the GH count. */
+const countTypes = (rows: CsrGhTrackerEntry[]): Record<TypeFilter, number> => {
+  const n: Record<TypeFilter, number> = { all: rows.length, inbound: 0, outbound: 0, gen_update: 0, none: 0 };
+  for (const r of rows) n[r.direction ?? "none"]++;
+  return n;
+};
+
+/** A CSR's calls split by type, one color each: IN green, OUT blue, GEN UPD violet (grey = logged without a type, only if any). */
+function TypeCounts({ counts, aligned = false }: { counts: Record<TypeFilter, number>; aligned?: boolean }) {
+  return (
+    <span className="inline-flex gap-1 text-[10px]">
+      {(["inbound", "outbound", "gen_update"] as const).map((d) => (
+        <span
+          key={d}
+          title={`${counts[d]} ${DIRECTION_LABEL[d]}`}
+          className={`whitespace-nowrap rounded px-1.5 py-px font-semibold tabular-nums ${DIRECTION_BADGE[d]} ${counts[d] === 0 ? "opacity-40" : ""} ${aligned ? `inline-flex justify-between gap-1 ${d === "gen_update" ? "w-[4.75rem]" : "w-14"}` : ""}`}
+        >
+          <span>{DIRECTION_SHORT[d]}</span> <span>{counts[d]}</span>
+        </span>
+      ))}
+      {counts.none > 0 && (
+        <span title={`${counts.none} logged without a call type`} className="whitespace-nowrap rounded bg-white/10 px-1.5 py-px font-semibold tabular-nums text-muted-foreground">No type {counts.none}</span>
+      )}
+    </span>
+  );
+}
+
+interface EmployeeOption { profileId: string; name: string; counts: Record<TypeFilter, number> }
+
+/** Employee filter: everyone who logged calls that day, each with their total and IN / OUT / GEN UPD counts. */
+function EmployeePick({ value, pickedName, options, all, onChange }: { value: string; pickedName: string; options: EmployeeOption[]; all: Record<TypeFilter, number>; onChange: (profileId: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const picked = options.find((o) => o.profileId === value);
+  const line = (id: string, name: string, counts: Record<TypeFilter, number>) => (
+    <button
+      key={id || "all"}
+      type="button"
+      aria-pressed={value === id}
+      onClick={() => { onChange(id); setOpen(false); }}
+      className={`flex w-full items-center gap-3 rounded px-2.5 py-1.5 text-left text-sm hover:bg-white/10 ${value === id ? "bg-blue-500/20 font-semibold" : ""}`}
+    >
+      <span className="min-w-0 flex-1 truncate">{name}</span>
+      <span className="tabular-nums font-semibold">{counts.all}</span>
+      <TypeCounts counts={counts} aligned />
+    </button>
+  );
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button type="button" aria-label="Filter by employee" className="glass-input inline-flex w-full items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm sm:w-64">
+          <span className="min-w-0 flex-1 truncate">{value ? `${pickedName} (${picked?.counts.all ?? 0})` : `All employees (${options.length})`}</span>
+          <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="max-h-[60vh] w-[30rem] max-w-[95vw] overflow-y-auto p-1">
+        {line("", "All employees", all)}
+        <div className="my-1 border-t border-white/10" />
+        {options.length === 0 && <div className="px-2.5 py-2 text-sm text-muted-foreground">No one logged calls on this date.</div>}
+        {options.map((o) => line(o.profileId, o.name, o.counts))}
+      </PopoverContent>
+    </Popover>
+  );
+}
 
 /** Inbound / Outbound / Gen Update as buttons — click the picked one again to clear it. */
 function DirectionPick({ value, onChange, size = "md", missing = false }: { value: GhDirection | ""; onChange: (v: GhDirection | "") => void; size?: "sm" | "md"; missing?: boolean }) {
@@ -458,6 +527,9 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
+  /** Profile id of the one employee being looked at; "" = everyone. Stays picked when the date changes. */
+  const [employeeFilter, setEmployeeFilter] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -498,12 +570,19 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [entries, profileById]);
 
+  // The employee filter's list: the whole day per CSR, whatever the search or type filter is.
+  const employeeOptions = useMemo<EmployeeOption[]>(() => columns.map((c) => ({ profileId: c.profileId, name: c.name, counts: countTypes(c.rows) })), [columns]);
+  const dayTotals = useMemo(() => countTypes(entries), [entries]);
+  const employeeColumns = useMemo(() => (employeeFilter ? columns.filter((c) => c.profileId === employeeFilter) : columns), [columns, employeeFilter]);
+  const pickedProfile = employeeFilter ? profileById.get(employeeFilter) : undefined;
+  const pickedName = pickedProfile?.display_name || pickedProfile?.username || pickedProfile?.email || "This employee";
+
   // Search: a number (3+ digits, any format), a note word, or a CSR's name.
   const q = search.trim().toLowerCase();
   const qDigits = q.replace(/\D/g, "");
-  const shownColumns = useMemo(() => {
-    if (!q) return columns;
-    return columns
+  const searchedColumns = useMemo(() => {
+    if (!q) return employeeColumns;
+    return employeeColumns
       .map((c) => {
         if (c.name.toLowerCase().includes(q)) return c;
         const rows = c.rows.filter((r) =>
@@ -517,7 +596,16 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
         return { ...c, rows };
       })
       .filter((c) => c.rows.length > 0);
-  }, [columns, q, qDigits]);
+  }, [employeeColumns, q, qDigits]);
+  // Calls per type, for the filter buttons (everyone shown) and each CSR's header — after the employee filter and search, before the type filter.
+  const typeTotals = useMemo(() => countTypes(searchedColumns.flatMap((c) => c.rows)), [searchedColumns]);
+  const typesByCsr = useMemo(() => new Map(searchedColumns.map((c) => [c.profileId, countTypes(c.rows)])), [searchedColumns]);
+  const shownColumns = useMemo(() => {
+    if (typeFilter === "all") return searchedColumns;
+    return searchedColumns
+      .map((c) => ({ ...c, rows: c.rows.filter((r) => (r.direction ?? "none") === typeFilter) }))
+      .filter((c) => c.rows.length > 0);
+  }, [searchedColumns, typeFilter]);
   const matchCount = shownColumns.reduce((n, c) => n + c.rows.length, 0);
   const maxRows = shownColumns.reduce((m, c) => Math.max(m, c.rows.length), 0);
 
@@ -604,6 +692,21 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
                 </button>
               )}
             </div>
+            <EmployeePick value={employeeFilter} pickedName={pickedName} options={employeeOptions} all={dayTotals} onChange={setEmployeeFilter} />
+            <div role="group" aria-label="Filter by call type" className="inline-flex flex-wrap rounded-md border border-white/10 bg-white/5 p-0.5 text-sm">
+              {TYPE_FILTERS.filter((t) => t !== "none" || typeTotals.none > 0 || typeFilter === "none").map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  aria-pressed={typeFilter === t}
+                  onClick={() => setTypeFilter(t)}
+                  title={t === "all" ? "Every logged call" : t === "none" ? "Logged without a call type" : `Only ${DIRECTION_LABEL[t]} calls`}
+                  className={`whitespace-nowrap rounded px-3 py-1 ${typeFilter === t ? `${t === "all" || t === "none" ? "bg-blue-600" : DIRECTION_ON[t]} text-white font-semibold` : "text-muted-foreground hover:text-foreground"}`}
+                >
+                  {typeFilterLabel(t)}{!loading && <span className={`ml-1.5 tabular-nums ${typeFilter !== t && t !== "all" && t !== "none" ? `rounded px-1.5 py-px text-xs font-semibold ${DIRECTION_BADGE[t]}` : ""}`}>{typeTotals[t]}</span>}
+                </button>
+              ))}
+            </div>
             {q && !loading && (
               <span className="text-xs text-muted-foreground">
                 {matchCount} match{matchCount === 1 ? "" : "es"}{shownColumns.length > 0 ? ` · ${shownColumns.map((c) => `${c.name} (${c.rows.length})`).join(", ")}` : ""}
@@ -632,7 +735,9 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
         ) : columns.length === 0 ? (
           <div className="px-4 py-12 text-center text-muted-foreground text-sm">No numbers logged by anyone for this date yet.</div>
         ) : shownColumns.length === 0 ? (
-          <div className="px-4 py-12 text-center text-muted-foreground text-sm">Nothing matches "{search.trim()}" on {date}.</div>
+          <div className="px-4 py-12 text-center text-muted-foreground text-sm">
+            {q ? `Nothing matches "${search.trim()}"${typeFilter === "all" ? "" : ` under ${typeFilterLabel(typeFilter)}`}` : `No ${typeFilter === "all" ? "" : `${typeFilterLabel(typeFilter)} `}calls logged`}{employeeFilter ? ` by ${pickedName}` : ""} on {date}.
+          </div>
         ) : (
           <StickyHorizontalScrollbar className="overflow-auto max-h-[calc(100vh-220px)]">
             <table className="w-full text-sm border-collapse">
@@ -644,11 +749,12 @@ function ManagerView({ mod, sub, myProfileId, resolving }: { mod: ModuleDef; sub
                       <span className="font-normal text-blue-200/70">
                         ({c.rows.length})
                       </span>
-                      {!q && c.rows.length > new Set(c.rows.map((r) => phoneKey(r.phoneNumber))).size && (
+                      {!q && typeFilter === "all" && c.rows.length > new Set(c.rows.map((r) => phoneKey(r.phoneNumber))).size && (
                         <span className="ml-1.5 rounded bg-red-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-red-300">
                           {c.rows.length - new Set(c.rows.map((r) => phoneKey(r.phoneNumber))).size} dup
                         </span>
                       )}
+                      <div className="mt-0.5"><TypeCounts counts={typesByCsr.get(c.profileId) ?? countTypes(c.rows)} /></div>
                     </th>
                   ))}
                 </tr>
