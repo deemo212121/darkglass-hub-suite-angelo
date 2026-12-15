@@ -29,7 +29,6 @@ const shortDate = (ymd: string) => {
 };
 const when = (iso: string) => new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const PENDING = /\(pending\)$/;
 
 /** Bills the syncs own (vendor "AHS Expense Records" / "AHS Daily Mileage"). */
 export const syncedBills = (rows: BranchExpense[]) => rows.filter((b) => b.vendor === EXPENSE_RECORDS_VENDOR || b.vendor === DAILY_MILEAGE_VENDOR);
@@ -72,7 +71,7 @@ export function ExpenseRecordsSyncModal({
     view === "synced" ? "synced"
     : (result?.stray.length ?? 0) > 0 ? "stray"
     : (mileage?.stray.length ?? 0) > 0 ? "mileage"
-    : (result?.manual.length ?? 0) + (mileage?.manual.length ?? 0) > 0 ? "manual"
+    : (result?.manual.length ?? 0) + (result?.byHand.length ?? 0) + (mileage?.manual.length ?? 0) > 0 ? "manual"
     : "stray");
   /** Synced bills opened to show their records. */
   const [openIds, setOpenIds] = useState<Set<string>>(() => new Set());
@@ -85,6 +84,8 @@ export function ExpenseRecordsSyncModal({
   const list = bills;
 
   const stray = result?.stray ?? [];
+  /** Synced bills whose amount was corrected by hand and no longer matches their requests. */
+  const byHand = result?.byHand ?? [];
   const mileageStray = mileage?.stray ?? [];
   /** Typed-by-hand lines from both syncs, in one list. */
   const manual = [
@@ -105,7 +106,7 @@ export function ExpenseRecordsSyncModal({
   const tabs: { key: Tab; label: string; count: number; warn?: boolean }[] = view === "synced" ? [] : [
     { key: "stray", label: "Can't place", count: stray.length, warn: true },
     { key: "mileage", label: "Mileage", count: mileageStray.length, warn: true },
-    { key: "manual", label: "Typed by hand", count: manual.length, warn: true },
+    { key: "manual", label: "Typed by hand", count: manual.length + byHand.length, warn: true },
   ];
 
   const syncedTab = (
@@ -181,10 +182,7 @@ export function ExpenseRecordsSyncModal({
                                 <tr key={l.sourceId ?? i} className="border-t border-white/5">
                                   <td className={`${td} py-1.5 text-slate-300`}>{shortDate(l.date)}</td>
                                   <td className={`${td} py-1.5 font-medium text-white`}>{l.driver || "—"}</td>
-                                  <td className={`${td} py-1.5 text-slate-300`}>
-                                    {l.service.replace(/ \(pending\)$/, "") || "—"}
-                                    {PENDING.test(l.service) && <span className="ml-1.5 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-semibold text-amber-300">Pending</span>}
-                                  </td>
+                                  <td className={`${td} py-1.5 text-slate-300`}>{l.service || "—"}</td>
                                   <td className="max-w-[22rem] truncate px-3 py-1.5 text-slate-400" title={l.merchant}>{l.merchant || "—"}</td>
                                   <td className="max-w-[22rem] truncate px-3 py-1.5 text-slate-400" title={l.address}>{l.address || "—"}</td>
                                   <td className={`${td} py-1.5 text-right font-mono text-emerald-300`}>{fmtMoney(l.amount)}</td>
@@ -350,10 +348,43 @@ export function ExpenseRecordsSyncModal({
     </>
   );
 
-  const manualTab = !manual.length ? (
+  const manualTab = !manual.length && !byHand.length ? (
     <p className="p-8 text-center text-sm text-slate-400">Nothing left alone.</p>
   ) : (
     <>
+      {byHand.length > 0 && (
+        <>
+          <p className="flex items-start gap-2 border-b border-white/10 bg-amber-500/5 px-3 py-2.5 text-xs text-amber-200">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+            <span>Someone corrected the amount on these bills, and their requests changed afterwards. The corrected amount was kept. To use the requests instead, set the bill to the "Requests total".</span>
+          </p>
+          <table className="w-full text-xs">
+            <thead className="sticky top-0 z-10 bg-slate-900">
+              <tr>
+                <th className={th}>Month</th>
+                <th className={th}>Branch</th>
+                <th className={th}>Line</th>
+                <th className={th}>Records</th>
+                <th className={`${th} text-right`}>Requests total</th>
+                <th className={`${th} text-right`}>On the bill</th>
+              </tr>
+            </thead>
+            <tbody>
+              {byHand.map((g) => (
+                <tr key={g.billId} className="border-t border-white/5">
+                  <td className={`${td} text-slate-300`}>{monthLabel(g.month)}</td>
+                  <td className={`${td} font-medium text-white`}>{g.branch}</td>
+                  <td className={`${td} text-slate-300`}>{BRANCH_EXPENSE_LABEL[g.category]}</td>
+                  <td className={`${td} text-slate-400`}>{plural(g.records, "record")}</td>
+                  <td className={`${td} text-right font-mono text-emerald-300`}>{fmtMoney(g.recordsTotal)}</td>
+                  <td className={`${td} text-right font-mono text-amber-300`}>{fmtMoney(g.billAmount)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {manual.length > 0 && <>
       <p className="flex items-start gap-2 border-b border-white/10 bg-amber-500/5 px-3 py-2.5 text-xs text-amber-200">
         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
         <span>A bill was typed in by hand for these, so the records / trips weren't added (no double count). If they should be used instead, delete the typed bill — the next sync adds them.</span>
@@ -382,6 +413,7 @@ export function ExpenseRecordsSyncModal({
           ))}
         </tbody>
       </table>
+      </>}
     </>
   );
 
@@ -395,7 +427,7 @@ export function ExpenseRecordsSyncModal({
               <>
                 <h3 id="whatsnew-title" className="flex items-center gap-2 text-lg font-bold text-white"><CheckCircle2 className="h-4 w-4 text-emerald-300" /> Synced from Expense Records &amp; Daily Mileage</h3>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  Syncs into Branch Bills automatically when this page opens — Hotel, Food, Car Rental, Gas and Office Supplies from Expense Records, and approved Daily Mileage trips
+                  Syncs into Branch Bills automatically when this page opens — approved employee requests and Flash Tech records (a changed or deleted one is followed), and approved Daily Mileage trips
                   as CarIQ / NON CarIQ Mileage Reimbursement (Car IQ and rate from that day, like payroll). One bill per branch, month and line; nothing is added twice. Click a bill to see what's in it.
                 </p>
               </>
@@ -418,6 +450,7 @@ export function ExpenseRecordsSyncModal({
           ) : result || mileage ? (
             <span className="text-emerald-300">
               {[
+                result?.followed ? `${plural(result.followed, "changed request")} updated` : "",
                 result?.saved ? `Expense Records: ${plural(result.records, "record")} into ${plural(result.saved, "bill")}` : "",
                 mileage?.saved ? `Daily Mileage: ${plural(mileage.saved, "mileage bill")} made or updated` : "",
               ].filter(Boolean).join(" · ") || "Up to date — nothing new."}

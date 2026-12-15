@@ -6,10 +6,17 @@
  * category filter, summary cards (TOTAL, EXP TOTAL, Payroll Total), Spend by
  * branch (export = the sheet's columns), then the bills. Accounting, Admin
  * and Super Admin add, edit and delete.
+ *
+ * Flash Tech → Other Expenses (company expenses from the bank accounts) is
+ * merged in, one row per branch × month × category like the bills (open a row
+ * to see its entries). Entries already in a bill here aren't added again
+ * (lib/overallOtherExpenses.ts). They're read live, never copied — adding and
+ * editing them stays on their own tab. The duplicate check at the top runs by
+ * itself when the page opens (lib/overallDuplicates.ts).
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, RefreshCw, AlertTriangle, Download, FileSpreadsheet, Loader2, Paperclip, Pencil, Receipt, Trash2, TrendingUp, Users, Wallet, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, RefreshCw, AlertTriangle, Download, FileSpreadsheet, Landmark, Loader2, Paperclip, Pencil, Receipt, Trash2, TrendingUp, Users, Wallet, X } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { normalizeRole } from "@/lib/roleLabels";
 import { addDaysISO, localISODate, todayISO } from "@/lib/localDate";
@@ -24,18 +31,33 @@ import { autoSyncDailyMileage, type MileageSyncResult } from "@/lib/supabase/mil
 import { autoSyncPayroll, type PayrollSyncResult } from "@/lib/supabase/payrollExpenseSync";
 import { TicketColumnFilter } from "@/components/TicketColumnFilter";
 import { DateModeBar } from "@/components/DateModeBar";
-import { getCompanyExpenses } from "@/lib/supabase/expenses";
+import { getCompanyExpenses, isSelfFiledExpense } from "@/lib/supabase/expenses";
 import { getCompanyUsers } from "@/lib/supabase/users";
 import { PAYROLL_FILL_CATEGORIES, buildPayrollFill, payrollBillLine, payrollNote } from "@/lib/branchPayroll";
 import { getPayrollPays } from "@/lib/supabase/branchPayroll";
+import { lineBranchOf, splitByBranch } from "@/components/CompanyExpensesPanel";
+import { CarIqStrip } from "@/components/CarIqStrip";
+import { RequestChangesNotice } from "@/components/RequestChangesNotice";
+import { DuplicateCheckLine } from "@/components/DuplicateCheckLine";
+import { findDuplicates, rootOfKeys, type DuplicateItem, type OpenAt, type OpenedPair } from "@/lib/overallDuplicates";
+import { entryKey, takeOutRemoved, type RemovedLine } from "@/lib/overallRemoved";
+import { addOverallRemoved, getOverallRemoved, putBackOverallRemoved } from "@/lib/supabase/overallRemoved";
+import { checkCarIqInvoices, checkWhereTheyWorked, compareCarIq, isCarIqPayment, moveTripSwipes, swipesWithoutPosted, whereTheyWorked, type PlacedBill, type PlacedLine } from "@/lib/carIqOverall";
+import type { TechTrip } from "@/lib/carIqBranch";
+import { getFlashTechTripPlaces } from "@/lib/supabase/flashTechTrips";
+import { branchLabel, sameBranch, uniqueBranches } from "@/lib/branchName";
+import { COMPANY_BRANCH, type CompanyExpense } from "@/lib/companyExpenses";
+import { getCompanyExpenseRows, setCompanyExpenseOverallDecision } from "@/lib/supabase/companyExpenses";
+import { billsBetween, byBranchOrder, inTotal, otherExpenseRows, overallBranchOf, placeOtherExpenses, type BankEntry, type ListRow, type OverallStatus } from "@/lib/overallOtherExpenses";
 import type { ProfileRow } from "@/lib/supabase/users";
-import { AUTO_FILL_CATEGORIES, autoFillNote, buildAutoFill, toBillLine, usedRecordIds, type AutoFillLine, type AutoFillRecord } from "@/lib/branchAutoFill";
+import { AUTO_FILL_CATEGORIES, autoFillNote, buildAutoFill, matchBranch, toBillLine, usedRecordIds, withoutPendingText, type AutoFillLine, type AutoFillRecord } from "@/lib/branchAutoFill";
 import {
   ALL_BRANCH_EXPENSE_CATEGORIES,
   BRANCH_EXPENSE_CATEGORIES,
   BRANCH_EXPENSE_LABEL,
   BRANCH_EXPENSE_PROVIDERS,
   LEGACY_BRANCH_EXPENSE_CATEGORIES,
+  MERGED_OTHER_EXPENSES,
   PAYROLL_CATEGORIES,
   branchExpenseCategoryText,
   buildBranchReport,
@@ -76,6 +98,7 @@ const CAT_COLOR: Record<BranchExpenseCategory, string> = {
   ph_office_payroll: "bg-lime-400",
   phone: "bg-red-400",
   other: "bg-slate-400",
+  other_expenses: "bg-amber-600",
 };
 
 /** The category filter: one category, every non-payroll expense, every payroll, or all. */
@@ -90,6 +113,7 @@ const PAYROLL_CATS = BRANCH_EXPENSE_CATEGORIES.filter((c) => PAYROLL_CATEGORIES.
 const CARD_TONE = {
   violet: { chip: "bg-violet-500/15 text-violet-300", text: "text-white", bar: "bg-violet-400/70", border: "border-violet-500/20" },
   sky: { chip: "bg-sky-500/15 text-sky-300", text: "text-sky-300", bar: "bg-sky-400/70", border: "border-sky-500/20" },
+  amber: { chip: "bg-amber-500/15 text-amber-300", text: "text-amber-300", bar: "bg-amber-400/70", border: "border-amber-500/20" },
   fuchsia: { chip: "bg-fuchsia-500/15 text-fuchsia-300", text: "text-fuchsia-300", bar: "bg-fuchsia-400/70", border: "border-fuchsia-500/20" },
   emerald: { chip: "bg-emerald-500/15 text-emerald-300", text: "text-emerald-300", bar: "bg-emerald-400/70", border: "border-emerald-500/20" },
 } as const;
@@ -106,7 +130,7 @@ const TX_SORT: Record<TxSortKey, (a: BranchExpenseLine, b: BranchExpenseLine) =>
   amount: (a, b) => (Number(a.amount) || 0) - (Number(b.amount) || 0),
 };
 
-const fmtMoney = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const fmtMoney = (n: number) => `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const fmtDay = (iso: string | null) => {
   if (!iso) return "";
   const d = new Date(`${iso.slice(0, 10)}T00:00:00`);
@@ -143,6 +167,11 @@ const isImageFile = (url: string) => /.(png|jpe?g|gif|webp|bmp|heic)$/i.test(dec
 
 /** Every branch the company has (US, PH, Mexico), A–Z — the form's branch suggestions. */
 const KNOWN_BRANCHES = Array.from(new Set(LOCATIONS_DATA.map((l) => l.location).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+/** A trip's destination or a profile's branch → our branch ("Columbus, GA" → "Columbus"). null = not one of ours. */
+const knownBranchOf = (name: string) => { const b = overallBranchOf(name); return b !== COMPANY_BRANCH ? b : matchBranch(name, KNOWN_BRANCHES); };
+/** A bill with its Car IQ swipes where the drivers were working (moveTripSwipes); any other row has none of these. */
+const placed = (e: BranchExpense) => e as PlacedBill;
+const oneOrCount = (branches: string[]) => (branches.length === 1 ? branches[0] : `${branches.length} branches`);
 
 
 function downloadCsv(name: string, header: string[], rows: (string | number)[][]) {
@@ -157,15 +186,37 @@ function downloadCsv(name: string, header: string[], rows: (string | number)[][]
   document.body.removeChild(el);
 }
 
-export function OtherExpensesPage({ onEditRecord }: {
+export function OtherExpensesPage({ onEditRecord, onOpenSource, shown = true }: {
   /** Needs fixing → Edit: open the record in Expense Records (Expenses module switches tab). */
   onEditRecord?: (id: string, tab: "flashTech" | "employeeRequests") => void;
+  /** Duplicates → Open: go to where the item comes from (a bill of this page opens here). */
+  onOpenSource?: (at: OpenAt, pair: OpenedPair) => void;
+  /** false = kept as it is in the background while something opened from here is looked at. Back = refreshed. */
+  shown?: boolean;
 } = {}) {
   const { companyId, role, extraRoles } = useAuth();
   const canEdit = [role, ...(extraRoles ?? [])].some((r) => r && EDIT_ROLES.has(normalizeRole(r)));
 
   const [rows, setRows] = useState<BranchExpense[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Flash Tech → Other Expenses lines (bank accounts), merged into the list below. null = loading. */
+  const [bankRows, setBankRows] = useState<CompanyExpense[] | null>(null);
+  const [bankError, setBankError] = useState<string | null>(null);
+  /** Only to split an expense with a breakdown by its drivers' branches. */
+  const [people, setPeople] = useState<ProfileRow[]>([]);
+  /** The list shows the Other Expenses entries that are already in a bill, instead of what's in the total. */
+  const [showCounted, setShowCounted] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+  const [decidingId, setDecidingId] = useState<string | null>(null);
+  /** Duplicates taken out of the total by hand (null = still loading). */
+  const [removed, setRemoved] = useState<RemovedLine[] | null>(null);
+  const [removedError, setRemovedError] = useState(false);
+  /** Flash Tech Calendar trips (null = still loading): fuel bought on a trip is shown under the trip's branch. */
+  const [trips, setTrips] = useState<TechTrip[] | null>(null);
+  const [tripsError, setTripsError] = useState(false);
+  /** The list's sections: by category (the branch sheet's columns) or by branch; each opened / closed by hand. */
+  const [groupBy, setGroupBy] = useState<"category" | "branch">("category");
+  const [sectionOpen, setSectionOpen] = useState<Record<string, boolean>>({});
   // Opens on this month — the branch sheet is one block per month.
   const [dateFrom, setDateFrom] = useState(() => monthBounds(monthKey(new Date())).from);
   const [dateTo, setDateTo] = useState(() => monthBounds(monthKey(new Date())).to);
@@ -295,10 +346,21 @@ export function OtherExpensesPage({ onEditRecord }: {
                   <td className="px-3 py-1 tabular-nums text-slate-500">{i + 1}</td>
                   <td className="whitespace-nowrap px-2 py-1 tabular-nums text-slate-300">
                     {fmtDay(l.date) || "—"}
-                    {l.posted && l.posted !== l.date && <span className="ml-1 text-[10px] text-slate-500" title="The day Car IQ posted it — the date its invoice counts it on">posted {fmtDay(l.posted)}</span>}
+                    {l.posted && l.posted !== l.date && (
+                      <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300" title="The day Car IQ posted it — the date its invoice counts it on">
+                        posted {l.posted.slice(5, 10).replace("-", "/")} · +{Math.round((Date.parse(l.posted) - Date.parse(l.date)) / 86400000)}d
+                      </span>
+                    )}
                   </td>
                   {showTime && <td className="whitespace-nowrap px-2 py-1 tabular-nums text-slate-400">{l.time || "—"}</td>}
-                  <td className="whitespace-nowrap px-2 py-1 font-medium text-slate-200">{l.driver}</td>
+                  <td className="whitespace-nowrap px-2 py-1 font-medium text-slate-200">
+                    {l.driver}
+                    {(l as PlacedLine).homeBranch && (
+                      <span className="ml-1.5 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-blue-300" title={`On a Flash Tech trip to ${e.branch} that day. The saved bill is under ${(l as PlacedLine).homeBranch}.`}>
+                        Flash Tech from {(l as PlacedLine).homeBranch}
+                      </span>
+                    )}
+                  </td>
                   {showVehicle && <td className="max-w-[200px] truncate px-2 py-1 text-slate-400" title={l.vehicle}>{l.vehicle || "—"}</td>}
                   <td className="whitespace-nowrap px-2 py-1 text-slate-400">{l.service || "—"}</td>
                   <td className="max-w-[180px] truncate px-2 py-1 text-slate-300" title={l.merchant}>{l.merchant || "—"}</td>
@@ -325,19 +387,54 @@ export function OtherExpensesPage({ onEditRecord }: {
   const load = useCallback(() => {
     setError(null);
     getBranchExpenses()
-      .then(setRows)
+      .then((list) => setRows(list.map(withoutPendingText)))
       .catch((e) => { setError(e instanceof Error ? e.message : String(e)); setRows([]); });
   }, []);
   useEffect(() => { if (canEdit) load(); }, [canEdit, load]);
+  const peopleOnce = useRef<Promise<void> | null>(null);
+  const loadPeople = useCallback(() => (peopleOnce.current ??= getCompanyUsers().then(setPeople).catch(() => { peopleOnce.current = null; })), []);
+  useEffect(() => {
+    if (!canEdit) return;
+    // Both are needed to place a swipe: the trip has the person's id, the swipe only a (shortened) name.
+    getFlashTechTripPlaces()
+      .then(async (list) => { if (list.length) await loadPeople(); setTrips(list); })
+      .catch((e) => { console.error("Flash Tech trips:", e); setTripsError(true); setTrips([]); });
+  }, [canEdit, loadPeople]);
+  const loadBank = useCallback(async () => {
+    try {
+      const list = await getCompanyExpenseRows();
+      if (list.some((r) => r.breakdown.lines.length)) await loadPeople();
+      setBankRows(list);
+      setBankError(null);
+    } catch (e) {
+      setBankRows((prev) => prev ?? []);
+      setBankError(e instanceof Error ? e.message : String(e));
+    }
+  }, [loadPeople]);
+  useEffect(() => { if (canEdit) void loadBank(); }, [canEdit, loadBank]);
+  const loadRemoved = useCallback(
+    () => getOverallRemoved().then((list) => { setRemoved(list); setRemovedError(false); }).catch((e) => { console.error("Removed duplicates:", e); setRemoved((prev) => prev ?? []); setRemovedError(true); }),
+    []
+  );
+  useEffect(() => { if (canEdit) void loadRemoved(); }, [canEdit, loadRemoved]);
 
   // Expense Records → Branch Bills on its own when the page opens (no more clicking Sync). Only new records are added.
-  const runSync = useCallback(() => {
+  const runSync = useCallback((apply = false) => {
     setAutoSyncing(true);
     setSyncError(null);
     // Expense Records and Daily Mileage fill different lines, so they run side by side; one failing doesn't stop the other.
-    Promise.allSettled([autoSyncExpenseRecords(KNOWN_BRANCHES), autoSyncDailyMileage(KNOWN_BRANCHES), autoSyncPayroll()])
+    // Changed requests are followed once Accounting has applied the first list (or there was nothing to list).
+    let follow = apply;
+    try { follow = follow || localStorage.getItem(FOLLOW_REQUESTS_KEY) === "2"; } catch { /* no storage */ }
+    // Payroll goes after Daily Mileage: the mileage already in those lines is taken out of the technicians' pay.
+    const mileageSync = autoSyncDailyMileage(KNOWN_BRANCHES);
+    const payrollSync = mileageSync.catch(() => null).then(() => autoSyncPayroll());
+    Promise.allSettled([autoSyncExpenseRecords(KNOWN_BRANCHES, follow), mileageSync, payrollSync])
       .then(([records, mileage, payroll]) => {
-        if (records.status === "fulfilled") setSyncResult(records.value);
+        if (records.status === "fulfilled") {
+          setSyncResult(records.value);
+          if (!records.value.preview) { try { localStorage.setItem(FOLLOW_REQUESTS_KEY, "2"); } catch { /* no storage */ } }
+        }
         if (mileage.status === "fulfilled") setMileageResult(mileage.value);
         if (payroll.status === "fulfilled") setPayrollResult(payroll.value);
         const msg = (r: PromiseRejectedResult) => (r.reason instanceof Error ? r.reason.message : String(r.reason));
@@ -357,9 +454,21 @@ export function OtherExpensesPage({ onEditRecord }: {
     autoSynced.current = true;
     runSync();
   }, [canEdit, runSync]);
+  // Back from something opened here: it may have been corrected there, so everything is read again behind the list.
+  const wasShown = useRef(shown);
+  useEffect(() => {
+    const back = shown && !wasShown.current;
+    wasShown.current = shown;
+    if (!back || !canEdit) return;
+    load();
+    void loadBank();
+    void loadRemoved();
+    if (!autoSyncing) runSync();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown]);
   const whatsNewCount = useMemo(() => newSyncedBills(rows ?? [], seenAt).length, [rows, seenAt]);
   const needsFixing =
-    (syncResult ? syncResult.stray.length + syncResult.manual.length : 0) + (mileageResult ? mileageResult.stray.length + mileageResult.manual.length : 0);
+    (syncResult ? syncResult.stray.length + syncResult.manual.length + syncResult.byHand.length : 0) + (mileageResult ? mileageResult.stray.length + mileageResult.manual.length : 0);
   const closeWhatsNew = () => {
     const wasSynced = syncView === "synced";
     setSyncView(null);
@@ -369,37 +478,150 @@ export function OtherExpensesPage({ onEditRecord }: {
     try { localStorage.setItem(WHATS_NEW_SEEN_KEY, now); } catch { /* no storage */ }
   };
 
+  // Everything below counts these: the saved bills without the duplicates taken out by hand. Forms and syncs use `rows`.
+  const kept = useMemo(() => {
+    const entries = new Set((bankRows ?? []).filter((r) => r.overallDecision !== "skip").map((r) => r.id));
+    return takeOutRemoved(rows ?? [], removed ?? [], (id) => entries.has(id));
+  }, [rows, removed, bankRows]);
+  const bills: PlacedBill[] = kept.bills;
+
   // Date range → everything below; category + branch + search → cards, report and list.
-  // A bill is saved on the 1st of its month, so the range is matched by what's inside it:
-  // bills with dated transactions keep only the transactions in the range (amount = their sum);
-  // bills without (rent, utilities, payroll…) count when their billing period — else their month — touches the range.
-  const inRange = useMemo(() => {
-    const out: BranchExpense[] = [];
-    const lo = dateFrom || "0000-01-01";
-    const hi = dateTo || "9999-12-31";
-    for (const e of rows ?? []) {
-      const dated = e.lineItems.filter((l) => /^\d{4}-\d{2}-\d{2}/.test(l.date || ""));
-      if (dated.length && dated.length === e.lineItems.length) {
-        // Car IQ swipes go by the day they posted (as on Car IQ's weekly invoice); everything else by its own date.
-        const keep = e.lineItems.filter((l) => { const d = (l.posted || l.date).slice(0, 10); return d >= lo && d <= hi; });
-        if (!keep.length) continue;
-        if (keep.length === e.lineItems.length) { out.push(e); continue; }
-        out.push({ ...e, lineItems: keep, amount: Math.round(keep.reduce((s, l) => s + (Number(l.amount) || 0), 0) * 100) / 100 });
-        continue;
-      }
-      const m = monthBounds(e.expenseDate.slice(0, 7));
-      const start = e.periodStart || m.from;
-      const end = e.periodEnd || (e.periodStart ? e.periodStart : m.to);
-      if (start <= hi && end >= lo) out.push(e);
+  // Car IQ fuel is shown under the branch the driver was working in that day; the saved bills (`rows`) stay as they are,
+  // and moving the swipes after the dates are picked means the total can't change.
+  const workedAt = useMemo(() => whereTheyWorked(people, trips ?? [], knownBranchOf), [people, trips]);
+  const billsInRange = useMemo(() => moveTripSwipes(billsBetween(bills, dateFrom, dateTo), workedAt, bills), [bills, dateFrom, dateTo, workedAt]);
+  /** The same bills for their whole month, for "of $X month". */
+  const wholeBills = useMemo(() => new Map(moveTripSwipes(billsBetween(bills, "", ""), workedAt, bills).map((e) => [e.id, e])), [bills, workedAt]);
+
+  // Flash Tech → Other Expenses, as rows of this list. Where each line goes (in the total, or already in a
+  // bill) is worked out over every bill, not just the dates shown, so it doesn't change with the date picker.
+  const bankParts = useMemo(() => new Map((bankRows ?? []).map((r) => [r.id, splitByBranch(r, people)])), [bankRows, people]);
+  /** The bulk Car IQ invoices, each line paired with its swipe in a branch's bill. */
+  const carIqCheck = useMemo(
+    () => checkWhereTheyWorked(checkCarIqInvoices(bankRows ?? [], bills, (columns, cells) => lineBranchOf(columns, cells, people)), workedAt),
+    [bankRows, bills, people, workedAt]
+  );
+  const placements = useMemo(
+    () => placeOtherExpenses(bankRows ?? [], bills, (r) => (bankParts.get(r.id) ?? [r]).map((p) => p.branch), carIqCheck),
+    [bankRows, bills, bankParts, carIqCheck]
+  );
+  const carIqCompare = useMemo(() => compareCarIq(carIqCheck, dateFrom, dateTo, branchLabel), [carIqCheck, dateFrom, dateTo]);
+  /** CarIQ Transactions in the dates, and the swipes whose date needs a look. */
+  const carIqTotal = useMemo(() => {
+    const list = billsInRange.filter((e) => e.category === "cariq_transactions" && (!branch || e.branch === branch));
+    return { amount: Math.round(list.reduce((s, e) => s + e.amount, 0) * 100) / 100, n: list.reduce((s, e) => s + e.lineItems.length, 0) };
+  }, [billsInRange, branch]);
+  const carIqNoPosted = useMemo(() => swipesWithoutPosted(carIqCheck.swipes.filter((s) => !branch || branchLabel(s.branch) === branch), dateFrom, dateTo), [carIqCheck, branch, dateFrom, dateTo]);
+  /** Is anything in the total twice? Over every month, as saved. */
+  const duplicates = useMemo(() => {
+    if (!rows || !bankRows) return null;
+    // A charge whose request was removed has its answer; it isn't asked about with the next request.
+    const answered = new Set(kept.active.map((r) => r.twin));
+    return findDuplicates({ bills, entries: bankRows, isCounted: (id) => placements.get(id)?.status === "added", maybeRental: (id) => (answered.has(entryKey(id)) ? undefined : placements.get(id)?.maybe) });
+  }, [rows, bills, bankRows, placements, kept]);
+  /** Employee requests for the dates, category and branch shown that aren't approved yet, so they're not in the total. */
+  const notApproved = useMemo(() => {
+    const list = (syncResult?.waiting ?? []).filter((w) => (!dateFrom || w.date >= dateFrom) && (!dateTo || w.date <= dateTo) && matchesCategory(w.category, category) && (!branch || branchLabel(w.branch) === branch));
+    return { n: list.length, amount: list.reduce((s, w) => s + w.amount, 0) };
+  }, [syncResult, dateFrom, dateTo, category, branch]);
+  const carIqNotRead = (bankRows ?? []).filter((r) => isCarIqPayment(r) && r.amount > 0 && !carIqCheck.invoices.has(r.id) && (!dateFrom || r.expenseDate >= dateFrom) && (!dateTo || r.expenseDate <= dateTo)).length;
+  const bankList = useMemo(
+    () => otherExpenseRows({ rows: bankRows ?? [], bills, placements, partsOf: (r) => bankParts.get(r.id) ?? [r], from: dateFrom, to: dateTo }),
+    [bankRows, bankParts, placements, bills, dateFrom, dateTo]
+  );
+  /** Everything on this page for the dates — the bills and the Other Expenses rows, each branch's together. */
+  const inRange = useMemo<ListRow[]>(() => [...billsInRange, ...bankList].sort(byBranchOrder), [billsInRange, bankList]);
+  const decide = async (id: string, decision: "add" | "skip" | null) => {
+    setDecidingId(id);
+    try {
+      await setCompanyExpenseOverallDecision(id, decision);
+      setBankRows((prev) => (prev ?? []).map((r) => (r.id === id ? { ...r, overallDecision: decision } : r)));
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDecidingId(null);
     }
-    return out;
-  }, [rows, dateFrom, dateTo]);
+  };
+  /** One copy of a duplicate out of the total, or back in. The bill, request or payslip itself isn't changed. */
+  const changeRemoved = async (busy: string, save: () => Promise<void>) => {
+    setDecidingId(busy);
+    try {
+      await save();
+      await loadRemoved();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDecidingId(null);
+    }
+  };
+  const removeDuplicate = (x: DuplicateItem) => { if (x.take?.length) void changeRemoved(x.take[0].key, () => addOverallRemoved(x.take!, [x.title, x.detail].filter(Boolean).join(" · "))); };
+  /** Overrule the app on one entry: take it out of the total, or count it. */
+  const decideButtons = (x: BankEntry) => x.part ? <span className="text-slate-600">—</span> : (
+    <div className="flex items-center gap-1.5 whitespace-nowrap">
+      <button
+        type="button"
+        onClick={() => void decide(x.id, x.status === "added" ? "skip" : "add")}
+        disabled={decidingId === x.id}
+        title={x.status === "added" ? "This money is already in another bill — take it out of the total" : "This isn't in any other bill — count it in the total"}
+        className="rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-semibold text-slate-300 hover:bg-white/10 disabled:opacity-50"
+      >
+        {decidingId === x.id ? <Loader2 className="h-3 w-3 animate-spin" /> : x.status === "added" ? "Leave out" : "Add to total"}
+      </button>
+      {x.byHand && (
+        <button type="button" onClick={() => void decide(x.id, null)} disabled={decidingId === x.id} title="Undo: let the app decide again" className="text-[11px] font-semibold text-blue-300 hover:underline disabled:opacity-50">Undo</button>
+      )}
+    </div>
+  );
+  /** A grouped row opened: each Other Expenses entry in it. Edited on its own tab. */
+  const renderEntries = (e: ListRow, entries: BankEntry[]) => (
+    <div className="rounded-md border border-white/10 bg-slate-900/70">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+        <span className="text-xs font-semibold text-white">{e.branch} · {branchExpenseCategoryText(e)} · {entries.length} entr{entries.length === 1 ? "y" : "ies"} from Other Expenses</span>
+        <span className="text-[11px] text-slate-500">To change one, go to Flash Tech → Other Expenses</span>
+      </div>
+      <div className="max-h-[360px] overflow-auto">
+        <table className="w-full text-[11px]">
+          <thead className="sticky top-0 bg-slate-900">
+            <tr className="text-left text-[10px] font-semibold uppercase text-slate-500">
+              <th className="px-3 py-1.5">Date</th>
+              <th className="px-2 py-1.5">Category there</th>
+              <th className="px-2 py-1.5">Memo</th>
+              <th className="px-2 py-1.5">Account</th>
+              <th className="px-2 py-1.5">Added by</th>
+              <th className="px-2 py-1.5 text-right">Amount</th>
+              <th className="px-3 py-1.5" />
+            </tr>
+          </thead>
+          <tbody>
+            {entries.map((x, i) => (
+              <tr key={`${x.id}:${i}`} className="border-t border-white/5 hover:bg-white/5">
+                <td className="whitespace-nowrap px-3 py-1.5 tabular-nums text-slate-300">{fmtDay(x.date)}</td>
+                <td className="whitespace-nowrap px-2 py-1.5 text-slate-400">{x.type}</td>
+                <td className="px-2 py-1.5 text-slate-200">
+                  {x.memo || "—"}
+                  {x.place && <span className="ml-1.5 text-slate-500">for {x.place}</span>}
+                  {x.note && <span className="ml-1.5 text-slate-500">{x.note}</span>}
+                </td>
+                <td className="whitespace-nowrap px-2 py-1.5 font-mono text-slate-400">{x.account || "—"}</td>
+                <td className="whitespace-nowrap px-2 py-1.5 text-slate-400">{x.addedBy || "—"}</td>
+                <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-emerald-300">
+                  {fmtMoney(x.amount)}
+                  {x.whole != null && <span className="ml-1.5 font-sans text-[10px] text-slate-500">of {fmtMoney(x.whole)}</span>}
+                </td>
+                <td className="px-3 py-1.5 text-right"><div className="flex justify-end">{decideButtons(x)}</div></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
   /** The saved bill (all its transactions) — Edit / Delete always work on this, never the date-trimmed copy. */
   const fullBill = (e: BranchExpense) => (rows ?? []).find((r) => r.id === e.id) ?? e;
-  const matchesSearch = (e: BranchExpense) =>
-    !search.trim() || `${e.branch} ${e.vendor} ${e.notes} ${branchExpenseCategoryText(e)}`.toLowerCase().includes(search.trim().toLowerCase());
+  const matchesSearch = (e: ListRow) =>
+    !search.trim() || `${e.branch} ${e.vendor} ${e.notes} ${branchExpenseCategoryText(e)} ${e.bank ? e.bank.entries.map((x) => `${x.type} ${x.memo} ${x.place}`).join(" ") : ""}`.toLowerCase().includes(search.trim().toLowerCase());
   // Funnel filter on each Branch Bills column (same as the Flash Tech list): column → picked values; empty = no filter.
-  const COLUMNS: { key: string; label: string; value: (e: BranchExpense) => string; right?: boolean }[] = [
+  const COLUMNS: { key: string; label: string; value: (e: ListRow) => string; right?: boolean }[] = [
     { key: "month", label: "Month", value: (e) => monthLabel(e.expenseDate.slice(0, 7)) },
     { key: "branch", label: "Branch", value: (e) => e.branch },
     { key: "category", label: "Category", value: (e) => branchExpenseCategoryText(e) },
@@ -411,16 +633,57 @@ export function OtherExpensesPage({ onEditRecord }: {
     { key: "files", label: "Bill / receipt", value: (e) => (e.receipts.length ? "Has a file" : "No file") },
     { key: "addedBy", label: "Added by", value: (e) => e.createdByName || "—" },
   ];
-  const matchesColumns = (e: BranchExpense, skipKey?: string) =>
+  const matchesColumns = (e: ListRow, skipKey?: string) =>
     COLUMNS.every((c) => c.key === skipKey || !colFilters[c.key]?.size || colFilters[c.key].has(c.value(e)));
   const anyColumnFilter = Object.values(colFilters).some((v) => v.size > 0);
 
-  const filtered = inRange.filter((e) => matchesCategory(e.category, category) && (!branch || e.branch === branch) && matchesSearch(e) && matchesColumns(e));
+  /** Phone / Other bills, if any — only then offered in the filter and the report. */
+  const legacyInUse = LEGACY_BRANCH_EXPENSE_CATEGORIES.filter((c) => (rows ?? []).some((e) => e.category === c));
+  const reportCategories = [...BRANCH_EXPENSE_CATEGORIES, ...legacyInUse, MERGED_OTHER_EXPENSES];
+  const matchesAll = inRange.filter((e) => matchesCategory(e.category, category) && (!branch || e.branch === branch) && matchesSearch(e) && matchesColumns(e));
+  // The list: what's in the total, or the already counted entries (only while there are some in view, so it can't get stuck empty).
+  const countedView = showCounted && matchesAll.some((e) => !inTotal(e));
+  const inView = (e: ListRow) => inTotal(e) !== countedView;
+  const filtered = matchesAll.filter(inView);
+  /**
+   * The list in sections, each with its subtotal: the sheet's categories in their order (branches A → Z inside, Company
+   * last), or one per branch (categories in order inside). The already counted entries stay a plain list.
+   */
+  const sections = (() => {
+    if (countedView) return [];
+    const inCategory = (a: ListRow, b: ListRow) =>
+      a.otherLabel.localeCompare(b.otherLabel) ||
+      Number(a.branch === COMPANY_BRANCH) - Number(b.branch === COMPANY_BRANCH) || a.branch.localeCompare(b.branch) ||
+      b.expenseDate.slice(0, 7).localeCompare(a.expenseDate.slice(0, 7)) || (a.periodStart ?? "").localeCompare(b.periodStart ?? "") || Number(!!a.bank) - Number(!!b.bank);
+    const map = new Map<string, { key: string; label: string; dot: string; rows: ListRow[] }>();
+    if (groupBy === "category") for (const c of reportCategories) map.set(c, { key: c, label: BRANCH_EXPENSE_LABEL[c], dot: CAT_COLOR[c], rows: [] });
+    else for (const b of Array.from(new Set(filtered.map((e) => e.branch))).sort((x, y) => Number(x === COMPANY_BRANCH) - Number(y === COMPANY_BRANCH) || x.localeCompare(y))) map.set(b, { key: b, label: b, dot: "", rows: [] });
+    for (const e of filtered) map.get(groupBy === "category" ? e.category : e.branch)?.rows.push(e);
+    const out = Array.from(map.values()).filter((s) => s.rows.length);
+    if (groupBy === "category") for (const s of out) s.rows.sort(inCategory);
+    return out;
+  })();
+  /** Closed to start, so every category's total is seen at once; open when the list is already narrowed down. */
+  const opensAlone = sections.length === 1 || !!branch || !!search.trim() || anyColumnFilter;
+  const isSectionOpen = (key: string) => sectionOpen[`${groupBy}|${key}`] ?? opensAlone;
+  const allOpen = sections.every((s) => isSectionOpen(s.key));
+  /** The Other Expenses entries in view by where they went: in the total, or already in a bill. */
+  const bankSummary = (() => {
+    const of = () => ({ ids: new Set<string>(), amount: 0 });
+    const sum: Record<OverallStatus, { ids: Set<string>; amount: number }> = { added: of(), counted: of() };
+    for (const x of matchesAll.flatMap((e) => e.bank?.entries ?? [])) {
+      // The entry itself is counted once, where its main part is; a Car IQ invoice's added part only adds its amount.
+      const s = sum[x.status];
+      if (!x.part) s.ids.add(x.id);
+      s.amount = Math.round((s.amount + x.amount) * 100) / 100;
+    }
+    return sum;
+  })();
 
   /** A column's funnel choices: its values among the bills every OTHER filter leaves. */
   const columnOptions = (key: string) => {
     const col = COLUMNS.find((c) => c.key === key)!;
-    const pool = inRange.filter((e) => matchesCategory(e.category, category) && (!branch || e.branch === branch) && matchesSearch(e) && matchesColumns(e, key));
+    const pool = inRange.filter((e) => inView(e) && matchesCategory(e.category, category) && (!branch || e.branch === branch) && matchesSearch(e) && matchesColumns(e, key));
     const values = Array.from(new Set(pool.map(col.value)));
     if (key === "amount") return values.sort((a, b) => Number(a.replace(/[$,]/g, "")) - Number(b.replace(/[$,]/g, "")));
     if (key === "month") return values.sort((a, b) => Date.parse(`1 ${b}`) - Date.parse(`1 ${a}`));
@@ -432,29 +695,42 @@ export function OtherExpensesPage({ onEditRecord }: {
     const c = new Map<CategoryFilter, number>();
     for (const e of inRange) {
       if (branch && e.branch !== branch) continue;
+      if (!inTotal(e)) continue;
       for (const f of ["all", PAYROLL_CATEGORIES.has(e.category) ? "payroll" : "expenses", e.category] as CategoryFilter[]) c.set(f, (c.get(f) ?? 0) + 1);
     }
     return c;
   }, [inRange, branch]);
-  /** Old Phone / Other bills, if any — only then offered in the filter and the report. */
-  const legacyInUse = LEGACY_BRANCH_EXPENSE_CATEGORIES.filter((c) => (rows ?? []).some((e) => e.category === c));
-  const reportCategories = [...BRANCH_EXPENSE_CATEGORIES, ...legacyInUse];
-
   // Spend by branch (same as Flash Tech's): everything in view except the branch choice itself —
   // the date range, the category filter and the search all apply.
   const report = useMemo(() => {
-    const r = buildBranchReport(inRange.filter((e) => matchesCategory(e.category, category) && matchesSearch(e) && matchesColumns(e, "branch")));
+    const r = buildBranchReport(inRange.filter((e) => inTotal(e) && matchesCategory(e.category, category) && matchesSearch(e) && matchesColumns(e, "branch")));
     r.branches.sort((a, b) => (branchSort === "name" ? a.branch.localeCompare(b.branch) : b.total - a.total || a.branch.localeCompare(b.branch)));
     return r;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inRange, category, search, branchSort, colFilters]);
   const maxBranchSpend = report.branches.reduce((m, b) => Math.max(m, b.total), 0);
 
-  const branchOptions = useMemo(() => Array.from(new Set((rows ?? []).map((e) => e.branch))).sort((a, b) => a.localeCompare(b)), [rows]);
-  const sumOf = (list: BranchExpense[]) => list.reduce((s, e) => s + e.amount, 0);
-  const payrollBills = filtered.filter((e) => PAYROLL_CATEGORIES.has(e.category));
-  const expenseBills = filtered.filter((e) => !PAYROLL_CATEGORIES.has(e.category));
-  const branchesInView = new Set(filtered.map((e) => e.branch)).size;
+  const branchOptions = useMemo(() => Array.from(new Set([...(rows ?? []), ...wholeBills.values()].map((e) => branchLabel(e.branch)))).sort((a, b) => a.localeCompare(b)), [rows, wholeBills]);
+  /** Every branch once, whatever its spacing. */
+  const branchSuggestions = useMemo(() => uniqueBranches([...KNOWN_BRANCHES, ...branchOptions]), [branchOptions]);
+  /** The branch filter's choices — with Company and any branch only Other Expenses has. */
+  const branchFilterOptions = useMemo(() => {
+    const all = new Set([...branchOptions, ...bankList.map((e) => e.branch), ...(branch ? [branch] : [])]);
+    return Array.from(all).sort((a, b) => (a === COMPANY_BRANCH ? -1 : b === COMPANY_BRANCH ? 1 : a.localeCompare(b)));
+  }, [branchOptions, bankList, branch]);
+  const sumOf = (list: BranchExpense[]) => Math.round(list.reduce((s, e) => s + e.amount, 0) * 100) / 100;
+  // Totals: the rows whose money counts (a bank line already in a bill is listed, not added).
+  const totalRows = matchesAll.filter(inTotal);
+  const payrollBills = totalRows.filter((e) => PAYROLL_CATEGORIES.has(e.category));
+  const expenseBills = totalRows.filter((e) => !PAYROLL_CATEGORIES.has(e.category));
+  const billCount = totalRows.filter((e) => !e.bank).length;
+  // Company-wide costs aren't any branch's, so they stay out of the average.
+  const branchRows = totalRows.filter((e) => e.branch !== COMPANY_BRANCH);
+  const branchesInView = new Set(branchRows.map((e) => e.branch)).size;
+  const loaded = !!rows && !!bankRows && !!trips && !!removed;
+  /** The duplicate check has been shown once: a later sync updates it in place instead of hiding it. */
+  const [checked, setChecked] = useState(false);
+  useEffect(() => { if (loaded && !autoSyncing) setChecked(true); }, [loaded, autoSyncing]);
 
   const fmtRange = (d: string) => fmtDay(d);
   /** The month in view ("2026-11") when the range is exactly one month, like a block of the branch sheet. */
@@ -502,19 +778,27 @@ export function OtherExpensesPage({ onEditRecord }: {
   const exportBills = () =>
     downloadCsv(
       `other-expenses-${todayISO()}.csv`,
-      ["Month", "Branch", "Category", "Vendor", "Account #", "Billing period", "Amount", "Notes", "Files", "Added by"],
-      filtered.map((e) => [
-        monthLabel(e.expenseDate.slice(0, 7)),
-        e.branch,
-        branchExpenseCategoryText(e),
-        e.vendor,
-        e.accountNumber,
-        e.periodStart || e.periodEnd ? `${e.periodStart ?? ""} – ${e.periodEnd ?? ""}` : "",
-        e.amount.toFixed(2),
-        e.notes,
-        e.receipts.length,
-        e.createdByName ?? "",
-      ]),
+      ["Month", "Date", "Branch", "Category", "Vendor", "Account #", "Billing period", "Amount", "In the total", "Notes", "Files", "Added by"],
+      // Other Expenses entry by entry, the already counted ones included (marked No), so the file has every line.
+      (countedView ? filtered : matchesAll).flatMap((e) => {
+        const line = (date: string, vendor: string, account: string, amount: number, notes: string, files: number, by: string) => [
+          monthLabel(e.expenseDate.slice(0, 7)),
+          date,
+          e.branch,
+          branchExpenseCategoryText(e),
+          vendor,
+          account,
+          e.periodStart || e.periodEnd ? `${e.periodStart ?? ""} – ${e.periodEnd ?? ""}` : "",
+          amount.toFixed(2),
+          inTotal(e) ? "Yes" : "No - already counted",
+          notes,
+          files,
+          by,
+        ];
+        return e.bank
+          ? e.bank.entries.map((x) => line(x.date, x.memo || x.type, x.account, x.amount, [x.reason, x.place && `For ${x.place}`, x.whole != null && `Part of ${fmtMoney(x.whole)}`].filter(Boolean).join(" · "), (bankRows ?? []).find((r) => r.id === x.id)?.receipts.length ?? 0, x.addedBy))
+          : [line("", e.vendor, e.accountNumber, e.amount, e.notes, e.receipts.length, e.createdByName ?? "")];
+      }),
     );
 
   const handleDelete = async (e: BranchExpense) => {
@@ -547,6 +831,34 @@ export function OtherExpensesPage({ onEditRecord }: {
         )}
       </div>
 
+      {/* After the syncs, so it's the list as it is now. If the bills didn't load there's nothing to vouch for. */}
+      {!error && (
+        <DuplicateCheckLine
+          check={loaded && (checked || !autoSyncing) ? duplicates : null}
+          shown={shown}
+          counted={{ n: bankSummary.counted.ids.size, amount: bankSummary.counted.amount }}
+          showing={countedView}
+          onShowCounted={() => { setShowCounted(true); requestAnimationFrame(() => listRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })); }}
+          onlyBills={!!bankError}
+          removed={kept.active}
+          leftOut={(bankRows ?? []).filter((r) => r.overallDecision === "skip").map((r) => ({ id: r.id, label: [r.branch, r.memo || r.category, fmtDay(r.expenseDate)].filter(Boolean).join(" · "), amount: r.amount }))}
+          removedError={removedError}
+          busyId={decidingId}
+          onOpen={(o, pair) => {
+            if (o.at !== "bill") { onOpenSource?.(o, pair); return; }
+            const b = (rows ?? []).find((r) => r.id === o.id);
+            if (b) setForm({ editing: b });
+          }}
+          openOf={(keys) => rootOfKeys(rows ?? [], keys)}
+          onRemove={removeDuplicate}
+          onPutBack={(keys) => void changeRemoved(keys[0], () => putBackOverallRemoved(keys))}
+          onLeaveOut={(id) => void decide(id, "skip")}
+          onPutBackEntry={(id) => void decide(id, null)}
+        />
+      )}
+
+      {syncResult?.preview && <RequestChangesNotice preview={syncResult.preview} busy={autoSyncing} onApply={() => runSync(true)} />}
+
       {/* Category — the branch sheet's columns, grouped Expenses / Payroll */}
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-semibold uppercase tracking-wide text-slate-400">Category</span>
@@ -571,7 +883,7 @@ export function OtherExpensesPage({ onEditRecord }: {
         >
           <option value="">One category…</option>
           <optgroup label="Expenses">
-            {[...EXPENSE_CATS, ...legacyInUse].map((c) => <option key={c} value={c}>{BRANCH_EXPENSE_LABEL[c]} ({catCounts.get(c) ?? 0})</option>)}
+            {[...EXPENSE_CATS, ...legacyInUse, MERGED_OTHER_EXPENSES].map((c) => <option key={c} value={c}>{BRANCH_EXPENSE_LABEL[c]} ({catCounts.get(c) ?? 0})</option>)}
           </optgroup>
           <optgroup label="Payroll">
             {PAYROLL_CATS.map((c) => <option key={c} value={c}>{BRANCH_EXPENSE_LABEL[c]} ({catCounts.get(c) ?? 0})</option>)}
@@ -579,13 +891,14 @@ export function OtherExpensesPage({ onEditRecord }: {
         </select>
       </div>
 
-      {/* Summary cards — the sheet's TOTAL, EXP TOTAL and Payroll Total */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {/* Summary cards — the sheet's TOTAL, EXP TOTAL and Payroll Total, with Other Expenses merged in */}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         {([
-          { key: "total", label: "Total", value: fmtMoney(sumOf(filtered)), sub: `${filtered.length} bill${filtered.length === 1 ? "" : "s"} · ${rangeLabel}`, Icon: Wallet, tone: CARD_TONE.violet },
+          { key: "total", label: "Total", value: fmtMoney(sumOf(totalRows)), sub: `${billCount} bill${billCount === 1 ? "" : "s"} + ${bankSummary.added.ids.size} other expense${bankSummary.added.ids.size === 1 ? "" : "s"}`, Icon: Wallet, tone: CARD_TONE.violet },
           { key: "exp", label: "EXP Total", value: fmtMoney(sumOf(expenseBills)), sub: "Everything except payroll", Icon: Receipt, tone: CARD_TONE.sky },
+          { key: "other", label: "From Other Expenses", value: fmtMoney(bankSummary.added.amount), sub: "Already part of the Total", Icon: Landmark, tone: CARD_TONE.amber },
           { key: "payroll", label: "Payroll Total", value: fmtMoney(sumOf(payrollBills)), sub: "Tech + US Office + PH Office", Icon: Users, tone: CARD_TONE.fuchsia },
-          { key: "avg", label: "Per branch", value: fmtMoney(branchesInView ? sumOf(filtered) / branchesInView : 0), sub: `Average of ${branchesInView} branch${branchesInView === 1 ? "" : "es"}`, Icon: TrendingUp, tone: CARD_TONE.emerald },
+          { key: "avg", label: "Per branch", value: fmtMoney(branchesInView ? sumOf(branchRows) / branchesInView : 0), sub: branchRows.length < totalRows.length ? `${branchesInView} branch${branchesInView === 1 ? "" : "es"} · Company not included` : `Average of ${branchesInView} branch${branchesInView === 1 ? "" : "es"}`, Icon: TrendingUp, tone: CARD_TONE.emerald },
         ]).map(({ key, label, value, sub, Icon, tone }) => (
           <div key={key} className={`relative overflow-hidden rounded-xl border bg-slate-900/60 p-4 ${tone.border}`}>
             <div className={`pointer-events-none absolute inset-x-0 top-0 h-0.5 ${tone.bar}`} />
@@ -593,7 +906,7 @@ export function OtherExpensesPage({ onEditRecord }: {
               <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${tone.chip}`}><Icon className="h-4 w-4" /></span>
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">{label}</p>
-                <p className={`mt-0.5 text-2xl font-bold tabular-nums ${tone.text}`}>{rows ? value : "…"}</p>
+                <p className={`mt-0.5 text-2xl font-bold tabular-nums ${tone.text}`}>{loaded ? value : "…"}</p>
                 <p className="mt-0.5 truncate text-xs text-slate-500" title={sub}>{sub}</p>
               </div>
             </div>
@@ -601,8 +914,23 @@ export function OtherExpensesPage({ onEditRecord }: {
         ))}
       </div>
 
+      {bankError && (
+        <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">Other Expenses couldn't be loaded, so the totals are the bills only: {bankError}</p>
+      )}
+      {notApproved.n > 0 && (
+        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-white/10 bg-slate-900/60 px-4 py-3 text-xs text-slate-400">
+          <Clock className="h-3.5 w-3.5 text-amber-300" />
+          <span><b className="text-white">{notApproved.n} employee request{notApproved.n === 1 ? "" : "s"}</b> (<span className="tabular-nums">{fmtMoney(notApproved.amount)}</span>) {notApproved.n === 1 ? "is" : "are"} waiting for approval, so {notApproved.n === 1 ? "it's" : "they're"} not in the total. {notApproved.n === 1 ? "It's" : "They're"} added once approved in Employee Requests.</span>
+        </p>
+      )}
+
+      {/* Car IQ by posted date, and the bulk invoice against each branch's transactions. */}
+      {loaded && (carIqTotal.n > 0 || carIqTotal.amount > 0 || carIqCompare.invoices.length > 0 || carIqNotRead > 0) && (
+        <CarIqStrip total={carIqTotal} noPosted={carIqNoPosted} compare={carIqCompare} notRead={carIqNotRead} branch={branch} tripsError={tripsError} />
+      )}
+
       {/* Spend by branch — same design as Flash Tech's; each bar split by category color. Click one to filter to it. */}
-      {rows && report.branches.length > 0 && (
+      {loaded && report.branches.length > 0 && (
         <div className="rounded-xl border border-white/10 bg-slate-900/60 p-4">
           <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -676,7 +1004,7 @@ export function OtherExpensesPage({ onEditRecord }: {
           <input type="text" placeholder="Search branch, vendor or notes…" value={search} onChange={(e) => setSearch(e.target.value)} className="min-w-[260px] flex-1 rounded-lg border border-white/10 bg-slate-800/50 p-2 text-sm text-white placeholder-slate-500 focus:border-blue-500 focus:outline-none" />
           <select value={branch} onChange={(e) => setBranch(e.target.value)} aria-label="Branch" className="rounded-lg border border-white/10 bg-slate-800/50 px-2 py-2 text-sm text-white focus:border-blue-500 focus:outline-none">
             <option value="">All branches</option>
-            {branchOptions.map((b) => <option key={b} value={b}>{b}</option>)}
+            {branchFilterOptions.map((b) => <option key={b} value={b}>{b}</option>)}
           </select>
           {anyColumnFilter && (
             <button type="button" onClick={() => setColFilters({})} className="rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700">
@@ -693,7 +1021,7 @@ export function OtherExpensesPage({ onEditRecord }: {
             type="button"
             onClick={() => setSyncView("synced")}
             disabled={!rows}
-            title={`Expense Records (Hotel, Food, Car Rental, Gas, Supplies), Daily Mileage (approved trips → CarIQ / NON CarIQ Mileage) and payroll runs (Tech / US Office / PH Office Payroll, one bill per branch per cut-off) sync into Branch Bills automatically — see what was added${payrollResult?.manual.length ? `
+            title={`Expense Records (Hotel, Food, Car Rental, Gas, Supplies), Daily Mileage (approved trips → CarIQ / NON CarIQ Mileage) and payroll (Tech / US Office / PH Office Payroll: generated runs and technicians' reviewed reports, one bill per branch per cut-off) sync into Branch Bills automatically — see what was added${payrollResult?.manual.length ? `
 
 Payroll: ${payrollResult.manual.length} cut-off(s) already entered by hand — left as they are` : ""}${payrollResult?.noBranch.length ? `
 Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have no branch on their profile — their pay isn't in any bill` : ""}`}
@@ -709,7 +1037,7 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
               type="button"
               onClick={() => setSyncView("fix")}
               disabled={!rows}
-              title={syncError ? `Sync failed — ${syncError}` : `${syncResult?.stray.length ?? 0} records can't be placed · ${mileageResult?.stray.length ?? 0} mileage trips can't be placed · ${(syncResult?.manual.length ?? 0) + (mileageResult?.manual.length ?? 0)} typed by hand`}
+              title={syncError ? `Sync failed — ${syncError}` : `${syncResult?.stray.length ?? 0} records can't be placed · ${mileageResult?.stray.length ?? 0} mileage trips can't be placed · ${(syncResult?.manual.length ?? 0) + (syncResult?.byHand.length ?? 0) + (mileageResult?.manual.length ?? 0)} typed or corrected by hand`}
               className="inline-flex items-center gap-2 rounded-lg border border-red-500/50 bg-red-500/15 px-3 py-2 text-sm font-semibold text-red-200 hover:bg-red-500/25 disabled:opacity-50"
             >
               <AlertTriangle className="h-4 w-4 text-red-400" /> Needs fixing
@@ -727,8 +1055,28 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
       </div>
 
       {/* Bills */}
-      <div className="max-w-full overflow-x-auto rounded-lg border border-white/10 bg-slate-900/50 p-4">
-        <h2 className="mb-3 text-lg font-bold text-white">Branch Bills</h2>
+      <div ref={listRef} className="max-w-full scroll-mt-4 overflow-x-auto rounded-lg border border-white/10 bg-slate-900/50 p-4">
+        <div className="mb-3 flex flex-wrap items-center gap-3">
+          <h2 className="text-lg font-bold text-white">{countedView ? "Other Expenses already in a bill, counted once" : "All expenses"}</h2>
+          {countedView && <button type="button" onClick={() => setShowCounted(false)} className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700">Back to all expenses</button>}
+          {sections.length > 0 && (
+            <div className="ml-auto flex items-center gap-2 text-xs">
+              <span className="font-semibold uppercase tracking-wide text-slate-400">Group by</span>
+              <div className="flex gap-1" role="group" aria-label="Group the list by">
+                {([["category", "Category"], ["branch", "Branch"]] as const).map(([k, l]) => (
+                  <button key={k} type="button" onClick={() => setGroupBy(k)} aria-pressed={groupBy === k} className={`rounded-lg px-2.5 py-1 font-semibold transition ${groupBy === k ? "bg-blue-600 text-white" : "bg-slate-800 text-slate-200 hover:bg-slate-700"}`}>{l}</button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setSectionOpen((prev) => ({ ...prev, ...Object.fromEntries(sections.map((s) => [`${groupBy}|${s.key}`, !allOpen])) }))}
+                className="rounded-lg bg-slate-800 px-2.5 py-1 font-semibold text-slate-200 hover:bg-slate-700"
+              >
+                {allOpen ? "Close all" : "Open all"}
+              </button>
+            </div>
+          )}
+        </div>
         {error && <p className="mb-3 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</p>}
         <table className="w-full min-w-max text-xs">
           <thead>
@@ -750,31 +1098,58 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
             </tr>
           </thead>
           <tbody>
-            {!rows ? (
+            {!loaded ? (
               <tr><td colSpan={COLUMNS.length + 1} className="px-3 py-8 text-center text-slate-400">Loading…</td></tr>
             ) : filtered.length === 0 ? (
-              <tr><td colSpan={COLUMNS.length + 1} className="px-3 py-8 text-center text-slate-400">{rows.length === 0 ? "No branch bills yet — press + Add Expense to record the first one." : "No bills match these filters."}</td></tr>
+              <tr><td colSpan={COLUMNS.length + 1} className="px-3 py-8 text-center text-slate-400">{rows?.length === 0 && !bankRows?.length ? "No branch bills yet — press + Add Expense to record the first one." : "No bills match these filters."}</td></tr>
             ) : (
-              filtered.map((e) => {
+              (sections.length ? sections : [{ key: "", label: "", dot: "", rows: filtered }]).map((s) => {
+                const shown = !s.key || isSectionOpen(s.key);
+                const sum = sumOf(s.rows);
+                const all = sumOf(filtered);
+                const n = groupBy === "category" ? new Set(s.rows.filter((e) => e.branch !== COMPANY_BRANCH).map((e) => e.branch)).size : new Set(s.rows.map((e) => e.category)).size;
+                const company = groupBy === "category" && s.rows.some((e) => e.branch === COMPANY_BRANCH);
+                const amountAt = COLUMNS.findIndex((c) => c.key === "amount");
+                return (
+                <Fragment key={s.key || "list"}>
+                {s.key && (
+                  <tr onClick={() => setSectionOpen((prev) => ({ ...prev, [`${groupBy}|${s.key}`]: !shown }))} className="cursor-pointer border-b border-white/10 bg-white/5 hover:bg-white/10">
+                    <td colSpan={amountAt} className="px-2 py-2.5">
+                      <button type="button" aria-expanded={shown} className="inline-flex items-center gap-2 text-sm font-semibold text-white">
+                        {shown ? <ChevronDown className="h-4 w-4 text-blue-300" /> : <ChevronRight className="h-4 w-4 text-slate-400" />}
+                        {s.dot && <span className={`h-2.5 w-2.5 rounded-full ${s.dot}`} />}
+                        {s.label}
+                        <span className="text-xs font-normal text-slate-400">{groupBy === "category" ? [n ? `${n} branch${n === 1 ? "" : "es"}` : "", company ? "Company" : ""].filter(Boolean).join(" + ") : `${n} categor${n === 1 ? "y" : "ies"}`}</span>
+                      </button>
+                    </td>
+                    <td className="whitespace-nowrap px-2 py-2.5 text-right font-mono text-sm font-bold text-emerald-300">{fmtMoney(sum)}</td>
+                    <td colSpan={COLUMNS.length - amountAt} className="px-2 py-2.5 text-slate-400">{all > 0 && sum > 0 ? `${sum / all < 0.001 ? "Under 0.1" : ((sum / all) * 100).toFixed(1)}% of the total` : ""}</td>
+                  </tr>
+                )}
+                {shown && s.rows.map((e) => {
                 const urls = e.receipts.map((r) => r.url);
                 const lines = e.lineItems;
-                const open = lines.length > 0 && openIds.has(e.id);
+                const entries = e.bank && inTotal(e) ? e.bank.entries : [];
+                const open = (lines.length > 0 || entries.length > 0) && openIds.has(e.id);
                 return (
                   <Fragment key={e.id}>
                   <tr className={`border-b border-white/5 transition hover:bg-white/5 ${open ? "bg-white/5" : ""}`}>
-                    <td className="whitespace-nowrap px-2 py-2 text-slate-300">{monthLabel(e.expenseDate.slice(0, 7))}</td>
+                    <td className="whitespace-nowrap px-2 py-2 text-slate-300">
+                      {monthLabel(e.expenseDate.slice(0, 7))}
+                      {!inTotal(e) && <div className="text-[11px] text-slate-500">{fmtDay(e.expenseDate)}</div>}
+                    </td>
                     <td className="whitespace-nowrap px-2 py-2 font-medium text-white">
-                      {lines.length ? (
+                      {lines.length || entries.length ? (
                         <button
                           type="button"
                           onClick={() => toggleOpen(e.id)}
                           aria-expanded={open}
-                          title={open ? "Hide transactions" : "Show every transaction"}
+                          title={entries.length ? (open ? "Hide the entries" : "Show every entry from Other Expenses") : open ? "Hide transactions" : "Show every transaction"}
                           className="group inline-flex items-center gap-1 rounded text-left hover:text-blue-300"
                         >
                           {open ? <ChevronDown className="h-3.5 w-3.5 text-blue-300" /> : <ChevronRight className="h-3.5 w-3.5 text-slate-500 group-hover:text-blue-300" />}
                           <span>{e.branch}</span>
-                          <span className="ml-1 rounded bg-blue-500/15 px-1.5 py-px text-[10px] font-semibold text-blue-300">{lines.length} {lines.some((l) => l.sourceId) ? "record" : "txn"}{lines.length === 1 ? "" : "s"}</span>
+                          <span className="ml-1 rounded bg-blue-500/15 px-1.5 py-px text-[10px] font-semibold text-blue-300">{entries.length ? <>{entries.length} entr{entries.length === 1 ? "y" : "ies"}</> : <>{lines.length} {lines.some((l) => l.sourceId) ? "record" : "txn"}{lines.length === 1 ? "" : "s"}</>}</span>
                         </button>
                       ) : e.branch}
                     </td>
@@ -787,11 +1162,15 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
                     <td className="whitespace-nowrap px-2 py-2 text-slate-300">{e.vendor || "—"}</td>
                     <td className="whitespace-nowrap px-2 py-2 font-mono text-xs text-slate-300">{e.accountNumber || <span className="font-sans text-slate-600">—</span>}</td>
                     <td className="whitespace-nowrap px-2 py-2 tabular-nums text-slate-400">{e.periodStart || e.periodEnd ? `${fmtDay(e.periodStart) || "…"} – ${fmtDay(e.periodEnd) || "…"}` : "—"}</td>
-                    <td className="px-2 py-2 text-right font-mono text-emerald-300">
+                    <td className={`px-2 py-2 text-right font-mono ${inTotal(e) ? "text-emerald-300" : "text-slate-500"}`}>
                       {fmtMoney(e.amount)}
-                      {fullBill(e) !== e && <div className="font-sans text-[10px] text-slate-500" title="Only the transactions on the picked dates">of {fmtMoney(fullBill(e).amount)} month</div>}
+                      {!inTotal(e) && <div className="font-sans text-[10px] font-semibold text-slate-400">Not added again</div>}
+                      {(wholeBills.get(e.id) ?? e).lineItems.length !== e.lineItems.length && <div className="font-sans text-[10px] text-slate-500" title="Only the transactions on the picked dates">of {fmtMoney((wholeBills.get(e.id) ?? e).amount)} month</div>}
+                      {placed(e).takenOut && <div className="font-sans text-[10px] text-slate-500" title="Taken out with Remove in the duplicate check at the top of the page">{fmtMoney(placed(e).takenOut!.amount)} duplicate removed</div>}
+                      {placed(e).movedIn && <div className="font-sans text-[10px] text-blue-300" title={`Fuel bought on Flash Tech trips here, by technicians from ${placed(e).movedIn!.branches.join(", ")}`}>{fmtMoney(placed(e).movedIn!.amount)} from {oneOrCount(placed(e).movedIn!.branches)}</div>}
+                      {placed(e).movedOut && <div className="font-sans text-[10px] text-slate-500" title={`Fuel bought on Flash Tech trips, shown under ${placed(e).movedOut!.branches.join(", ")}`}>{fmtMoney(placed(e).movedOut!.amount)} moved to {oneOrCount(placed(e).movedOut!.branches)}</div>}
                     </td>
-                    <td className="max-w-[260px] truncate px-2 py-2 text-slate-400" title={e.notes}>{e.notes || "—"}</td>
+                    <td className={`px-2 py-2 text-slate-400 ${inTotal(e) ? "max-w-[260px] truncate" : ""}`} title={e.notes}>{inTotal(e) ? e.notes || "—" : <div className="w-[320px] whitespace-normal">{e.notes}</div>}</td>
                     <td className="px-2 py-2">
                       {urls.length === 0 ? <span className="text-slate-600">—</span> : (
                         <div className="flex items-center gap-1">
@@ -816,32 +1195,47 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
                       <div className="text-[11px] text-slate-500">{fmtDay(e.createdAt.slice(0, 10))}</div>
                     </td>
                     <td className="px-2 py-2">
+                      {e.bank ? (inTotal(e) ? (
+                        <button type="button" onClick={() => toggleOpen(e.id)} className="rounded bg-slate-700 px-2 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-600">{open ? "Hide" : "View"}</button>
+                      ) : decideButtons(e.bank.entries[0])) : placed(e).shownOnly ? (
+                        <span className="text-[11px] text-slate-500" title="Its swipes are saved in the technicians' own branch bills; edit them there">From trips</span>
+                      ) : (
                       <div className="flex items-center gap-1">
                         <button type="button" onClick={() => setForm({ editing: fullBill(e) })} title="Edit" className="rounded bg-slate-700 px-2 py-1 text-white hover:bg-slate-600"><Pencil className="h-3 w-3" /></button>
                         <button type="button" onClick={() => handleDelete(fullBill(e))} disabled={deletingId === e.id} title="Delete" className="rounded bg-slate-700 px-2 py-1 text-white hover:bg-red-700 disabled:opacity-50">
                           {deletingId === e.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
                         </button>
                       </div>
+                      )}
                     </td>
                   </tr>
                   {open && (
                     <tr className="border-b border-white/10 bg-slate-950/60">
-                      <td colSpan={COLUMNS.length + 1} className="px-3 pb-4 pt-2">{renderTransactions(e)}</td>
+                      <td colSpan={COLUMNS.length + 1} className="px-3 pb-4 pt-2">{entries.length ? renderEntries(e, entries) : renderTransactions(e)}</td>
                     </tr>
                   )}
                   </Fragment>
                 );
+                })}
+                </Fragment>
+                );
               })
             )}
           </tbody>
-          {rows && filtered.length > 0 && (() => {
-            const total = Math.round(filtered.reduce((s, e) => s + e.amount, 0) * 100) / 100;
+          {loaded && filtered.length > 0 && (() => {
+            const counted = filtered.filter(inTotal);
+            const left = filtered.filter((e) => !inTotal(e));
+            const total = sumOf(left.length ? left : counted);
+            const bills = counted.filter((e) => !e.bank).length;
+            const others = new Set(counted.flatMap((e) => (e.bank?.entries ?? []).filter((x) => !x.part).map((x) => x.id))).size;
             const txns = filtered.reduce((s, e) => s + e.lineItems.length, 0);
             return (
               <tfoot>
                 <tr className="border-t-2 border-white/20 bg-white/5">
                   <td colSpan={COLUMNS.findIndex((c) => c.key === "amount")} className="whitespace-nowrap px-2 py-2.5 text-right text-xs font-semibold uppercase text-slate-300">
-                    Total · {filtered.length} bill{filtered.length === 1 ? "" : "s"}
+                    {left.length > 0
+                      ? `Already counted · ${left.length} other expense${left.length === 1 ? "" : "s"}`
+                      : `Total · ${bills} bill${bills === 1 ? "" : "s"}${others > 0 ? ` + ${others} other expense${others === 1 ? "" : "s"}` : ""}`}
                     {txns > 0 && <span className="normal-case text-slate-400"> · {txns} txn{txns === 1 ? "" : "s"}</span>}
                   </td>
                   <td className="whitespace-nowrap px-2 py-2.5 text-right font-mono text-sm font-bold text-emerald-400">{fmtMoney(total)}</td>
@@ -863,7 +1257,7 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
           mileage={mileageResult}
           syncing={autoSyncing}
           syncError={syncError}
-          onSyncNow={runSync}
+          onSyncNow={() => runSync()}
           onClose={closeWhatsNew}
           onEditRecord={onEditRecord ? (id, tab) => { closeWhatsNew(); onEditRecord(id, tab); } : undefined}
         />
@@ -872,7 +1266,7 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
         <CarIqImportModal
           companyId={companyId}
           existing={rows ?? []}
-          branchSuggestions={Array.from(new Set([...KNOWN_BRANCHES, ...branchOptions])).sort((a, b) => a.localeCompare(b))}
+          branchSuggestions={branchSuggestions}
           onClose={() => setImporting(false)}
           onSaved={() => { setImporting(false); load(); }}
         />
@@ -883,7 +1277,7 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
           companyId={companyId}
           existing={rows ?? []}
           defaultMonth={viewMonth ?? monthKey(new Date())}
-          branchSuggestions={Array.from(new Set([...KNOWN_BRANCHES, ...branchOptions])).sort((a, b) => a.localeCompare(b))}
+          branchSuggestions={branchSuggestions}
           defaultBranch={branch}
           onClose={() => setForm(null)}
           onSaved={() => { setForm(null); load(); }}
@@ -893,8 +1287,8 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
         <BranchExpenseForm
           editing={form.editing}
           companyId={companyId}
-          branchSuggestions={Array.from(new Set([...KNOWN_BRANCHES, ...branchOptions])).sort((a, b) => a.localeCompare(b))}
-          defaultCategory={category === "all" || category === "expenses" ? "lease" : category === "payroll" ? "tech_payroll" : category}
+          branchSuggestions={branchSuggestions}
+          defaultCategory={category === "all" || category === "expenses" || category === MERGED_OTHER_EXPENSES ? "lease" : category === "payroll" ? "tech_payroll" : category}
           defaultBranch={branch}
           onClose={() => setForm(null)}
           onSaved={() => { setForm(null); load(); }}
@@ -905,6 +1299,8 @@ Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have 
 }
 
 const WHATS_NEW_SEEN_KEY = "ahs.overallExpenses.whatsNewSeenAt";
+/** "2" once changed requests are followed without asking (this browser). "1" was before unapproved ones were left out: that list is shown once more. */
+const FOLLOW_REQUESTS_KEY = "ahs.overallExpenses.followRequests";
 
 /** Lines that can hold several bills a month, each with its own provider / vendor (one shared list, from past bills). */
 const PROVIDER_CATS = new Set<BranchExpenseCategory>(["internet", "utility", "equipment_supplies", "field_equipment", "operation"]);
@@ -1160,7 +1556,7 @@ function BranchSheetForm({
   const knownBranch = branchSuggestions.find((b) => b.trim().toLowerCase() === branch.trim().toLowerCase()) ?? null;
   /** Bills already saved for this branch + month, per line. */
   const alreadyFor = (c: BranchExpenseCategory) =>
-    branch.trim() ? existing.filter((b) => b.category === c && b.expenseDate.slice(0, 7) === month && b.branch.trim().toLowerCase() === branch.trim().toLowerCase()) : [];
+    branch.trim() ? existing.filter((b) => b.category === c && b.expenseDate.slice(0, 7) === month && sameBranch(b.branch, branch)) : [];
   /** A line that's already saved shows the saved bill, locked — unless "+ Add another" was pressed. */
   const isLocked = (c: BranchExpenseCategory) => alreadyFor(c).length > 0 && !addAnother.has(c);
   const savedSum = (c: BranchExpenseCategory) => alreadyFor(c).reduce((s, b) => s + b.amount, 0);
@@ -1174,7 +1570,7 @@ function BranchSheetForm({
         return { users, records: expenses.map((e): AutoFillRecord => {
           const p = byId.get(e.profileId);
           return {
-            id: e.id, category: e.category, reimbursementType: e.reimbursementType, status: e.status, expenseDate: e.expenseDate,
+            id: e.id, category: e.category, reimbursementType: e.reimbursementType, status: e.status, selfFiled: isSelfFiledExpense(e), expenseDate: e.expenseDate,
             amount: e.amount, branch: p?.assigned_branch || "", destination: e.toLocation, person: p?.display_name || p?.email || "Unknown", description: e.description || "",
             fromLocation: e.fromLocation, toLocation: e.toLocation, pickupDate: e.pickupDate, returnDate: e.returnDate,
           };
@@ -1229,7 +1625,7 @@ function BranchSheetForm({
         const r = result[c];
         const label = BRANCH_EXPENSE_LABEL[c];
         if (alreadyFor(c).length) { said.push(`${label}: saved already${r.records.length ? ` (${r.records.length} new record${r.records.length === 1 ? "" : "s"} not added — use + Add another)` : ""}`); continue; }
-        if (!r.records.length) { said.push(`${label}: nothing${r.alreadyUsed ? ` new (${r.alreadyUsed} already in a saved bill)` : ""}`); continue; }
+        if (!r.records.length) { said.push(`${label}: nothing${r.alreadyUsed ? ` new (${r.alreadyUsed} already in a saved bill)` : ""}${r.waiting ? ` (${r.waiting} waiting for approval)` : ""}`); continue; }
         filled[c] = r;
         said.push(`${label}: ${fmtMoney(r.total)} from ${r.records.length} record${r.records.length === 1 ? "" : "s"}`);
       }
@@ -1250,13 +1646,13 @@ function BranchSheetForm({
       if (payCats.length) {
         try {
           const b = monthBounds(month);
-          const fill = buildPayrollFill(await getPayrollPays(b.from, b.to, users), branch, month, usedRecordIds(existing));
+          const fill = buildPayrollFill(await getPayrollPays(b.from, b.to, users, existing), branch, month, usedRecordIds(existing));
           const src: Record<string, BranchExpenseLine[]> = {};
           const filledCats = new Set<BranchExpenseCategory>();
           for (const c of payCats) {
             const periods = fill[c];
             const label = BRANCH_EXPENSE_LABEL[c];
-            if (!periods.length) { said.push(`${label}: no payroll run`); continue; }
+            if (!periods.length) { said.push(`${label}: not generated or reviewed yet`); continue; }
             filledCats.add(c);
             for (const p of periods) src[`${c}|${p.start}|${p.end}`] = p.pays.map(payrollBillLine);
             const [first, ...rest] = periods;
@@ -1541,7 +1937,7 @@ function BranchSheetForm({
                                 {showTime && <td className="whitespace-nowrap px-2 py-1 tabular-nums text-slate-400">{l.time || "—"}</td>}
                                 <td className="whitespace-nowrap px-2 py-1 font-medium text-slate-200">{l.driver}</td>
                                 {showVehicle && <td className="max-w-[160px] truncate px-2 py-1 text-slate-400" title={l.vehicle}>{l.vehicle || "—"}</td>}
-                                <td className={`whitespace-nowrap px-2 py-1 ${/pending/.test(l.service) ? "text-amber-300" : "text-slate-400"}`}>{l.service || "—"}</td>
+                                <td className="whitespace-nowrap px-2 py-1 text-slate-400">{l.service || "—"}</td>
                                 <td className="max-w-[220px] truncate px-2 py-1 text-slate-300" title={l.merchant}>{l.merchant || "—"}</td>
                                 <td className="max-w-[240px] truncate px-2 py-1 text-slate-400" title={l.address}>{l.address || "—"}</td>
                                 <td className="whitespace-nowrap px-2 py-1 text-right font-mono text-emerald-300">{fmtMoney(Number(l.amount) || 0)}</td>
@@ -1641,7 +2037,7 @@ function BranchSheetForm({
                 className="inline-flex items-center gap-0.5 hover:text-emerald-200 hover:underline"
               >
                 {autoOpen.has(c) ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                Auto-filled: {auto.records.length} Expense Record{auto.records.length === 1 ? "" : "s"} ({fmtMoney(auto.total)}){auto.pending ? ` · ${auto.pending} still pending` : ""}
+                Auto-filled: {auto.records.length} Expense Record{auto.records.length === 1 ? "" : "s"} ({fmtMoney(auto.total)}){auto.waiting ? ` · ${auto.waiting} more waiting for approval, not included` : ""}
               </button>
               {autoEdited && <span className="text-amber-300"> · amount changed by hand</span>}
               <button
@@ -1681,7 +2077,7 @@ function BranchSheetForm({
                   <td className="whitespace-nowrap px-2 py-1 tabular-nums text-slate-300">{fmtDay(r.expenseDate)}{r.pickupDate || r.returnDate ? <div className="text-[10px] text-slate-500">{fmtDay(r.pickupDate) || "…"} – {fmtDay(r.returnDate) || "…"}</div> : null}</td>
                   <td className="whitespace-nowrap px-2 py-1 font-medium text-slate-200">{r.person}</td>
                   <td className="whitespace-nowrap px-2 py-1 text-slate-400">{r.reimbursementType || r.category}</td>
-                  <td className={`whitespace-nowrap px-2 py-1 ${r.status === "Pending" ? "text-amber-300" : r.status === "Reimbursed" ? "text-emerald-300" : "text-sky-300"}`}>{r.status}</td>
+                  <td className={`whitespace-nowrap px-2 py-1 ${r.status === "Reimbursed" ? "text-emerald-300" : "text-sky-300"}`}>{r.status === "Pending" ? "Booked" : r.status}</td>
                   <td className="max-w-[260px] truncate px-2 py-1 text-slate-400" title={r.description}>{r.description || "—"}</td>
                   <td className="whitespace-nowrap px-2 py-1 text-slate-300">{r.destination?.trim() ? <>{r.branch || "—"} → <span className="text-sky-300">{r.destination.trim()}</span></> : r.branch || "—"}</td>
                   <td className="whitespace-nowrap px-2 py-1 text-right font-mono text-emerald-300">{fmtMoney(r.amount)}</td>

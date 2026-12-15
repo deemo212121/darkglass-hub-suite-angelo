@@ -79,6 +79,20 @@ export interface ExpenseRow {
   createdAt: string;
 }
 
+/**
+ * An expense the employee sent themselves (Employee Self-Service → My
+ * Requests → Expense Request) rather than one Accounting filed on their behalf or
+ * one auto-created from a Flash Tech trip. Only these are approved or rejected.
+ */
+export function isSelfFiledExpense(e: Pick<ExpenseRow, "flashTechTripId" | "expenseSubtype" | "createdBy" | "profileId">): boolean {
+  return !e.flashTechTripId && !e.expenseSubtype && e.createdBy != null && e.createdBy === e.profileId;
+}
+
+/** The Expenses tab a record is on: trips, hotels, car rentals and allowances are under Flash Tech, the rest under Employee Requests. */
+export function recordTabOf(e: Pick<ExpenseRow, "flashTechTripId" | "category" | "reimbursementType">): "flashTech" | "employeeRequests" {
+  return e.flashTechTripId || e.category === "Hotel" || e.category === "Car Rental" || e.reimbursementType === "Flash Tech Allowance" ? "flashTech" : "employeeRequests";
+}
+
 function mapRow(row: any): ExpenseRow {
   return {
     id: row.id,
@@ -207,6 +221,20 @@ export async function getCompanyExpenses(): Promise<ExpenseRow[]> {
     console.error("getCompanyExpenses error:", error instanceof Error ? error.message : error);
     return [];
   }
+}
+
+/**
+ * Which of these expenses still exist. Throws when it can't be read — so a failed load is never taken for "deleted"
+ * (getCompanyExpenses gives an empty list on an error).
+ */
+export async function getExistingExpenseIds(ids: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await supabase.from("expenses").select("id").in("id", ids.slice(i, i + 200));
+    if (error) throw new Error(error.message);
+    for (const r of data ?? []) found.add(r.id);
+  }
+  return found;
 }
 
 /** One employee's expenses (Employee Self-Service → My Requests), newest first. */

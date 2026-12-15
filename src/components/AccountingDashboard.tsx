@@ -108,7 +108,7 @@ import { BranchManagerCommissionTab } from "@/components/BranchManagerCommission
 import { creditDatesByProfile, getPaidDayCredits, type PaidDayCredit } from "@/lib/supabase/payrollPaidDayCredits";
 import { getPayrollPeriodLocks, isLockedFor, isScopedReopen, lockStateOf, locksForGroup, formatCentral, payrollLockAreaLabel, payrollLockGroupLabel, payrollLockGroupOf, timeLeft, type PayrollLockGroup, type PayrollPeriodLock } from "@/lib/supabase/payrollPeriodLocks";
 import { ReviewedPeriodsTab } from "@/components/ReviewedPeriodsTab";
-import { PayrollHistoryTab } from "@/components/PayrollHistoryTab";
+import { PayrollHistoryTab, type PayrollHistoryFocus } from "@/components/PayrollHistoryTab";
 import { PayrollTrendTab } from "@/components/PayrollTrendTab";
 import { upsertPayrollReviewBreakdown, type PayrollReviewAmounts } from "@/lib/supabase/payrollReviewBreakdowns";
 import { getCompanyEmployeeRequests, updateEmployeeRequestStatus, linkPayrollDisputeCustomPayItem, modifyPayrollDispute, restorePayrollDisputeOriginal, type EmployeeRequestRow } from "@/lib/supabase/employeeRequests";
@@ -270,6 +270,7 @@ interface PayrollRun {
 }
 
 interface PayrollLineItem {
+  id?: string;
   payroll_run_id: string;
   profile_id: string;
   hours_worked: number;
@@ -1013,14 +1014,21 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   // Disputes' own notification (MobileTechApp.tsx's notifyRequestReviewers)
   // uses the same convention, and so does the Late ticket completion alert
   // (LateTicketCompletionModal.tsx) → Payroll.
-  const routeSearch = (useSearch({ strict: false }) as { tab?: string }) ?? {};
+  const routeSearch = (useSearch({ strict: false }) as { tab?: string; period?: string; pay?: string }) ?? {};
+  /** Overall Expenses → duplicates → Open on a payslip: ?tab=payrollHistory&period=2026-11-08_2026-11-21&pay=<line id>. */
+  const [payslipFocus, setPayslipFocus] = useState<PayrollHistoryFocus | null>(null);
   useEffect(() => {
     if (routeSearch.tab === "payrollDisputes") setActiveTab("payrollDisputes");
     else if (routeSearch.tab === "ticketTimeDisputes") setActiveTab("ticketTimeDisputes");
     else if (routeSearch.tab === "payroll") setActiveTab("payroll");
     // Flash Pay's Car / Rate link here (FlashTechPayTab.tsx) — that's where they're set.
     else if (routeSearch.tab === "carIq") setActiveTab("carIq");
-  }, [routeSearch.tab]);
+    else if (routeSearch.tab === "payrollHistory") {
+      setActiveTab("payrollHistory");
+      const [start, end] = String(routeSearch.period ?? "").split("_");
+      if (start && end) setPayslipFocus({ start, end, pay: routeSearch.pay ? String(routeSearch.pay) : null });
+    }
+  }, [routeSearch.tab, routeSearch.period, routeSearch.pay]);
 
   // Payroll Disputes tab — employee_requests rows with request_type
   // "payroll_dispute" (migrations 0182/0183), submitted from the mobile
@@ -1941,7 +1949,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
           for (let from = 0; ; from += PAGE_SIZE) {
             const { data, error } = await supabase
               .from("payroll_line_items")
-              .select("payroll_run_id,profile_id,hours_worked,overtime_hours,hourly_rate,regular_pay,overtime_pay,gross_pay,net_pay,currency,extra_pay,notes,paid,paid_at,compensation_type,annual_salary,breakdown")
+              .select("id,payroll_run_id,profile_id,hours_worked,overtime_hours,hourly_rate,regular_pay,overtime_pay,gross_pay,net_pay,currency,extra_pay,notes,paid,paid_at,compensation_type,annual_salary,breakdown")
               .range(from, from + PAGE_SIZE - 1);
             if (error) return { data: null, error };
             all.push(...(data ?? []));
@@ -6834,6 +6842,8 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
             currentPeriodStart={genStart}
             myProfileId={myProfileId}
             myName={displayName || email || null}
+            focus={payslipFocus}
+            onFocusDone={() => setPayslipFocus(null)}
           />
         )}
         {activeTab === "payrollTrend" && (

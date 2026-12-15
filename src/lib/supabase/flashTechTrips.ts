@@ -9,6 +9,7 @@ import { supabase } from "./client";
 import { createExpense, type ExpenseRow } from "./expenses";
 import { normalizeLocationName } from "@/lib/locations";
 import { asAfterTripKind, type AfterTripKind } from "@/lib/flashTechAfterTrip";
+import type { TechTrip } from "@/lib/carIqBranch";
 import { uploadFlashTechTripReceiptFile, deleteAttachmentByUrl } from "@/lib/firebase/storage";
 
 /** Tier Level values — kept identical to Master List's own Current
@@ -270,6 +271,30 @@ export async function getActiveFlashTechDestinationsByProfile(): Promise<Map<str
     byProfile.set(r.technician_profile_id, list);
   }
   return byProfile;
+}
+
+/** Who went where and when, for every Flash Tech trip: enough to place a fuel swipe (techAreaOf). Throws when it can't load. */
+export async function getFlashTechTripPlaces(): Promise<TechTrip[]> {
+  const out: TechTrip[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("flash_tech_trips")
+      .select("id, technician_profile_id, technician_name, destination_location, start_date, end_date, status_override")
+      .order("start_date", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(error.message);
+    for (const r of (data ?? []) as any[])
+      out.push({
+        technicianProfileId: r.technician_profile_id ?? null,
+        technicianName: r.technician_name ?? "",
+        destinationLocation: r.destination_location ?? "",
+        startDate: r.start_date,
+        endDate: r.end_date,
+        status: r.status_override || computeFlashTechTripStatus(r.start_date, r.end_date),
+      });
+    if (!data || data.length < PAGE_SIZE) return out;
+  }
 }
 
 /** Every Flash Tech trip for the caller's company, with its linked expenses (if any) attached. */

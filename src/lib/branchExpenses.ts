@@ -38,7 +38,8 @@ export type BranchExpenseCategory =
   | "us_office_payroll"
   | "ph_office_payroll"
   | "phone"
-  | "other";
+  | "other"
+  | "other_expenses";
 
 /** Offered in Add Expense and shown as report columns — the sheet's order. */
 export const BRANCH_EXPENSE_CATEGORIES: BranchExpenseCategory[] = [
@@ -64,7 +65,13 @@ export const BRANCH_EXPENSE_CATEGORIES: BranchExpenseCategory[] = [
 /** First-version categories — kept readable, not offered. */
 export const LEGACY_BRANCH_EXPENSE_CATEGORIES: BranchExpenseCategory[] = ["phone", "other"];
 
-export const ALL_BRANCH_EXPENSE_CATEGORIES: BranchExpenseCategory[] = [...BRANCH_EXPENSE_CATEGORIES, ...LEGACY_BRANCH_EXPENSE_CATEGORIES];
+/**
+ * Flash Tech → Other Expenses (bank accounts), merged into Overall Expenses for viewing
+ * (lib/overallOtherExpenses.ts). Never saved as a bill's category.
+ */
+export const MERGED_OTHER_EXPENSES: BranchExpenseCategory = "other_expenses";
+
+export const ALL_BRANCH_EXPENSE_CATEGORIES: BranchExpenseCategory[] = [...BRANCH_EXPENSE_CATEGORIES, ...LEGACY_BRANCH_EXPENSE_CATEGORIES, MERGED_OTHER_EXPENSES];
 
 export const PAYROLL_CATEGORIES = new Set<BranchExpenseCategory>(["tech_payroll", "us_office_payroll", "ph_office_payroll"]);
 
@@ -88,6 +95,7 @@ export const BRANCH_EXPENSE_LABEL: Record<BranchExpenseCategory, string> = {
   ph_office_payroll: "PH Office Payroll",
   phone: "Phone",
   other: "Other",
+  other_expenses: "Other Expenses",
 };
 
 /**
@@ -164,8 +172,9 @@ export interface BranchExpense {
   updatedAt: string;
 }
 
-/** "Lease", or an old Other expense's own label ("Other — Pest control"). */
+/** "Lease", an old Other expense's own label ("Other — Pest control"), or a merged bank line's own name ("Bank Charge"). */
 export function branchExpenseCategoryText(e: Pick<BranchExpense, "category" | "otherLabel">): string {
+  if (e.category === "other_expenses" && e.otherLabel.trim()) return e.otherLabel.trim();
   return e.category === "other" && e.otherLabel.trim() ? `Other — ${e.otherLabel.trim()}` : BRANCH_EXPENSE_LABEL[e.category] ?? e.category;
 }
 

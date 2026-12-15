@@ -17,7 +17,11 @@ export interface PayrollHistoryRun {
   generated_at: string | null;
 }
 
+/** Overall Expenses → duplicates → Open: the pay period to show, and one payslip in it (a payroll line's id, or "review:<id>"). */
+export interface PayrollHistoryFocus { start: string; end: string; pay: string | null }
+
 export interface PayrollHistoryLineItem {
+  id?: string;
   payroll_run_id: string;
   profile_id: string;
   hours_worked: number;
@@ -246,6 +250,8 @@ export function PayrollHistoryTab({
   currentPeriodStart,
   myProfileId,
   myName,
+  focus,
+  onFocusDone,
 }: {
   runs: PayrollHistoryRun[];
   lineItems: PayrollHistoryLineItem[];
@@ -256,6 +262,8 @@ export function PayrollHistoryTab({
   /** Who's writing notes to employees (author + notification sender). */
   myProfileId: string | null;
   myName: string | null;
+  focus?: PayrollHistoryFocus | null;
+  onFocusDone?: () => void;
 }) {
   const [reviewDates, setReviewDates] = useState<Map<string, { lastReviewedAt: string; count: number }>>(new Map());
   const [breakdownPeriods, setBreakdownPeriods] = useState<string[]>([]);
@@ -320,6 +328,8 @@ export function PayrollHistoryTab({
   const [taxLines, setTaxLines] = useState<Map<string, Pick<TechTaxLine, "label" | "mode" | "amount">[]>>(new Map());
   const [notesError, setNotesError] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  /** The period whose marks and breakdowns are in. */
+  const [detailFor, setDetailFor] = useState("");
   useEffect(() => {
     setMarks(new Map());
     setBreakdowns(new Map());
@@ -351,7 +361,7 @@ export function PayrollHistoryTab({
         setTaxLines(t);
         setBreakdowns(new Map(b.map((r) => [r.profileId, r])));
       })
-      .finally(() => { if (!cancelled) setDetailLoading(false); });
+      .finally(() => { if (!cancelled) { setDetailLoading(false); setDetailFor(`${periodStart}|${periodEnd}`); } });
     return () => { cancelled = true; };
   }, [periodStart, periodEnd]);
 
@@ -374,6 +384,36 @@ export function PayrollHistoryTab({
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   useEffect(() => { setExpanded(new Set()); }, [selectedKey]);
+  // Jumped to from Overall Expenses: its pay period first, then the person's row, opened and highlighted. Only shows it.
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const focusedPeriod = useRef(false);
+  useEffect(() => {
+    if (!focus) { focusedPeriod.current = false; return; }
+    const key = `${focus.start}|${focus.end}`;
+    if (selectedKey !== key) {
+      // Another period was picked since: leave it there.
+      if (focusedPeriod.current) onFocusDone?.();
+      else if (allPeriodKeys.includes(key)) { focusedPeriod.current = true; setSelectedKey(key); }
+      return;
+    }
+    focusedPeriod.current = true;
+    const wanted = focus.pay;
+    if (!wanted) { onFocusDone?.(); return; }
+    const id = wanted.startsWith("review:")
+      ? [...breakdowns.values()].find((b) => b.id === wanted.slice(7))?.profileId
+      : lineItems.find((li) => li.id === wanted)?.profile_id;
+    if (!id || !rows.some((r) => r.id === id)) {
+      if (detailFor !== key) return;
+      onFocusDone?.();
+      toast.info("That payslip is in an older run of this pay period, so it isn't in this list.");
+      return;
+    }
+    onFocusDone?.();
+    setHighlightId(id);
+    setExpanded(new Set([id]));
+    window.setTimeout(() => document.getElementById(`payroll-history-${id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 200);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focus, allPeriodKeys, selectedKey, breakdowns, lineItems, rows, detailFor]);
   const groupCounts = useMemo(() => {
     const out: Record<HistoryGroup, number> = { all: 0, tech: 0, us: 0, ph: 0 };
     for (const r of rows) for (const g of HISTORY_GROUPS) if (inGroup(r, g.id)) out[g.id]++;
@@ -617,7 +657,7 @@ export function PayrollHistoryTab({
               const cell = (n: number, tone: string) => (n >= 0.005 ? <span className={tone}>{money(n)}</span> : <span className="text-slate-600">—</span>);
               return (
                 <Fragment key={id}>
-                  <tr className="border-b border-white/5 hover:bg-white/5 cursor-pointer" onClick={() => toggle(id)}>
+                  <tr id={`payroll-history-${id}`} className={`border-b border-white/5 cursor-pointer ${highlightId === id ? "bg-amber-500/20 outline outline-2 -outline-offset-2 outline-amber-400" : "hover:bg-white/5"}`} onClick={() => toggle(id)}>
                     <td className="pl-4 text-slate-400">{open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}</td>
                     <td className="px-3 py-2.5">
                       <div className="text-blue-300 hover:underline">{r.name}</div>

@@ -1,8 +1,8 @@
 /**
- * Overall Expenses → the three payroll lines filled from the generated
- * payroll runs (Accounting Dashboard → Generate payroll): each person's
- * Grand Total for a pay period (gross pay + Extra — not net, so
- * reimbursements and deductions aren't counted here), under their branch:
+ * Overall Expenses → the three payroll lines filled from payroll: the generated
+ * runs (Accounting Dashboard → Generate payroll) and, for technicians, their
+ * reviewed report (Tech Activity Report → Done) — finalPay below. Each person's
+ * Grand Total for a pay period (gross pay + Extra, not net), under their branch:
  *
  *   Technicians → Tech Payroll · US office staff → US Office Payroll ·
  *   Philippines staff → PH Office Payroll (Mexico has no line).
@@ -15,6 +15,11 @@
  */
 
 import type { BranchExpenseCategory, BranchExpenseLine } from "./branchExpenses";
+import { branchMatchKey } from "./branchName";
+import { addDaysISO } from "./localDate";
+import { isPayPeriod, payPeriodContaining } from "./payPeriods";
+
+const cents = (n: number) => Math.round(n * 100) / 100;
 
 export type PayrollGroup = "TECH" | "US" | "PH" | "MX";
 export type PayrollCategory = Extract<BranchExpenseCategory, "tech_payroll" | "us_office_payroll" | "ph_office_payroll">;
@@ -32,8 +37,112 @@ export interface PayrollPay {
   name: string;
   branch: string;
   group: PayrollGroup;
-  /** Grand Total: gross pay + Extra (USD). */
+  /** Grand Total: gross pay + Extra (USD), less `mileage`. */
   amount: number;
+  /** Mileage reimbursement in a technician's pay that the Mileage lines already have, so it's taken out here. */
+  mileage?: number;
+}
+
+/** A payslip saved by Generate Payroll. */
+export interface PayrollRunLine { id: string; profileId: string; periodStart: string; periodEnd: string; gross: number; extra: number }
+/** A technician's pay as Finance reviewed it (Done, or added on Reviewed Periods). */
+export interface ReviewedPay {
+  id: string;
+  profileId: string;
+  periodStart: string;
+  periodEnd: string;
+  total: number;
+  /** The mileage and other reimbursements inside `total`. */
+  reimbursement: number;
+}
+
+/**
+ * Splits off the runs generated with custom dates (Oct 26 – 30) whose days are already paid in the real pay periods
+ * (Oct 25 – Nov 7), so nobody's week counts twice. Person by person: a custom run only goes when that person has pay in
+ * every real period it touches (the saved run, or a technician's reviewed report) and that pay is at least as much.
+ * Otherwise it's their only pay for those days, so it stays.
+ */
+export function splitCustomRuns(
+  lines: PayrollRunLine[],
+  reviews: ReviewedPay[],
+  isTech: (profileId: string) => boolean,
+): { lines: PayrollRunLine[]; repeated: PayrollRunLine[] } {
+  const real = new Map<string, number>();
+  const keyOf = (id: string, start: string) => `${id}|${start}`;
+  for (const l of lines) if (isPayPeriod(l.periodStart, l.periodEnd)) real.set(keyOf(l.profileId, l.periodStart), (real.get(keyOf(l.profileId, l.periodStart)) ?? 0) + l.gross + l.extra);
+  // For someone in the office the report is only their technician work, so it doesn't stand for their whole pay.
+  for (const r of reviews) if (r.total > 0 && isTech(r.profileId) && isPayPeriod(r.periodStart, r.periodEnd)) real.set(keyOf(r.profileId, r.periodStart), Math.max(real.get(keyOf(r.profileId, r.periodStart)) ?? 0, r.total));
+  const isRepeat = (l: PayrollRunLine) => {
+    if (isPayPeriod(l.periodStart, l.periodEnd) || l.periodEnd < l.periodStart) return false;
+    let total = 0;
+    for (let p = payPeriodContaining(l.periodStart); p.start <= l.periodEnd; p = payPeriodContaining(addDaysISO(p.end, 1))) {
+      const pay = real.get(keyOf(l.profileId, p.start)) ?? 0;
+      if (!(pay > 0)) return false;
+      total += pay;
+    }
+    return cents(total) >= cents(l.gross + l.extra);
+  };
+  return { lines: lines.filter((l) => !isRepeat(l)), repeated: lines.filter(isRepeat) };
+}
+
+/**
+ * Everyone's pay per pay period, the same way Payroll History shows it: a technician's reviewed report is the final
+ * pay. The run can be missing them (it only saves who was ticked) or have an amount from before the report was done.
+ *
+ * `isTech`: their whole pay is the report. Someone in the office who also did technician work has two payslips, and the
+ * report is only one of them, so their run stays as saved.
+ * `mileageIn`: how much of that person's mileage for those days is already in the Mileage lines.
+ * Custom-date runs that repeat a real pay period are left out first (splitCustomRuns).
+ */
+export function finalPay(
+  allLines: PayrollRunLine[],
+  reviews: ReviewedPay[],
+  isTech: (profileId: string) => boolean,
+  mileageIn: (profileId: string, start: string, end: string) => number,
+): { id: string; profileId: string; periodStart: string; periodEnd: string; amount: number; mileage: number }[] {
+  const { lines } = splitCustomRuns(allLines, reviews, isTech);
+  const keyOf = (x: { profileId: string; periodStart: string; periodEnd: string }) => `${x.profileId}|${x.periodStart}|${x.periodEnd}`;
+  const saved = new Map<string, PayrollRunLine[]>();
+  const byPerson = new Map<string, PayrollRunLine[]>();
+  const runs = new Set<string>();
+  for (const l of lines) {
+    saved.set(keyOf(l), [...(saved.get(keyOf(l)) ?? []), l]);
+    byPerson.set(l.profileId, [...(byPerson.get(l.profileId) ?? []), l]);
+    runs.add(`${l.periodStart}|${l.periodEnd}`);
+  }
+  const out: ReturnType<typeof finalPay> = [];
+  const reviewed = new Set<string>();
+  for (const r of reviews) {
+    const own = saved.get(keyOf(r)) ?? [];
+    if (!(r.total > 0) || (own.length && !isTech(r.profileId))) continue;
+    if (!own.length) {
+      // A report saved for odd dates isn't a payslip, and days already paid in another run aren't paid again.
+      if (!isPayPeriod(r.periodStart, r.periodEnd) && !runs.has(`${r.periodStart}|${r.periodEnd}`)) continue;
+      if ((byPerson.get(r.profileId) ?? []).some((l) => l.periodStart <= r.periodEnd && l.periodEnd >= r.periodStart)) continue;
+    }
+    reviewed.add(keyOf(r));
+    const mileage = cents(Math.max(0, Math.min(r.reimbursement, r.total, mileageIn(r.profileId, r.periodStart, r.periodEnd))));
+    out.push({
+      id: own[0]?.id ?? `review:${r.id}`, profileId: r.profileId, periodStart: r.periodStart, periodEnd: r.periodEnd,
+      amount: cents(r.total + own.reduce((s, l) => s + l.extra, 0) - mileage), mileage,
+    });
+  }
+  for (const l of lines)
+    if (!reviewed.has(keyOf(l))) out.push({ id: l.id, profileId: l.profileId, periodStart: l.periodStart, periodEnd: l.periodEnd, amount: cents(l.gross + l.extra), mileage: 0 });
+  return out;
+}
+
+/** The mileage already in Overall Expenses' Mileage lines, by the person's name and the trip's date. */
+export function mileageInBills(bills: { category: string; lineItems: Pick<BranchExpenseLine, "driver" | "date" | "amount">[] }[]): (name: string, start: string, end: string) => number {
+  const byName = new Map<string, { date: string; amount: number }[]>();
+  for (const b of bills) {
+    if (b.category !== "cariq_mileage" && b.category !== "non_cariq_mileage") continue;
+    for (const l of b.lineItems) {
+      const k = l.driver.trim().toLowerCase();
+      if (k) byName.set(k, [...(byName.get(k) ?? []), { date: l.date, amount: Number(l.amount) || 0 }]);
+    }
+  }
+  return (name, start, end) => cents((byName.get(name.trim().toLowerCase()) ?? []).filter((x) => x.date >= start && x.date <= end).reduce((s, x) => s + x.amount, 0));
 }
 
 export interface PayrollPeriodFill {
@@ -43,7 +152,6 @@ export interface PayrollPeriodFill {
   pays: PayrollPay[];
 }
 
-const cents = (n: number) => Math.round(n * 100) / 100;
 export const payrollSourceId = (p: Pick<PayrollPay, "id">) => `payroll:${p.id}`;
 
 /** Each payroll line's pay periods for one branch and month — periods ending in that month, oldest first. */
@@ -78,7 +186,7 @@ export function payrollBillLine(p: PayrollPay): BranchExpenseLine {
     time: "",
     driver: p.name,
     vehicle: "",
-    service: "Gross pay + Extra",
+    service: p.mileage ? `Gross pay + Extra, less $${p.mileage.toFixed(2)} mileage (in the Mileage lines)` : "Gross pay + Extra",
     merchant: `Pay period ${p.periodStart} – ${p.periodEnd}`,
     address: "",
     amount: p.amount,
@@ -159,7 +267,7 @@ export function planPayrollSync(pays: PayrollPay[], existing: SyncBill[]): Payro
     const sameLine = (e: SyncBill) => lc(e.branch) === lc(g.branch) && e.category === g.category;
     // Entered by hand / Auto-fill: same cut-off, or a bill for the whole month with no period on it.
     const ids = new Set(g.pays.map(payrollSourceId));
-    const handled = others.some((e) => sameLine(e) && (
+    const handled = others.some((e) => e.category === g.category && branchMatchKey(e.branch) === branchMatchKey(g.branch) && (
       (e.periodStart === g.start && e.periodEnd === g.end) ||
       (!e.periodStart && !e.periodEnd && e.expenseDate.slice(0, 7) === g.end.slice(0, 7)) ||
       e.lineItems.some((l) => l.sourceId && ids.has(l.sourceId))

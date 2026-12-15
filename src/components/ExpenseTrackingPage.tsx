@@ -9,6 +9,8 @@ import { useAuth } from "@/lib/auth";
 import { getCompanyUsers, getHireDatesByProfileIds, getMyProfileId, type ProfileRow } from "@/lib/supabase/users";
 import { reimbursementTypeLabel,
   getCompanyExpenses,
+  isSelfFiledExpense,
+  recordTabOf,
   updateExpenseStatus,
   undoExpenseStatus,
   deleteExpense,
@@ -20,6 +22,7 @@ import { reimbursementTypeLabel,
   type ExpenseStatus,
 } from "@/lib/supabase/expenses";
 import { localISODate, todayISO } from "@/lib/localDate";
+import { toast } from "sonner";
 import { ExpenseFormModal } from "@/components/ExpenseFormModal";
 import { DateModeBar } from "@/components/DateModeBar";
 import { TicketColumnFilter } from "@/components/TicketColumnFilter";
@@ -44,15 +47,6 @@ export function fmtExpenseReviewedAt(iso: string | null): string {
   if (!iso) return "";
   const d = new Date(iso);
   return isNaN(d.getTime()) ? "" : d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-}
-
-/**
- * An expense the employee sent themselves (Employee Self-Service → My
- * Requests → Expense Request) rather than one Accounting filed on their behalf or
- * one auto-created from a Flash Tech trip.
- */
-function isSelfFiledExpense(e: ExpenseRow): boolean {
-  return !e.flashTechTripId && !e.expenseSubtype && e.createdBy != null && e.createdBy === e.profileId;
 }
 
 /** Summary card colors — the icon chip, the value, the thin top bar and the border. */
@@ -101,6 +95,9 @@ export function ExpenseTrackingPage({
   selfFiledOnly,
   categoryOnly,
   focusRecordId,
+  focusOnlyShow,
+  onFocusTab,
+  focusEntryId,
   onFocusDone,
 }: {
   mod: ModuleDef;
@@ -122,6 +119,12 @@ export function ExpenseTrackingPage({
   categoryOnly?: ExpenseCategory;
   /** Overall Expenses → Needs fixing → Edit: this record is shown (filters cleared), scrolled to, highlighted and opened for editing. */
   focusRecordId?: string | null;
+  /** Overall Expenses → duplicates → Open: only show the record, without its edit form. */
+  focusOnlyShow?: boolean;
+  /** The record is on the other Expenses tab: go there. */
+  onFocusTab?: (tab: "flashTech" | "employeeRequests") => void;
+  /** Overall Expenses → duplicates → Open on a bank charge: shown and highlighted under Flash Tech → Other Expenses. */
+  focusEntryId?: string | null;
   onFocusDone?: () => void;
 }) {
   const navigate = useNavigate();
@@ -189,17 +192,25 @@ export function ExpenseTrackingPage({
   useEffect(() => {
     if (!focusRecordId || loading) return;
     const row = expenses.find((e) => e.id === focusRecordId);
+    if (row && focusOnlyShow && onFocusTab && recordTabOf(row) !== (flashTechOnly ? "flashTech" : "employeeRequests")) { onFocusTab(recordTabOf(row)); return; }
     onFocusDone?.();
-    if (!row) return;
+    if (!row) { if (focusOnlyShow) toast.error("That request isn't in Expense Records anymore."); return; }
     // Nothing may hide it.
     setSearch(""); setDateFrom(""); setDateTo(""); setColFilters({}); setBranch(""); setCountry("all"); setFlashTechView("all");
     setHighlightId(row.id);
-    setFormState({ editing: row, fixDestination: true });
+    // Not one of this tab's rows (Accounting added it for someone): its form is the only place to see it.
+    const listed = flashTechOnly ? isFlashTechViewExpense(row) : selfFiledOnly ? isSelfFiledExpense(row) : true;
+    if (!focusOnlyShow || !listed) setFormState({ editing: row, fixDestination: !focusOnlyShow });
     window.setTimeout(() => document.getElementById(`expense-row-${row.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 150);
     const t = window.setTimeout(() => setHighlightId(null), 8000);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusRecordId, loading, expenses]);
+  useEffect(() => {
+    if (!focusEntryId) return;
+    setDateFrom(""); setDateTo(""); setFlashTechView("other");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusEntryId]);
   const [statusChangingId, setStatusChangingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   // Receipt clicked in the table's dedicated Receipt column — shown in a
@@ -635,6 +646,8 @@ export function ExpenseTrackingPage({
               dateTo={dateTo}
               rangeLabel={rangeLabel}
               canEdit={canReviewExpenses}
+              focusId={focusEntryId}
+              onFocusDone={onFocusDone}
             />
           ) : (<>
           {/* KPI Cards */}

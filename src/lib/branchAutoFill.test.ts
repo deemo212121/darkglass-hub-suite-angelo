@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EXPENSE_RECORDS_VENDOR, looseDate, matchBranch, strayReason, autoFillCategoryOf, autoFillNote, buildAutoFill, planExpenseRecordSync, toBillLine, usedRecordIds, type AutoFillRecord } from "./branchAutoFill";
+import { EXPENSE_RECORDS_VENDOR, looseDate, matchBranch, strayReason, autoFillCategoryOf, autoFillNote, buildAutoFill, planExpenseRecordSync, planRecordChanges, syncCategoryOf, toBillLine, usedRecordIds, withoutPendingText, type AutoFillRecord } from "./branchAutoFill";
 
 describe("planExpenseRecordSync", () => {
   const branches = ["Jackson, MS", "Memphis", "Raleigh"];
@@ -16,10 +16,10 @@ describe("planExpenseRecordSync", () => {
       r("1"), r("2", { amount: 50, status: "Pending" }), r("3", { expenseDate: "2026-10-05" }),
       r("4", { branch: "Chattanooga", destination: "raleigh" }), r("5", { destination: "SV" }), r("6", { status: "Rejected" }),
     ], [], branches);
-    expect(plan.create.map((g) => [g.month, g.branch, g.category, g.total, g.pending])).toEqual([
-      ["2026-10", "Jackson, MS", "travel_lodging", 100, 0],
-      ["2026-11", "Jackson, MS", "travel_lodging", 150, 1],
-      ["2026-11", "Raleigh", "travel_lodging", 100, 0],
+    expect(plan.create.map((g) => [g.month, g.branch, g.category, g.total])).toEqual([
+      ["2026-10", "Jackson, MS", "travel_lodging", 100],
+      ["2026-11", "Jackson, MS", "travel_lodging", 150],
+      ["2026-11", "Raleigh", "travel_lodging", 100],
     ]);
     expect(plan.stray.map((x) => x.id)).toEqual(["5"]);
   });
@@ -129,7 +129,7 @@ describe("buildAutoFill", () => {
   ];
   it("sums the branch's month, leaving out Rejected, $0, other months and other branches", () => {
     const out = buildAutoFill(records, "Jackson, MS", "2026-11", new Set());
-    expect(out.travel_lodging).toMatchObject({ total: 1003.03, pending: 1, alreadyUsed: 0 });
+    expect(out.travel_lodging).toMatchObject({ total: 1003.03, waiting: 0, alreadyUsed: 0 });
     expect(out.travel_lodging.records.map((r) => r.id)).toEqual(["h1", "h2"]);
     expect(out.rental_car.total).toBe(388.8);
     expect(out.gas.total).toBe(75.5);
@@ -148,7 +148,128 @@ describe("buildAutoFill", () => {
   });
   it("writes the note and keeps the record id on the bill line", () => {
     const out = buildAutoFill(records, "Jackson, MS", "2026-11", new Set());
-    expect(autoFillNote(out.travel_lodging)).toBe("From AHS Expense Records: 2 records (1 pending)");
-    expect(toBillLine(out.travel_lodging.records[1])).toMatchObject({ sourceId: "h2", service: "Hotel (pending)", driver: "Anthony Cavett" });
+    expect(autoFillNote(out.travel_lodging)).toBe("From AHS Expense Records: 2 records");
+    expect(toBillLine(out.travel_lodging.records[1])).toMatchObject({ sourceId: "h2", service: "Hotel", driver: "Anthony Cavett" });
+  });
+});
+
+describe("planRecordChanges", () => {
+  const known = ["Memphis", "Savannah", "Jackson,MS"];
+  const bill = (records: AutoFillRecord[], over: Record<string, unknown> = {}) => {
+    const lineItems = records.map(toBillLine);
+    return { id: "b", branch: "Memphis", category: "travel_lodging", expenseDate: "2026-11-01", vendor: EXPENSE_RECORDS_VENDOR, receipts: [] as unknown[], lineItems, amount: lineItems.reduce((s, l) => s + l.amount, 0), ...over };
+  };
+  const a = rec({ id: "a", branch: "Memphis", amount: 500 });
+  const b = rec({ id: "b2", branch: "Memphis", amount: 120, status: "Pending" });
+  const none = new Set<string>();
+
+  it("nothing changed → nothing is saved", () => {
+    const plan = planRecordChanges([a, b], [bill([a, b])], known, [], none);
+    expect([plan.changes, plan.updates, plan.remove, plan.byHand]).toEqual([[], [], [], []]);
+  });
+  it("follows an edited amount, a rejected and a deleted request", () => {
+    const edited = planRecordChanges([{ ...a, amount: 400 }, b], [bill([a, b])], known, [], none);
+    expect(edited.changes.map((c) => [c.from, c.to, c.why])).toEqual([[500, 400, "edited"]]);
+    expect(edited.updates.map((u) => u.amount)).toEqual([520]);
+    const rejected = planRecordChanges([{ ...a, status: "Rejected" }, b], [bill([a, b])], known, [], none);
+    expect(rejected.changes.map((c) => [c.from, c.to, c.why])).toEqual([[500, 0, "rejected"]]);
+    expect(rejected.updates[0]).toMatchObject({ amount: 120, notes: "From AHS Expense Records: 1 record" });
+    const deleted = planRecordChanges([b], [bill([a, b])], known, [], new Set(["a"]));
+    expect(deleted.updates.map((u) => u.amount)).toEqual([120]);
+  });
+  it("a request that only didn't load is never taken out", () => {
+    const plan = planRecordChanges([b], [bill([a, b])], known, [], none);
+    expect(plan.updates).toEqual([]);
+    expect(plan.remove).toEqual([]);
+  });
+  it("the old (pending) text alone never rewrites a bill, and isn't shown", () => {
+    const old = bill([a, b], { notes: "From AHS Expense Records: 2 records (1 pending)" });
+    old.lineItems = old.lineItems.map((l, i) => (i ? { ...l, service: "Hotel (pending)" } : l));
+    for (const status of ["Pending", "Approved"]) expect(planRecordChanges([a, { ...b, status }], [old], known, [], none).updates).toEqual([]);
+    const shown = withoutPendingText(old as typeof old & { notes: string });
+    expect([shown.notes, shown.lineItems[1].service]).toEqual(["From AHS Expense Records: 2 records", "Hotel"]);
+    // A bill typed by hand keeps its own words.
+    expect(withoutPendingText({ ...old, vendor: "Orkin", notes: "Refund (pending)" }).notes).toBe("Refund (pending)");
+  });
+  it("a bill with nothing left is removed, unless it has a file", () => {
+    expect(planRecordChanges([], [bill([a])], known, [], new Set(["a"])).remove).toEqual(["b"]);
+    const kept = planRecordChanges([], [bill([a], { receipts: [{}] })], known, [], new Set(["a"]));
+    expect(kept.remove).toEqual([]);
+    expect(kept.updates.map((u) => u.amount)).toEqual([0]);
+  });
+  it("an amount corrected by hand isn't overwritten; it's listed", () => {
+    const plan = planRecordChanges([{ ...a, amount: 400 }], [bill([a], { amount: 450 })], known, [], none);
+    expect(plan.updates).toEqual([]);
+    expect(plan.byHand.map((x) => [x.billAmount, x.recordsTotal])).toEqual([[450, 400]]);
+    // Corrected to what the request says now: no money changes, only the line catches up.
+    const same = planRecordChanges([{ ...a, amount: 400 }], [bill([a], { amount: 400 })], known, [], none);
+    expect(same.changes).toEqual([]);
+    expect(same.updates.map((u) => u.amount)).toEqual([400]);
+  });
+  it("a moved request leaves one bill and lands in the other, once", () => {
+    for (const now of [{ ...a, destination: "Savannah" }, { ...a, expenseDate: "2026-12-02" }, { ...a, category: "Car Rental" }]) {
+      const plan = planRecordChanges([now, b], [bill([a, b])], known, [], none);
+      expect(plan.changes.map((c) => c.why)).toEqual(["moved"]);
+      const next = planExpenseRecordSync([now, b], plan.after, known, [], true);
+      expect([...next.create, ...next.append].flatMap((g) => g.records.map((r) => [r.id, r.amount]))).toEqual([["a", 500]]);
+    }
+  });
+  it("an employee who changed branch doesn't move old requests", () => {
+    const plan = planRecordChanges([{ ...a, branch: "Savannah" }, { ...b, branch: "Savannah" }], [bill([a, b])], known, [], none);
+    expect([plan.changes, plan.updates]).toEqual([[], []]);
+  });
+  it("leaves every other kind of bill alone", () => {
+    const others = [bill([a], { category: "tech_payroll" }), bill([], { category: "lease", amount: 900 }), bill([a], { category: "cariq_mileage" })];
+    const plan = planRecordChanges([], others, known, [], new Set(["a"]));
+    expect([plan.updates, plan.remove]).toEqual([[], []]);
+    expect(plan.after).toEqual(others);
+  });
+  it("every type has a place once everything is synced", () => {
+    const form = (reimbursementType: string | null, over: Partial<AutoFillRecord> = {}) => rec({ id: String(reimbursementType), category: "Reimbursement Form", reimbursementType, branch: "Memphis", ...over });
+    expect([form("Other"), form(null), form("Gas"), rec({ category: "Travel" }), rec({ category: "Meals" }), rec({ category: "Other" })].map(syncCategoryOf)).toEqual(["other", "other", "gas", "travel_lodging", "food", "other"]);
+    const parking = form("Other", { otherText: "Parking", amount: 12 });
+    expect(planExpenseRecordSync([parking], [], known).create).toEqual([]);
+    // A hand-typed "Other" bill (pest control) is something else: the request is still added.
+    const typed = bill([], { id: "t", category: "other", vendor: "Orkin", amount: 80 });
+    const plan = planExpenseRecordSync([parking], [typed], known, [], true);
+    expect(plan.create.map((g) => [g.branch, g.category, g.total])).toEqual([["Memphis", "other", 12]]);
+    expect(toBillLine(parking).service).toBe("Other — Parking");
+  });
+});
+
+describe("requests waiting for approval", () => {
+  const known = ["Memphis", "Savannah"];
+  const gas = rec({ id: "g", category: "Reimbursement Form", reimbursementType: "Gas", branch: "Memphis", amount: 45, status: "Pending", selfFiled: true });
+  const hotel = rec({ id: "h", branch: "Memphis", amount: 300, status: "Pending", selfFiled: false });
+  const billOf = (records: AutoFillRecord[], category: string) => {
+    const lineItems = records.map(toBillLine);
+    return { id: category, branch: "Memphis", category, expenseDate: "2026-11-01", vendor: EXPENSE_RECORDS_VENDOR, receipts: [] as unknown[], lineItems, amount: lineItems.reduce((s, l) => s + l.amount, 0) };
+  };
+  const added = (records: AutoFillRecord[], bills: ReturnType<typeof billOf>[] = []) => { const p = planExpenseRecordSync(records, bills, known, [], true); return [...p.create, ...p.append].flatMap((g) => g.records.map((r) => r.id)); };
+
+  it("aren't added, only listed; a booked hotel is added right away", () => {
+    expect(added([gas, hotel])).toEqual(["h"]);
+    expect(planExpenseRecordSync([gas, hotel], [], known).waiting).toEqual([{ id: "g", date: "2026-11-10", amount: 45, branch: "Memphis", category: "gas" }]);
+    expect(buildAutoFill([gas, hotel], "Memphis", "2026-11", new Set()).gas).toMatchObject({ total: 0, records: [], waiting: 1 });
+  });
+  it("are added once when approved or reimbursed, never when rejected", () => {
+    for (const status of ["Approved", "Reimbursed"]) {
+      expect(added([{ ...gas, status }])).toEqual(["g"]);
+      expect(added([{ ...gas, status }], [billOf([gas], "gas")])).toEqual([]);
+    }
+    expect(added([{ ...gas, status: "Rejected" }])).toEqual([]);
+  });
+  it("one copied in before is taken out, then comes back when approved", () => {
+    const paid = { ...gas, id: "ok", status: "Approved", amount: 20 };
+    const plan = planRecordChanges([gas, paid, hotel], [billOf([gas, paid], "gas"), billOf([hotel], "travel_lodging")], known, [], new Set());
+    expect(plan.changes.map((c) => [c.person, c.from, c.to, c.why])).toEqual([["Anthony Cavett", 45, 0, "unapproved"]]);
+    expect(plan.updates.map((u) => [u.billId, u.amount])).toEqual([["gas", 20]]);
+    const now = planExpenseRecordSync([gas, paid, hotel], plan.after, known, [], true);
+    expect([now.create.length, now.append.length, now.waiting.map((w) => w.id)]).toEqual([0, 0, ["g"]]);
+    const next = planExpenseRecordSync([{ ...gas, status: "Approved" }, paid, hotel], plan.after, known, [], true);
+    expect(next.append.map((g) => [g.billId, g.total])).toEqual([["gas", 45]]);
+  });
+  it("while the list waits for Apply, one still in a bill isn't also listed as left out", () => {
+    expect(planExpenseRecordSync([gas], [billOf([gas], "gas")], known).waiting).toEqual([]);
   });
 });

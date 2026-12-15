@@ -1,7 +1,8 @@
 /**
- * Overall Expenses ← payroll runs (Tech / US Office / PH Office Payroll),
- * run with the Expense Records and Daily Mileage syncs when the page opens.
- * Plan in lib/branchPayroll.ts (planPayrollSync). READS payroll runs only;
+ * Overall Expenses ← payroll runs and technicians' reviewed reports (Tech / US
+ * Office / PH Office Payroll), run when the page opens, after the Daily Mileage
+ * sync (mileage already in its lines is taken out of the pay).
+ * Plan in lib/branchPayroll.ts (planPayrollSync). READS payroll only;
  * writes ONLY Branch Bills — its own "AHS Payroll" bills. Never payroll.
  */
 
@@ -19,7 +20,7 @@ export interface PayrollSyncResult {
 
 export async function autoSyncPayroll(): Promise<PayrollSyncResult> {
   const [existing, users] = await Promise.all([getBranchExpenses(), getCompanyUsers()]);
-  const pays = await getPayrollPays("2000-01-01", "9999-12-31", users);
+  const pays = await getPayrollPays("2000-01-01", "9999-12-31", users, existing);
   const plan = planPayrollSync(pays, existing);
   let saved = 0;
   for (const g of plan.create) {

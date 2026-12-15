@@ -39,6 +39,7 @@ import { matchRealDates, time12, type RealDateMatch, type RealPurchase } from "@
 import { BRANCH_ABBREV, BRANCH_CHIP_COLORS, branchAbbrev } from "@/lib/branchDisplay";
 import { LOCATIONS_DATA } from "@/lib/zipCoverage";
 import { todayISO } from "@/lib/localDate";
+import { CAR_IQ_FEE_LINE } from "@/lib/overallOtherExpenses";
 import { carIqBreakdown, isCarIqBreakdown, isPdfFile, readCarIqInvoice, type CarIqInvoice } from "@/lib/carIqInvoicePdf";
 import { fetchPdfBytes } from "@/lib/pdfPages";
 
@@ -71,6 +72,8 @@ export function CompanyExpensesPanel({
   dateTo,
   rangeLabel,
   canEdit,
+  focusId,
+  onFocusDone,
 }: {
   rows: CompanyExpense[];
   loading: boolean;
@@ -80,6 +83,9 @@ export function CompanyExpensesPanel({
   dateTo: string;
   rangeLabel: string;
   canEdit: boolean;
+  /** Jumped to from Overall Expenses: this entry is scrolled to and highlighted. */
+  focusId?: string | null;
+  onFocusDone?: () => void;
 }) {
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("");
@@ -125,6 +131,18 @@ export function CompanyExpensesPanel({
     { key: "receipt", label: "Receipt", value: (r) => (r.receipts.length ? "Has a file" : "No file") },
     { key: "addedBy", label: "Added By", value: (r) => r.createdByName || "—" },
   ];
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focusId || loading || (!rows.length && !loadError)) return;
+    const row = rows.find((r) => r.id === focusId);
+    onFocusDone?.();
+    if (!row) { toast.error("That entry isn't in Other Expenses anymore."); return; }
+    // Nothing may hide it.
+    setSearch(""); setCategory(""); setBranch(""); setAccount(""); setColFilters({});
+    setHighlightId(row.id);
+    window.setTimeout(() => document.getElementById(`company-expense-${row.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 150);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusId, loading, rows, loadError]);
   const matchesCols = (r: ExpensePiece, skip?: string) => LIST_COLS.every((c) => c.key === skip || !colFilters[c.key]?.size || colFilters[c.key].has(c.value(r)));
   const anyColFilter = Object.values(colFilters).some((v) => v.size > 0);
   // A branch picked → the parts of split expenses for that branch; otherwise whole expenses.
@@ -458,7 +476,7 @@ export function CompanyExpensesPanel({
             ) : (
               shown.map((r) => (
                 <Fragment key={r.id}>
-                <tr className={`border-b border-white/5 hover:bg-white/5 ${open.has(r.id) ? "bg-white/[0.04]" : ""}`}>
+                <tr id={`company-expense-${r.id}`} className={`border-b border-white/5 ${highlightId === r.id ? "bg-amber-500/20 outline outline-2 -outline-offset-2 outline-amber-400" : `hover:bg-white/5 ${open.has(r.id) ? "bg-white/[0.04]" : ""}`}`}>
                   <td className="px-1 py-1.5">
                     <button type="button" onClick={() => toggle(r.id)} className="flex items-center gap-0.5 rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white" title={open.has(r.id) ? "Hide breakdown" : "Show breakdown"}>
                       {open.has(r.id) ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -565,7 +583,7 @@ export function CompanyExpensesPanel({
  */
 /** The branches a manual breakdown's Location can be picked from. */
 const LOCATION_BRANCHES = LOCATIONS_DATA.filter((l) => !l.isPhilippines && !l.isMexico).map((l) => l.location).sort((a, b) => a.localeCompare(b));
-function lineBranchOf(columns: string[], cells: string[], people: ProfileRow[]): string {
+export function lineBranchOf(columns: string[], cells: string[], people: ProfileRow[]): string {
   const at = (re: RegExp) => { const i = columns.findIndex((c) => re.test(c)); return i >= 0 ? (cells[i] ?? "").trim() : ""; };
   const own = at(/branch/i);
   if (own && !/^unassigned$/i.test(own)) return own;
@@ -622,13 +640,13 @@ function toExpenseBranch(name: string): string {
 }
 
 /** One expense, or the part of it that belongs to one branch (a split Car IQ invoice). */
-type ExpensePiece = CompanyExpense & {
+export type ExpensePiece = CompanyExpense & {
   /** Set on a part of a split expense: the whole expense's amount and the breakdown branch names in this part. */
   split?: { total: number; lineBranches: string[] };
 };
 
 /** An expense whose breakdown lines carry branches → one piece per branch (+ the rest on its own branch). Otherwise itself. */
-function splitByBranch(r: CompanyExpense, people: ProfileRow[]): ExpensePiece[] {
+export function splitByBranch(r: CompanyExpense, people: ProfileRow[]): ExpensePiece[] {
   const b = r.breakdown;
   if (!b.lines.length || r.amount <= 0) return [r];
   const groups = new Map<string, { amount: number; names: Set<string> }>();
@@ -1589,7 +1607,7 @@ function CarIqInvoiceImport({ saved, onClose, onSaved }: { saved: CompanyExpense
           amount: l.amount,
         })).concat(adjustments.map((a) => ({
           // Platform fee / rebate: not one branch's fuel, so it stays on Company.
-          cells: [usDay(a.date), "", usDay(a.date), "Invoice fee / rebate", COMPANY_BRANCH, "", a.amount < 0 ? "Rebate" : /fee/i.test(a.description) ? "Fee" : "Adjustment", a.description, "", "", "", ""],
+          cells: [usDay(a.date), "", usDay(a.date), CAR_IQ_FEE_LINE, COMPANY_BRANCH, "", a.amount < 0 ? "Rebate" : /fee/i.test(a.description) ? "Fee" : "Adjustment", a.description, "", "", "", ""],
           amount: a.amount,
         }))),
       });

@@ -21,11 +21,14 @@ export function sameBranch(a: string | null | undefined, b: string | null | unde
   return !!ka && ka === branchMatchKey(b);
 }
 
+/** A branch the way it's shown: "Jackson,MS" and "Jackson , MS" → "Jackson, MS". */
+export const branchLabel = (branch: string | null | undefined): string => String(branch ?? "").trim().replace(/\s*,\s*/g, ", ");
+
 /** One entry per branch, keeping the first spelling seen, A → Z. Blanks dropped. */
 export function uniqueBranches(branches: Iterable<string | null | undefined>): string[] {
   const byKey = new Map<string, string>();
   for (const b of branches) {
-    const label = String(b ?? "").trim().replace(/\s*,\s*/g, ", ");
+    const label = branchLabel(b);
     const key = branchMatchKey(label);
     if (key && !byKey.has(key)) byKey.set(key, label);
   }

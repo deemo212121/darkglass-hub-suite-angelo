@@ -97,13 +97,13 @@ export function nameMatches(driver: string, full: string | null | undefined): bo
   return f.slice(1).some((w) => w.startsWith(last));
 }
 
-type Person = { id: string; display_name: string | null; assigned_branch: string | null; branch_access?: string | null; is_active?: boolean; username?: string | null; email?: string | null };
+export type AreaPerson = { id: string; display_name: string | null; assigned_branch: string | null; branch_access?: string | null; is_active?: boolean; username?: string | null; email?: string | null };
 
 /** The person's name, username and email (adejaun.tyson@… → "adejaun tyson") — any can match the driver. */
-const namesOf = (p: Person) => [p.display_name, p.username, (p.email || "").split("@")[0].replace(/[._-]+/g, " ")];
+const namesOf = (p: AreaPerson) => [p.display_name, p.username, (p.email || "").split("@")[0].replace(/[._-]+/g, " ")];
 /** Also "Tyson Adejaun" / "Tyson, Adejaun" stored last-name first. */
 const reversed = (n: string | null | undefined) => words(n).reverse().join(" ");
-const personMatches = (driver: string, p: Person) => namesOf(p).some((n) => nameMatches(driver, n) || nameMatches(driver, reversed(n)));
+const personMatches = (driver: string, p: AreaPerson) => namesOf(p).some((n) => nameMatches(driver, n) || nameMatches(driver, reversed(n)));
 
 export interface TechArea {
   /** Where they worked that day: the Flash Tech trip's destination, else their own branch. */
@@ -121,7 +121,7 @@ export interface TechArea {
  * the date → its destination; else the branch on their profile (or their one
  * branch access). `why` says what was found when no branch could be.
  */
-export function techAreaOf(driver: string, day: string, people: Person[], trips: TechTrip[]): TechArea {
+export function techAreaOf(driver: string, day: string, people: AreaPerson[], trips: TechTrip[]): TechArea {
   if (!driver.trim()) return { branch: "", original: "", source: "none", why: "No driver name on the line" };
   let who = people.filter((p) => personMatches(driver, p));
   // An old, deactivated account with the same name shouldn't make it ambiguous.
@@ -152,6 +152,22 @@ export function techAreaOf(driver: string, day: string, people: Person[], trips:
     : undefined;
   if (trip) return { branch: trip.destinationLocation.trim(), original, source: "flash", trip };
   return original ? { branch: original, original, source: "assigned" } : { branch: "", original: "", source: "none", why };
+}
+
+/** techAreaOf for many lines: each driver's people and trips are looked up once, so a whole year of swipes stays fast. */
+export function techAreaFinder(people: AreaPerson[], trips: TechTrip[]): (driver: string, day: string) => TechArea {
+  const byDriver = new Map<string, { who: AreaPerson[]; own: TechTrip[] }>();
+  return (driver, day) => {
+    let d = byDriver.get(driver);
+    if (!d) {
+      const who = driver.trim() ? people.filter((p) => personMatches(driver, p)) : [];
+      const ids = new Set(who.map((p) => p.id));
+      const own = trips.filter((t) => (t.technicianProfileId && ids.has(t.technicianProfileId)) || nameMatches(driver, t.technicianName) || nameMatches(driver, reversed(t.technicianName)));
+      d = { who, own };
+      byDriver.set(driver, d);
+    }
+    return techAreaOf(driver, day, d.who, d.own);
+  };
 }
 
 /** Car IQ cuts names short ("Adejaun Tyso") — the person whose name starts with it, when they point to one branch. */

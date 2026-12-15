@@ -31,6 +31,8 @@ export interface CompanyExpense {
   updatedByName: string | null;
   /** What the expense is made of (migration 0494) — shown when the row is expanded. */
   breakdown: CompanyExpenseBreakdown;
+  /** Accounting's own choice for Overall Expenses' total (migration 0529); null = automatic (lib/overallOtherExpenses.ts). */
+  overallDecision: "add" | "skip" | null;
 }
 
 /**

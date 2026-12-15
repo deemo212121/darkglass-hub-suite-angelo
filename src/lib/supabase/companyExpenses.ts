@@ -3,10 +3,10 @@ import { supabase } from "./client";
 import { parseBreakdown, type CompanyExpense, type CompanyExpenseBreakdown, type CompanyExpenseFile } from "@/lib/companyExpenses";
 
 const COLUMNS_0483 = "id, amount, expense_date, category, branch, memo, account, receipts, import_source, created_by_name, created_at, updated_by_name";
-const COLUMNS = `${COLUMNS_0483}, breakdown`;
-/** False once a read shows migration 0494 (breakdown) isn't in yet. */
-let hasBreakdown = true;
-const breakdownMissing = (msg: string) => /breakdown/i.test(msg) && /does not exist|schema cache|could not find/i.test(msg);
+/** Columns from later migrations — dropped from the read once it shows they aren't in yet (0494 breakdown, 0529 overall_decision). */
+const laterColumns = new Set(["breakdown", "overall_decision"]);
+const columnMissing = (msg: string, column: string) => msg.includes(column) && /does not exist|schema cache|could not find/i.test(msg);
+const breakdownMissing = (msg: string) => columnMissing(msg, "breakdown");
 const PAGE = 1000;
 
 const needs0483 = (msg: string) =>
@@ -31,6 +31,7 @@ function mapRow(r: any): CompanyExpense {
     createdAt: r.created_at ?? "",
     updatedByName: r.updated_by_name ?? null,
     breakdown: parseBreakdown(r.breakdown),
+    overallDecision: r.overall_decision === "add" || r.overall_decision === "skip" ? r.overall_decision : null,
   };
 }
 
@@ -44,11 +45,14 @@ export async function getCompanyExpenseRows(): Promise<CompanyExpense[]> {
         .select(columns)
         .order("expense_date", { ascending: false })
         .order("created_at", { ascending: false })
+        // Lines of one import share the same time: without this, a page could repeat one and skip another.
+        .order("id", { ascending: true })
         .range(from, from + PAGE - 1);
-    let { data, error } = await read(hasBreakdown ? COLUMNS : COLUMNS_0483);
-    if (error && hasBreakdown && breakdownMissing(error.message)) {
-      hasBreakdown = false;
-      ({ data, error } = await read(COLUMNS_0483));
+    const columns = () => [COLUMNS_0483, ...laterColumns].join(", ");
+    let { data, error } = await read(columns());
+    for (let gone = error && [...laterColumns].find((c) => columnMissing(error!.message, c)); gone; gone = error && [...laterColumns].find((c) => columnMissing(error!.message, c))) {
+      laterColumns.delete(gone);
+      ({ data, error } = await read(columns()));
     }
     if (error) throw new Error(needs0483(error.message));
     all.push(...(data ?? []).map(mapRow));
@@ -106,6 +110,18 @@ export async function setCompanyExpenseBreakdown(id: string, b: CompanyExpenseBr
 export async function updateCompanyExpense(id: string, e: CompanyExpenseInput): Promise<void> {
   const { error } = await supabase.from("company_expenses").update(toDb(e)).eq("id", id);
   if (error) throw new Error(needs0483(error.message));
+}
+
+/** Overall Expenses: count this line in the total ("add"), leave it out ("skip"), or back to automatic (null). Only this column changes. */
+export async function setCompanyExpenseOverallDecision(id: string, decision: "add" | "skip" | null): Promise<void> {
+  const { data, error } = await supabase.from("company_expenses").update({ overall_decision: decision }).eq("id", id).select("id");
+  if (error) {
+    throw new Error(columnMissing(error.message, "overall_decision")
+      ? "This button needs migration 0529_other_expenses_in_overall.sql — run it in the Supabase SQL Editor first."
+      : needs0483(error.message));
+  }
+  if (!data?.length) throw new Error("Nothing was changed — only Accounting, Admin and Super Admin can do this.");
+  laterColumns.add("overall_decision");
 }
 
 export async function deleteCompanyExpense(id: string): Promise<void> {
