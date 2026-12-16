@@ -92,6 +92,21 @@ describe("placeMarconeOrder", () => {
     ]);
   });
 
+  it("to Customer Home: the parts go to CX Home, the PO row stays PO Made", async () => {
+    await placeMarconeOrder({ ...payload(), toCustomerHome: true });
+    expect(db.state.partUpdates.map((u) => [u.id, u.patch.status, u.patch.po_no])).toEqual([
+      ["p1", "CX Home", "SA-1-AV"],
+      ["p2", "CX Home", "SA-1-AV"],
+    ]);
+    expect(db.state.inserts.map((o) => o.status)).toEqual(["PO Made"]);
+  });
+
+  it("to Customer Home: a part that won't update says to set it to CX Home by hand", async () => {
+    db.state.failPartIds.add("p1");
+    const err = await placeMarconeOrder({ ...payload(), toCustomerHome: true }).catch((e) => e);
+    expect(err.message).toMatch(/Set it to CX Home with PO SA-1-AV on the ticket/);
+  });
+
   it("a part that won't update keeps the PO row, still updates the others, and says the order WAS placed", async () => {
     db.state.failPartIds.add("p1");
     const err = await placeMarconeOrder(payload()).catch((e) => e);
@@ -132,6 +147,17 @@ describe("placeEncompassOrder", () => {
     expect(err.message).toMatch(/WH2 \(permission denied\)/);
     expect(db.state.deletes).toBe(0);
     expect(db.state.partUpdates.map((u) => u.id)).toEqual(["p1"]);
+  });
+
+  it("to Customer Home: the parts go to CX Home, the PO row stays PO Made", async () => {
+    await placeEncompassOrder({ ...payload(), toCustomerHome: true });
+    expect(db.state.partUpdates.map((u) => u.patch.status)).toEqual(["CX Home", "CX Home"]);
+    expect(db.state.inserts.map((o) => o.status)).toEqual(["PO Made"]);
+  });
+
+  it("not ticked: the parts stay PO Made", async () => {
+    await placeEncompassOrder({ ...payload(), toCustomerHome: false });
+    expect(db.state.partUpdates.map((u) => u.patch.status)).toEqual(["PO Made", "PO Made"]);
   });
 
   it("a failed createOrder is a plain error — nothing saved", async () => {

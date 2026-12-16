@@ -6,6 +6,7 @@
 
 import { supabase } from "./client";
 import { todayISO } from "@/lib/localDate";
+import { CX_HOME_STATUS } from "@/lib/partStatuses";
 
 /**
  * Return true if a Part Distributor value refers to Marcone in any of its
@@ -47,8 +48,10 @@ export interface MarconeOrderPayload {
   purchaseOrderNumber: string;
   shipMethod: string;
   shipTo: ShipToAddress;
+  /** "to Customer Home" was ticked: the parts go to CX Home instead of PO Made. */
+  toCustomerHome?: boolean;
   lineItems: Array<{
-    /** Local parts.id — used by placeMarconeOrder to write back PO Made. */
+    /** Local parts.id — used by placeMarconeOrder to write back the new status. */
     partId: string;
     partNumber: string;
     description: string;
@@ -59,6 +62,13 @@ export interface MarconeOrderPayload {
     make?: string;
   }>;
 }
+
+/**
+ * The status the ordered parts get. Only the parts: the PO Management row
+ * stays PO Made (part_orders doesn't accept CX Home).
+ */
+export const orderedPartStatus = (payload: Pick<MarconeOrderPayload, "toCustomerHome">): string =>
+  payload.toCustomerHome ? CX_HOME_STATUS : "PO Made";
 
 /**
  * The brand saved on a part (parts.dist_brand, "<Distributor>|<code>",
@@ -274,7 +284,7 @@ export class OrderPlacedNotSavedError extends Error {
 
 /**
  * Records an order the distributor already accepted: the PO Management row,
- * then PO Made + PO # on every ordered part. Nothing is rolled back (the
+ * then PO Made (or CX Home) + PO # on every ordered part. Nothing is rolled back (the
  * order exists either way) and every part is tried even if one fails, so
  * as much as possible is saved; anything that isn't is spelled out in an
  * OrderPlacedNotSavedError for the user to fix by hand.
@@ -288,18 +298,19 @@ async function recordPlacedOrder(
   const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
   const placed = `${distributor} order ${orderNoLabel || "(no order # returned yet)"} for PO ${order.poNo} WAS placed`;
   const dontRetry = "Don't place it again (that would order the parts twice).";
+  const partStatus = orderedPartStatus(payload);
   try {
     await savePartOrder(order);
   } catch (err) {
     throw new OrderPlacedNotSavedError(
-      `${placed}, but AHS couldn't save it: ${errText(err)}. ${dontRetry} Add PO ${order.poNo} in PO Management and set the parts to PO Made with that PO # by hand.`,
+      `${placed}, but AHS couldn't save it: ${errText(err)}. ${dontRetry} Add PO ${order.poNo} in PO Management and set the parts to ${partStatus} with that PO # by hand.`,
       order.poNo,
       order.orderNo,
     );
   }
 
   const patch: Record<string, unknown> = {
-    status: "PO Made",
+    status: partStatus,
     po_no: order.poNo,
     po_date: order.poDate,
     ship_method: payload.shipMethod || null,
@@ -319,7 +330,7 @@ async function recordPlacedOrder(
   if (failed.length > 0) {
     const one = failed.length === 1;
     throw new OrderPlacedNotSavedError(
-      `${placed} and is in PO Management, but ${one ? "this part" : "these parts"} didn't update: ${failed.join(", ")}. ${dontRetry} Set ${one ? "it" : "them"} to PO Made with PO ${order.poNo} on the ticket.`,
+      `${placed} and is in PO Management, but ${one ? "this part" : "these parts"} didn't update: ${failed.join(", ")}. ${dontRetry} Set ${one ? "it" : "them"} to ${partStatus} with PO ${order.poNo} on the ticket.`,
       order.poNo,
       order.orderNo,
     );

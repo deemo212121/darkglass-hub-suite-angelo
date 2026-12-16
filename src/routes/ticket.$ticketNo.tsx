@@ -9,9 +9,9 @@ import { PartInfoModal, type PartInfoVendor } from "@/components/PartInfoModal";
 import { DistBrandSelect } from "@/components/DistBrandSelect";
 import type { MarconePartInfo } from "@/lib/marconeApi";
 import type { EncompassPartInfo } from "@/lib/encompassApi";
-import { savePartOrder, createPartOrderFromTicket, placeMarconeOrder, isMarconeDist, placeEncompassOrder, isEncompassDist, OrderPlacedNotSavedError, type MarconeOrderPayload, type ShipToAddress } from "@/lib/supabase/partOrders";
+import { savePartOrder, createPartOrderFromTicket, placeMarconeOrder, isMarconeDist, placeEncompassOrder, isEncompassDist, orderedPartStatus, OrderPlacedNotSavedError, type MarconeOrderPayload, type ShipToAddress } from "@/lib/supabase/partOrders";
 import { getPartAddresses, getLocations } from "@/lib/supabase/locationManagement";
-import { PART_STATUS_OPTIONS } from "@/lib/partStatuses";
+import { PART_STATUS_OPTIONS, shouldBePoMade } from "@/lib/partStatuses";
 import { partQuantityWarning, partQuantityConfirmText } from "@/lib/partQuantity";
 import { Copy, Compass, Map as MapIcon, CalendarDays, Send, ExternalLink, Pencil, Lock, Smartphone, ClipboardCheck, RotateCcw, ChevronDown, X, Search, Settings } from "lucide-react";
 import { useAuth } from "@/lib/auth";
@@ -3835,11 +3835,11 @@ function TicketDetailsPage() {
       alert("Only Parts Team Leader, Parts Manager, Admin, or Super Admin can submit part orders.");
       return;
     }
-    // First, fix any parts that have PO numbers but incorrect status
-    const partsToFix = partRows.filter(part => part.poNo && part.status !== 'PO Made');
+    // First, fix any parts that have a PO number but still say Need PO / no status
+    const partsToFix = partRows.filter(shouldBePoMade);
     if (partsToFix.length > 0) {
       const fixedParts = partRows.map(part => {
-        if (part.poNo && part.status !== 'PO Made') {
+        if (shouldBePoMade(part)) {
           appendAuditEntry({
             by: currentEditor,
             action: "Auto-corrected status",
@@ -3944,7 +3944,7 @@ function TicketDetailsPage() {
     for (const line of payload.lineItems) {
       const after = [
         `${line.partNumber}`,
-        `Status: PO Made`,
+        `Status: ${orderedPartStatus(payload)}`,
         `PO #: ${poNo}`,
         `Ship: ${payload.shipMethod}`,
         marconeOrderNo ? `Marcone Order: ${marconeOrderNo}` : null,
@@ -3970,6 +3970,7 @@ function TicketDetailsPage() {
     const summary = [
       `Marcone PO ${poNo} placed — ${payload.lineItems.length} part${payload.lineItems.length === 1 ? "" : "s"}.`,
       marconeOrderNo ? `Marcone Order #: ${marconeOrderNo}` : null,
+      payload.toCustomerHome ? `Shipping to the customer's home. Part status: ${orderedPartStatus(payload)}.` : null,
       "ETA, tracking, and invoice # will populate once Marcone ships.",
     ].filter(Boolean).join("\n");
     alert(summary);
@@ -3993,7 +3994,7 @@ function TicketDetailsPage() {
     for (const line of payload.lineItems) {
       const after = [
         `${line.partNumber}`,
-        `Status: PO Made`,
+        `Status: ${orderedPartStatus(payload)}`,
         `PO #: ${poNo}`,
         `Ship: ${payload.shipMethod}`,
         encompassOrderNo ? `Encompass Order: ${encompassOrderNo}` : null,
@@ -4016,6 +4017,7 @@ function TicketDetailsPage() {
     const summary = [
       `Encompass PO ${poNo} placed — ${payload.lineItems.length} part${payload.lineItems.length === 1 ? "" : "s"}.`,
       encompassOrderNo ? `Encompass Order #: ${encompassOrderNo}` : null,
+      payload.toCustomerHome ? `Shipping to the customer's home. Part status: ${orderedPartStatus(payload)}.` : null,
       "ETA, tracking, and invoice # will populate once Encompass ships.",
     ].filter(Boolean).join("\n");
     alert(summary);

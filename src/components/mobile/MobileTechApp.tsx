@@ -115,6 +115,7 @@ import { CorrectionManagerSignModal } from "@/components/CorrectionSignModals";
 import { PtoManagerSignModal } from "@/components/PtoSignModals";
 import { TicketDisputeManagerSignModal } from "@/components/TicketDisputeSignModals";
 import { LOCATIONS, ACTIVE_LOCATIONS } from "@/lib/locations";
+import { CX_HOME_STATUS, isCxHomeStatus } from "@/lib/partStatuses";
 import { timezoneForBranch, nowInTimezone } from "@/lib/attendanceGrace";
 import { getServerNow, zonedDateKey, zonedTimeString, zonedWallClockToUtcIso, TIME_ZONES, type ScheduleTimezone } from "@/lib/serverTime";
 import { getTicketComments, addTicketComment, type TicketComment } from "@/lib/supabase/comments";
@@ -4334,7 +4335,7 @@ const MOBILE_PART_STATUSES = [
     "PO Made",
     "Part Ready",
     "Tech Pickup",
-    "Cx Home",
+    CX_HOME_STATUS,
     "Cx Received",
     "SQT Received",
     "Back Order",
@@ -4427,7 +4428,7 @@ function PartsTab({ ticket, authorName }: { ticket: Ticket; authorName: string }
               <label className="mtech-part-status-label">Part Status</label>
               <select
                 className="mtech-part-status-input"
-                value={p.status || ""}
+                value={isCxHomeStatus(p.status) ? CX_HOME_STATUS : p.status || ""}
                 onChange={(e) => void onStatusChange(p, e.target.value)}
                 disabled={savingId === p.id}
               >

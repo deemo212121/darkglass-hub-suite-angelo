@@ -253,7 +253,7 @@ export const PARTS_TICKET_TOUR: TourDef = {
     {
       selector: '[data-tour="part-submit-pos"]',
       title: "Submit POs",
-      text: "Orders every part that still needs a PO and turns it PO Made. Marcone and Encompass parts open a review popup first — the real order is only placed when you click Place Order there. Other distributors just get a PO number.",
+      text: "Orders every part that still needs a PO and turns it PO Made. Marcone and Encompass parts open a review popup first — the real order is only placed when you click Place Order there. Tick to Customer Home to ship to the customer, and the part turns CX Home instead. Other distributors just get a PO number.",
       tab: "tracking",
     },
     {

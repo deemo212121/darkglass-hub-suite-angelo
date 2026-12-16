@@ -20,6 +20,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ShipToAddress, MarconeOrderPayload } from "@/lib/supabase/partOrders";
+import { CX_HOME_STATUS } from "@/lib/partStatuses";
 
 /** Address book entry rendered in the Address dropdown. */
 export interface AddressBookEntry {
@@ -291,6 +292,7 @@ export function MarconePartsOrderModal({
         purchaseOrderNumber: poNo.trim(),
         shipMethod,
         shipTo: { ...shipTo },
+        toCustomerHome,
         lineItems: lines
           .filter((l) => l.selected)
           .map((l) => ({
@@ -473,6 +475,7 @@ export function MarconePartsOrderModal({
               className="h-4 w-4 accent-blue-500"
             />
             to Customer Home
+            {toCustomerHome && <span className="text-xs text-slate-400">· Part status will be {CX_HOME_STATUS}</span>}
           </label>
 
           {/* Row: Ship To (5 cells) */}
