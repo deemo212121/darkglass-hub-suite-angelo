@@ -1003,7 +1003,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   };
   const [persistedTab, setActiveTab] = usePersistedTab<AccountingDashboardTabId>(
     "ahs:accounting-dashboard-active-tab",
-    ["overview", "payroll", "traineeMonitoring", "mileage", "payrollDisputes", "flashTech", "reports", "ticketAttendance", "ticketTimeDisputes", "branchCommission", "reviewedPeriods", "payrollHistory", "payrollTrend", "branchRates"],
+    ["overview", "payroll", "traineeMonitoring", "mileage", "payrollDisputes", "flashTech", "reports", "ticketAttendance", "ticketTimeDisputes", "branchCommission", "reviewedPeriods", "payrollHistory", "payrollTrend", "branchRates", "carIq"],
     "overview",
   );
   const activeTab: AccountingDashboardTabId = techScoped ? "payroll" : persistedTab;
@@ -5115,8 +5115,8 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
         </Link>}
       </nav>
 
-      {/* Payroll Trend is a wide period-by-period table + graph: let it use the whole screen. */}
-      <main className={`flex-1 min-w-0 ${activeTab === "payrollTrend" ? "max-w-none" : "max-w-[1600px]"} mx-auto w-full pl-16 pr-4 py-4`}>
+      {/* No width limit: every tab here is mostly wide tables, so they use the whole screen (also when zoomed out). */}
+      <main className="flex-1 min-w-0 w-full pl-16 pr-4 py-4">
 
         {/* Header */}
         <div className="mb-3">
@@ -6048,7 +6048,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
               <p className="text-xs text-slate-400 mb-3">
                 Runs automatically for the selected branch's technicians (including anyone with Technician as a 2nd or 3rd role) the first time you pick that branch below, pulling every ticket ever assigned to them — any status, not just completed, no date range, always all-time. One mileage entry per ticket, using the same office-to-customer distance calculator as the ticket map. Already-synced tickets are always skipped, so it's safe to re-run. Use the Technician dropdown (or "Sync All" with no branch selected) for a manual company-wide sync instead.
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+              <div className="grid max-w-3xl grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                 <label className="space-y-1.5 text-sm text-slate-200">
                   <span className="block text-xs uppercase tracking-[0.08em] text-slate-400">Technician</span>
                   <select
@@ -7107,8 +7107,8 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
               <table className="w-full text-sm">
                 <thead className="sticky top-0">
                   <tr className="border-b border-white/10 bg-slate-900">
-                    <th className="px-4 py-3 text-left text-xs text-muted-foreground uppercase">State</th>
-                    <th className="px-4 py-3 text-right text-xs text-muted-foreground uppercase">Rate</th>
+                    <th className="w-56 px-4 py-3 text-left text-xs text-muted-foreground uppercase">State</th>
+                    <th className="w-48 px-4 py-3 text-right text-xs text-muted-foreground uppercase">Rate</th>
                     <th className="px-4 py-3 text-left text-xs text-muted-foreground uppercase">Last Updated</th>
                   </tr>
                 </thead>
