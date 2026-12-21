@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolveCommissionTier } from "./branchManagerCommission";
 import { CONDITION4_LEFT_OUT_SINCE, branchCommission, pctText, rollUpBranch, techCondition, techTotal } from "./branchCommissionTech";
 
 const tierOf = (completionPct: number, ltpPct: number, isTrainee = false) => techCondition({ completionPct, ltpPct, isTrainee })?.tier ?? null;
@@ -7,21 +8,37 @@ const t = (completionPct: number, completedTickets: number, isTrainee = false, l
 const branch = [t(36, 8), t(61.1, 19), t(47.1, 13), t(21.3, 21), t(90, 50, true)];
 
 describe("rollUpBranch", () => {
-  it("leaves out trainees, and Condition 4 tickets but not their %; keeps 2 decimals", () => {
+  it("leaves out trainees and Condition 4 completely, each tech left counts the same, keeps 2 decimals", () => {
     const r = rollUpBranch(branch);
-    expect([r.completionPct, r.ltpPct, r.completedTickets]).toEqual([41.12, 41.08, 40]);
+    expect([r.completionPct, r.ltpPct, r.completedTickets]).toEqual([48.07, 41.08, 40]);
     expect([r.counted, r.trainees, r.condition4, r.condition4Tickets, r.allCondition4]).toEqual([3, 1, 1, 21, false]);
-    expect([pctText(r.completionPct), pctText(63), pctText(0)]).toEqual(["41.12%", "63.00%", "0.00%"]);
+    expect([pctText(r.completionPct), pctText(63), pctText(0)]).toEqual(["48.07%", "63.00%", "0.00%"]);
+  });
+
+  it("a tech without tickets doesn't count in the %, unless nobody has any", () => {
+    expect(rollUpBranch([t(60, 10), t(40, 0), t(0, 0, false, 0)]).completionPct).toBe(60);
+    expect(rollUpBranch([t(60, 0), t(40, 0), t(0, 0, false, 0)]).completionPct).toBe(50);
+    expect(rollUpBranch([]).completionPct).toBe(0);
   });
 });
 
 describe("branchCommission", () => {
   const pay = (...a: Parameters<typeof branchCommission>) => { const r = branchCommission(...a); return [r.tier, r.completedTickets, r.earned]; };
 
-  it("Condition 4 tickets aren't paid, and leaving them out doesn't raise the branch's Condition", () => {
+  it("ignores Condition 4 technicians and pays on the ones that are left", () => {
     expect(pay(branch)).toEqual([2, 40, 200]);
-    // Atlanta 12/6–12/12, as typed in the app.
+    // Atlanta and Columbus 12/6–12/12, as typed in the app.
     expect(pay([t(36.8, 8), t(61.1, 19), t(0, 0, false, 0), t(47.1, 13), t(21.03, 21)])).toEqual([2, 40, 200]);
+    expect(pay([t(50, 20, false, 50.17), t(13, 2, false, 50.17), t(0, 0, false, 0)])).toEqual([2, 20, 100]);
+  });
+
+  it("a branch just under 50% isn't Condition 1; one already paid that way stays as paid", () => {
+    const techs = [t(55.2, 10, false, 44.2), t(44.4, 16, false, 44.2)]; // 49.80%
+    expect(pay(techs)).toEqual([2, 26, 130]);
+    expect([49.01, 49.99, 50].map((c) => resolveCommissionTier(c, 44.2).tier)).toEqual([2, 2, 1]);
+    const before = new Date(Date.parse(CONDITION4_LEFT_OUT_SINCE) - 1000).toISOString();
+    expect(pay([t(49.5, 10, false, 44.2)], null, before)).toEqual([1, 10, 100]);
+    expect(pay([t(49.5, 10, false, 44.2)])).toEqual([2, 10, 50]);
   });
 
   it("a branch paid before the rule keeps the amount it was paid", () => {

@@ -13,8 +13,7 @@
  * - Technicians: grouped by branch under its manager, each with their own
  *   Completion % / LTP % / completed tickets typed in by hand, and a
  *   Regular / Trainee pick. Each one's own Condition shows beside their
- *   numbers. Trainees don't count in the bonus, nor do the
- *   tickets of Condition 4 technicians (their % still do).
+ *   numbers. Trainees and Condition 4 technicians don't count in the bonus.
  * A branch's numbers are rolled up live from the technicians that count
  * (branchCommissionTech.ts branchCommission) and tiered by
  * resolveCommissionTier — never stored, so they can't drift from the policy.
@@ -111,7 +110,7 @@ const TIER_DOT_CLASSES: Record<CommissionTier, string> = {
 };
 const TIER_RULES: { tier: CommissionTier; rule: string; rate: string }[] = [
   { tier: 1, rule: "Completion ≥ 50% & LTP < 50%", rate: "$10 / ticket" },
-  { tier: 2, rule: "Completion ≤ 49% or LTP ≥ 50%", rate: "$5 / ticket" },
+  { tier: 2, rule: "Completion < 50% or LTP ≥ 50%", rate: "$5 / ticket" },
   { tier: 3, rule: "Completion 35–50% & LTP 50–75%", rate: "$2.50 / ticket" },
   { tier: 4, rule: "Completion < 35% or LTP > 70%", rate: "No commission" },
 ];
@@ -1474,9 +1473,9 @@ export function BranchManagerCommissionTab() {
   // Under a branch's Tickets: what a Condition 4 technician took out — or may still be in a typed-in branch total.
   const condition4Note = (r: BranchResult) =>
     r.condition4 === 0 ? null : r.ticketsFromBranch ? (
-      <span className="block text-[9px] text-amber-300" title="This ticket count was typed in for the whole branch. Condition 4 technicians' tickets aren't paid, so make sure they aren't in it.">check: {r.condition4} Condition 4</span>
+      <span className="block text-[9px] text-amber-300" title="This ticket count was typed in for the whole branch. Condition 4 technicians don't count, so make sure their tickets aren't in it.">check: {r.condition4} Condition 4</span>
     ) : r.condition4Tickets > 0 ? (
-      <span className="block text-[9px] text-red-300" title="Tickets of Condition 4 technicians: no commission for these. Their Completion and LTP still count in the branch's.">{r.condition4Tickets} not counted</span>
+      <span className="block text-[9px] text-red-300" title="Tickets of Condition 4 technicians — left out of the branch">{r.condition4Tickets} not counted</span>
     ) : null;
 
   // "Change BM" under a branch in the BM table (one week at a time).
@@ -1580,7 +1579,8 @@ export function BranchManagerCommissionTab() {
           <h2 className="font-semibold text-base">Branch Commission</h2>
           <p className="text-xs text-muted-foreground mt-1 max-w-xl">
             Per-ticket commission for each branch a manager runs. Enter technicians' numbers below and each branch's Condition
-            and total update as you go. Trainees don't count. Condition 4 technicians' tickets aren't paid, but their % still count.
+            and total update as you go. A branch's Completion and LTP are the average of its technicians, each counted the same.
+            Trainees and Condition 4 technicians don't count.
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap justify-end shrink-0">
@@ -1777,7 +1777,7 @@ export function BranchManagerCommissionTab() {
           <div className="mt-1 text-2xl font-bold tabular-nums">
             {stats.counted}
             {stats.trainees > 0 && <span className="text-sm font-medium text-amber-300"> · {stats.trainees} trainee{stats.trainees === 1 ? "" : "s"} excluded</span>}
-            {stats.condition4 > 0 && <span className="text-sm font-medium text-red-300"> · {stats.condition4} Condition 4 (tickets not counted)</span>}
+            {stats.condition4 > 0 && <span className="text-sm font-medium text-red-300"> · {stats.condition4} Condition 4 left out</span>}
           </div>
         </div>
       </div>
@@ -2021,7 +2021,7 @@ export function BranchManagerCommissionTab() {
               <th className={`${th} text-right`}>Completion</th>
               <th className={`${th} text-right`}>LTP</th>
               <th className={`${th} text-right`}>Tickets</th>
-              <th className={`${th} text-left`} title="Each technician's own numbers. Condition 4: their tickets aren't paid, but their % still count in the branch's. The commission is paid on the branch's Condition.">Condition</th>
+              <th className={`${th} text-left`} title="Each technician's own numbers. Condition 4 is left out of the branch. The commission is paid on the branch's Condition.">Condition</th>
               <th className={`${th} text-right`} title="The technician's own Condition rate × their tickets. The commission is paid on the branch's Condition.">Total</th>
               <th className={`${th} text-left`}>Note</th>
               <th className={th} />
@@ -2082,7 +2082,7 @@ export function BranchManagerCommissionTab() {
                         <div className={`${line} text-[11px] text-muted-foreground`}>
                           <span>
                             {r?.counted ?? 0} counted{r && r.trainees > 0 ? <span className="text-amber-300"> · {r.trainees} trainee{r.trainees === 1 ? "" : "s"}</span> : null}
-                            {r && r.condition4 > 0 ? <span className="text-red-300"> · {r.condition4} Condition 4</span> : null}
+                            {r && r.condition4 > 0 ? <span className="text-red-300"> · {r.condition4} Condition 4 left out</span> : null}
                           </span>
                         </div>
                       </td>
@@ -2167,7 +2167,7 @@ export function BranchManagerCommissionTab() {
                                     {own.length === 0 ? (
                                       <span className="text-xs text-muted-foreground/60" title={v.isTrainee ? "Trainees don't count in the commission" : "Waiting for a Completion %"}>—</span>
                                     ) : first && rule ? (
-                                      tierBadge(first.tier, `${rule.rule}: ${rule.rate}. This technician's own numbers — ${leftOut ? "their tickets aren't paid, but their % still count in the branch's" : "the commission is paid on the branch's Condition"}.`)
+                                      tierBadge(first.tier, `${rule.rule}: ${rule.rate}. This technician's own numbers — ${leftOut ? "left out of the branch (% and tickets)" : "the commission is paid on the branch's Condition"}.`)
                                     ) : (
                                       weekBadges(own.map((c) => c.tier))
                                     )}
@@ -2183,7 +2183,7 @@ export function BranchManagerCommissionTab() {
                                 </td>
                                 <td className={td}>
                                   <div className={`${line} flex-wrap gap-x-3 text-[11px]`}>
-                                    {leftOut && <span className="text-red-300" title="No commission for these tickets. Their Completion and LTP still count in the branch's, so a low week can't raise the branch's Condition.">Tickets not counted</span>}
+                                    {leftOut && <span className="text-red-300">Not counted in the branch</span>}
                                     {first?.noLtp && <span className="text-amber-300">LTP % is blank (counted as 0%)</span>}
                                   </div>
                                 </td>

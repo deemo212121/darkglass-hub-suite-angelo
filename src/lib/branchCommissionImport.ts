@@ -369,7 +369,7 @@ export function planImport(sheets: Array<{ name: string; rows: unknown[][] }>, c
     if (l.techs.length === 0) warn("No technician on this line matched — only the branch's details (tickets, flags, Paid) import.");
     if (l.ltpPct === null) warn("No LTP % on this line.");
 
-    // Same calculation as the tab: a Condition 4 technician's % count, their tickets don't.
+    // Same calculation as the tab: Condition 4 technicians are left out of the branch.
     const numbers = l.techs.map((t) => ({ completionPct: t.completionPct, ltpPct: l.ltpPct ?? 0, completedTickets: 0, isTrainee: false }));
     const tier = branchCommission(numbers);
     if (x.calcTickets !== null) {
@@ -386,7 +386,7 @@ export function planImport(sheets: Array<{ name: string; rows: unknown[][] }>, c
     if (l.tickets !== null && l.techs.length > 0) {
       l.appAmount = branchCommission(numbers, l.tickets).earned;
       const out4 = l.techs.filter((_, i) => techCondition(numbers[i])?.tier === 4).map((t) => t.profileName);
-      if (out4.length > 0 && out4.length < l.techs.length) warn(`${out4.join(", ")}: Condition 4, so their tickets aren't paid. Make sure the ${l.tickets} tickets don't include theirs.`);
+      if (out4.length > 0 && out4.length < l.techs.length) warn(`${out4.join(", ")}: Condition 4, left out of the branch. Make sure the ${l.tickets} tickets don't include theirs.`);
       if (l.sheetAmount !== null && Math.abs(l.appAmount - l.sheetAmount) > 0.009) {
         warn(`The app works this out as ${l.appAmount.toFixed(2)} (Condition ${tier.tier}); the sheet says ${l.sheetAmount.toFixed(2)}.`);
       }
