@@ -12,9 +12,10 @@
  *   Manager → branches) — with the branch's Condition and Total Earned.
  * - Technicians: grouped by branch under its manager, each with their own
  *   Completion % / LTP % / completed tickets typed in by hand, and a
- *   Regular / Trainee pick. A trainee doesn't count in the bonus.
- * A branch's numbers are rolled up live from its non-trainee technicians
- * (branchCommissionTech.ts rollUpBranch) and tiered by
+ *   Regular / Trainee pick. Each one's own Condition shows beside their
+ *   numbers. Trainees and Condition 4 technicians don't count in the bonus.
+ * A branch's numbers are rolled up live from the technicians that count
+ * (branchCommissionTech.ts branchCommission) and tiered by
  * resolveCommissionTier — never stored, so they can't drift from the policy.
  * No payroll integration yet.
  *
@@ -50,6 +51,11 @@ import {
   tallyKey,
   isTechTallyMissingError,
   rollUpBranch,
+  branchCommission,
+  roundPct,
+  pctText,
+  techCondition,
+  techTotal,
   type TechCommissionRow,
 } from "@/lib/supabase/branchCommissionTech";
 import { getSeniorBranchManagerAssignments, type SbmBranchAssignment } from "@/lib/supabase/seniorBranchManagerAssignments";
@@ -145,7 +151,7 @@ function currentMonthBounds(): { start: string; end: string } {
 
 // A branch has numbers once any counted tech has something typed in.
 function hasNumbers(r: BranchResult | undefined): r is BranchResult {
-  return !!r && r.counted > 0 && (r.completedTickets > 0 || r.completionPct > 0 || r.ltpPct > 0 || r.ticketsFromBranch);
+  return !!r && (r.counted > 0 || r.allCondition4) && (r.completedTickets > 0 || r.completionPct > 0 || r.ltpPct > 0 || r.ticketsFromBranch);
 }
 const money = (n: number) => `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const nameOf = (p: ProfileRow) => p.display_name || p.email || "";
@@ -717,7 +723,7 @@ export function BranchManagerCommissionTab() {
     if (items.length === 0) return 0;
     const total = items.reduce((s2, x) => s2 + x.w, 0);
     const v = total > 0 ? items.reduce((s2, x) => s2 + x.pct * x.w, 0) / total : items.reduce((s2, x) => s2 + x.pct, 0) / items.length;
-    return Math.round(v * 10) / 10;
+    return roundPct(v);
   };
   // Combined view: a technician's weeks added up (tickets) and blended (%).
   const techValues = (t: ProfileRow, slot = "", key = "") => {
@@ -735,6 +741,20 @@ export function BranchManagerCommissionTab() {
     };
   };
 
+  // The technician's own Condition and total — one per week with numbers when weeks are combined.
+  const techConditions = (t: ProfileRow, slot: string, key: string) => {
+    const values = combined
+      ? weekData.map((w) => valuesIn(w.rows, t, branchKeyAt(t, w.start) === key ? "" : key))
+      : [valuesIn(rowsByProfileId, t, slot)];
+    return values.flatMap((v) => { const c = techCondition(v); return c ? [{ tier: c.tier, noLtp: v.ltpPct <= 0, total: techTotal(v) }] : []; });
+  };
+  // Combined weeks: each week at its own Condition, then added up.
+  const techEarned = (t: ProfileRow, slot: string, key: string): number | null => {
+    if (techValues(t, slot, key).isTrainee) return null;
+    const totals = techConditions(t, slot, key).flatMap((c) => (c.total === null ? [] : [c.total]));
+    return totals.length === 0 ? null : totals.reduce((a, b) => a + b, 0);
+  };
+
   const resultsFor = (rows: Map<string, TechCommissionRow>, bps: Map<string, BranchPeriodRow>, start: string) => {
     const map = new Map<string, BranchResult>();
     // Each week counts people under the branch they were on that week.
@@ -742,11 +762,8 @@ export function BranchManagerCommissionTab() {
     for (const e of entriesAt(start, rows)) inThisWeek.set(e.key, [...(inThisWeek.get(e.key) ?? []), e]);
     const keys = new Set<string>([...techsByBranch.keys(), ...inThisWeek.keys(), ...[...branchesOfManager.values()].flat()]);
     for (const key of keys) {
-      const rolled = rollUpBranch((inThisWeek.get(key) ?? []).map((e) => valuesIn(rows, e.t, e.slot)));
-      const override = bps.get(key)?.ticketsOverride ?? null;
-      const roll = override === null ? rolled : { ...rolled, completedTickets: override };
-      const tier = resolveCommissionTier(roll.completionPct, roll.ltpPct);
-      map.set(key, { ...roll, ...tier, ticketsFromBranch: override !== null, earned: roll.counted === 0 ? 0 : tier.ratePerTicket * roll.completedTickets });
+      const bp = bps.get(key);
+      map.set(key, branchCommission((inThisWeek.get(key) ?? []).map((e) => valuesIn(rows, e.t, e.slot)), bp?.ticketsOverride ?? null, bp?.paidAt ?? null));
     }
     return map;
   };
@@ -762,13 +779,17 @@ export function BranchManagerCommissionTab() {
       const withNumbers = weeks.filter((x) => hasNumbers(x.r));
       const completionPct = blendPct(withNumbers.map((x) => ({ pct: x.r.completionPct, w: x.r.completedTickets })));
       const ltpPct = blendPct(withNumbers.map((x) => ({ pct: x.r.ltpPct, w: x.r.completedTickets })));
-      const tier = resolveCommissionTier(completionPct, ltpPct);
+      const allCondition4 = withNumbers.length > 0 && withNumbers.every((x) => x.r.allCondition4);
+      const tier = allCondition4 ? resolveCommissionTier(0, 0) : resolveCommissionTier(completionPct, ltpPct);
       map.set(key, {
         completionPct,
         ltpPct,
         completedTickets: weeks.reduce((s2, x) => s2 + x.r.completedTickets, 0),
         counted: Math.max(0, ...weeks.map((x) => x.r.counted)),
         trainees: Math.max(0, ...weeks.map((x) => x.r.trainees)),
+        condition4: Math.max(0, ...weeks.map((x) => x.r.condition4)),
+        condition4Tickets: weeks.reduce((s2, x) => s2 + x.r.condition4Tickets, 0),
+        allCondition4,
         ...tier,
         ticketsFromBranch: weeks.some((x) => x.r.ticketsFromBranch),
         earned: weeks.reduce((s2, x) => s2 + x.r.earned, 0),
@@ -817,8 +838,12 @@ export function BranchManagerCommissionTab() {
       title: list.length > 0 ? `From ${source}:\n${list.join("\n")}` : `Nothing in ${source} for this branch and period`,
     };
   };
+  // First line of every table cell: as tall as a number box, so names, boxes, badges and amounts sit level.
+  const line = "flex min-h-[30px] items-center";
+  // No up/down arrows inside the number boxes: they pushed the last digit out of view.
+  const numberBox = "glass-input text-sm py-1 rounded-md text-right tabular-nums w-[4.5rem] disabled:opacity-50 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none";
   const autoTag = (title: string) => (
-    <span className="block text-[9px] text-sky-300/80 mt-0.5" title={title}>auto</span>
+    <span className="block px-2 text-[9px] leading-3 text-sky-300" title={title}>auto</span>
   );
   const techBranchKey = (t: ProfileRow) => shownKey(t) ?? normBranch(t.assigned_branch);
 
@@ -840,13 +865,15 @@ export function BranchManagerCommissionTab() {
     let branchesWithNumbers = 0;
     let counted = 0;
     let trainees = 0;
+    let condition4 = 0;
     for (const key of managedKeys) {
       const r = branchResult.get(key);
       if (hasNumbers(r)) branchesWithNumbers++;
       counted += r?.counted ?? 0;
       trainees += r?.trainees ?? 0;
+      condition4 += r?.condition4 ?? 0;
     }
-    return { branchesWithNumbers, branches: managedKeys.size, counted, trainees };
+    return { branchesWithNumbers, branches: managedKeys.size, counted, trainees, condition4 };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [managedKeys, branchResult]);
 
@@ -1226,22 +1253,36 @@ export function BranchManagerCommissionTab() {
       </span>
     );
   const combinedYesNo = (key: string, field: "flashTech" | "damages", v: boolean | null) => {
-    if (v !== null) return yesNoText(v);
-    const auto = autoOf(key, field);
-    return auto ? <span title={auto.title}>{yesNoText(auto.yes)}{autoTag(auto.title)}</span> : yesNoText(null);
+    const auto = v === null ? autoOf(key, field) : null;
+    return (
+      <div title={auto?.title}>
+        <div className={line}>{yesNoText(auto ? auto.yes : v)}</div>
+        {auto && autoTag(auto.title)}
+      </div>
+    );
+  };
+  const combinedDamage = (key: string, count: number | null) => {
+    const auto = count === null ? autoOf(key, "damageCount") : null;
+    return (
+      <div title={auto?.title}>
+        <div className={`${line} justify-end px-2 tabular-nums`}>{count ?? auto?.count ?? "—"}</div>
+        {auto && autoTag(auto.title)}
+      </div>
+    );
   };
   const yesNoValue = (v: boolean | null | undefined) => (v === true ? "yes" : v === false ? "no" : "");
   const yesNoSelect = (key: string, field: "flashTech" | "damages", typed: boolean | null | undefined) => {
     const auto = typed === null || typed === undefined ? autoOf(key, field) : null;
     const value = auto ? auto.yes : typed;
     return (
-    <div className="inline-flex flex-col items-start">
+    <div>
+    <div className={line}>
     <select
       value={auto ? "" : yesNoValue(value)}
       title={auto ? `${auto.title}\n\nPick Yes or No to set it yourself.` : undefined}
       onChange={(e) => void saveBranchField(key, { [field]: e.target.value === "" ? null : e.target.value === "yes" }, field)}
       disabled={branchPeriodMissing || isPaid(key) || savingBranch !== null}
-      className={`glass-input !w-auto text-[11px] py-0.5 px-2 rounded-full font-semibold disabled:opacity-60 ${
+      className={`glass-input !w-auto text-[11px] py-0.5 pl-2 pr-7 rounded-full font-semibold disabled:opacity-60 ${
         value === true ? "!bg-rose-500/20 !border-rose-400/50 text-rose-200" : value === false ? "!bg-emerald-500/15 !border-emerald-400/40 text-emerald-200" : "text-muted-foreground"
       }`}
     >
@@ -1249,6 +1290,7 @@ export function BranchManagerCommissionTab() {
       <option value="no">No</option>
       <option value="yes">Yes</option>
     </select>
+    </div>
     {auto && autoTag(auto.title)}
     </div>
     );
@@ -1256,7 +1298,7 @@ export function BranchManagerCommissionTab() {
   const branchNumberInput = (key: string, field: "damageCount" | "ticketsOverride", value: number | null | undefined, placeholder: string) => {
     const auto = field === "damageCount" && (value === null || value === undefined) ? autoOf(key, "damageCount") : null;
     return (
-    <div className="inline-flex flex-col items-end">
+    <div className="flex flex-col items-end">
     <input
       key={`${key}:${field}:${value ?? ""}:${periodStart}:${periodEnd}`}
       type="number"
@@ -1273,7 +1315,7 @@ export function BranchManagerCommissionTab() {
       }}
       onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
       disabled={branchPeriodMissing || isPaid(key) || savingBranch !== null}
-      className={`glass-input text-sm py-1 px-2 rounded-md text-right tabular-nums w-[4.5rem] disabled:opacity-50 ${auto ? "placeholder:text-sky-200/80" : ""}`}
+      className={`${numberBox} px-2 ${auto ? "placeholder:text-sky-200/80" : ""}`}
     />
     {auto && autoTag(auto.title)}
     </div>
@@ -1281,9 +1323,9 @@ export function BranchManagerCommissionTab() {
   };
 
   const handleNumberBlur = (tech: ProfileRow, field: NumberField, rawValue: string, slot = "") => {
-    const value = Math.max(0, field === "completedTickets" ? Math.round(Number(rawValue) || 0) : Number(rawValue) || 0);
+    const value = Math.max(0, field === "completedTickets" ? Math.round(Number(rawValue) || 0) : roundPct(Number(rawValue) || 0));
     const saved = originalRowsRef.current.get(tallyKey(tech.id, slot));
-    if (saved ? saved[field] === value : value === 0) return;
+    if (saved ? roundPct(saved[field]) === value : value === 0) return;
     void saveTechField(tech, field, value, slot);
   };
   // A second branch this week, added by hand (saved as that branch's row, blank numbers).
@@ -1378,30 +1420,36 @@ export function BranchManagerCommissionTab() {
     setHistoryMenuOpen(false);
   };
 
-  const th = "px-4 py-2.5 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase whitespace-nowrap";
+  // The BM table and the technicians table share their first 7 columns, so BM ↔ Tech, Completion,
+  // LTP, Tickets, Condition and Total line up. cqw = the panel's width: the columns grow with the
+  // page (or when zoomed out), the same in both tables even when only one has a scrollbar.
+  const sharedCols = ["max(160px, 14.5cqw)", "max(112px, 9.6cqw)", "max(96px, 8cqw)", "max(96px, 8cqw)", "max(96px, 8cqw)", "max(118px, 9.6cqw)", "max(108px, 9.4cqw)"]
+    .map((width, i) => <col key={i} style={{ width }} />);
+  const td = "px-3 py-2 align-top";
+  const th = "px-3 py-2.5 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase whitespace-nowrap";
 
   const numberInput = (tech: ProfileRow, field: NumberField, value: number, hidden: boolean, slot = "", branchKey = techBranchKey(tech)) => {
     const saving = savingKey === `${tech.id}|${slot}:${field}`;
     const locked = isPaid(branchKey);
-    if (hidden) return <span className="text-xs text-muted-foreground/60">—</span>;
+    if (hidden) return <div className={`${line} justify-end px-2 text-xs text-muted-foreground/60`}>—</div>;
     return (
-      <div className="inline-flex items-center justify-end gap-1">
+      <div className={`${line} relative justify-end gap-1`}>
         {saving && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />}
         <input
           key={`${tech.id}|${slot}:${field}:${value}:${periodStart}:${periodEnd}`}
           type="number"
-          step={field === "completedTickets" ? "1" : "0.1"}
+          step={field === "completedTickets" ? "1" : "0.01"}
           min="0"
           max={field === "completedTickets" ? undefined : "100"}
-          defaultValue={value === 0 ? "" : value}
-          placeholder="0"
+          defaultValue={value === 0 ? "" : field === "completedTickets" ? value : value.toFixed(2)}
+          placeholder={field === "completedTickets" ? "0" : "0.00"}
           onBlur={(e) => handleNumberBlur(tech, field, e.target.value, slot)}
           onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
           disabled={saving || migrationMissing || locked || combined}
           title={combined ? "Combined weeks are view-only — pick one week to edit" : locked ? "This branch is marked Paid for this period — undo Paid to change it" : undefined}
-          className="glass-input text-sm py-1 px-2 rounded-md text-right tabular-nums w-[4.5rem] disabled:opacity-50"
+          className={`${numberBox} ${field === "completedTickets" ? "px-2" : "pl-1 pr-5"}`}
         />
-        <span className={`text-xs text-muted-foreground w-3 ${field === "completedTickets" ? "invisible" : ""}`}>%</span>
+        {field !== "completedTickets" && <span className="pointer-events-none absolute right-1.5 text-xs text-muted-foreground">%</span>}
       </div>
     );
   };
@@ -1413,10 +1461,27 @@ export function BranchManagerCommissionTab() {
     </span>
   );
 
+  // Combined weeks: one small badge per week.
+  const weekBadges = (tiers: CommissionTier[]) => (
+    <span className="inline-flex items-center gap-1 flex-wrap" title="Each week's own Condition">
+      {tiers.map((t, i) => (
+        <span key={i} className={`inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${TIER_BADGE_CLASSES[t]}`}>C{t}</span>
+      ))}
+    </span>
+  );
+
+  // Under a branch's Tickets: what a Condition 4 technician took out — or may still be in a typed-in branch total.
+  const condition4Note = (r: BranchResult) =>
+    r.condition4 === 0 ? null : r.ticketsFromBranch ? (
+      <span className="block text-[9px] text-amber-300" title="This ticket count was typed in for the whole branch. Condition 4 technicians don't count, so make sure their tickets aren't in it.">check: {r.condition4} Condition 4</span>
+    ) : r.condition4Tickets > 0 ? (
+      <span className="block text-[9px] text-red-300" title="Tickets of Condition 4 technicians — left out of the branch">{r.condition4Tickets} not counted</span>
+    ) : null;
+
   // "Change BM" under a branch in the BM table (one week at a time).
   const changeBmLink = (key: string) =>
     !combined && !bmWeeksMissing && !assignmentsMissing && !isPaid(key) ? (
-      <button type="button" onClick={() => openBmModal(key)} className="block text-[10px] text-sky-300 hover:text-sky-200 mt-0.5">Change BM</button>
+      <button type="button" onClick={() => openBmModal(key)} className="-mt-1 block text-[10px] text-sky-300 hover:text-sky-200">Change BM</button>
     ) : null;
   const noBmRow = (key: string, ui: number) => {
                   const r = branchResult.get(key);
@@ -1424,48 +1489,49 @@ export function BranchManagerCommissionTab() {
                   const cb = combined ? combinedBranch(key) : null;
                   return (
                     <tr key={`nobm:${key}`} className={`border-b border-white/10 ${ui % 2 === 1 ? "bg-white/[0.02]" : ""}`}>
-                      <td className="px-4 py-2.5 whitespace-nowrap">
-                        <div className="text-xs italic text-amber-300/80">No branch manager</div>
+                      <td className={`${td} pl-5`}>
+                        <div className={`${line} text-xs italic text-amber-300/80`}>No branch manager</div>
                       </td>
-                      <td className="px-4 py-2.5 text-xs whitespace-nowrap">
-                        {labelOf(key)}
+                      <td className={`${td} text-xs`}>
+                        <div className={line}>{labelOf(key)}</div>
                         {changeBmLink(key)}
-                        {bp?.note && <div className="text-[10px] text-amber-200/80 mt-0.5 max-w-[14rem] whitespace-normal">{bp.note}</div>}
+                        {bp?.note && <div className="mt-0.5 break-words text-[10px] text-amber-300">{bp.note}</div>}
                       </td>
                       {hasNumbers(r) && r ? (
                         <>
-                          <td className="px-4 py-2.5 text-right tabular-nums">{r.completionPct}%</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums">{r.ltpPct}%</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums">{r.completedTickets}</td>
-                          <td className="px-4 py-2.5">{combined ? null : tierBadge(r.tier, r.label)}</td>
+                          <td className={td}><div className={`${line} justify-end tabular-nums`}>{pctText(r.completionPct)}</div></td>
+                          <td className={td}><div className={`${line} justify-end tabular-nums`}>{pctText(r.ltpPct)}</div></td>
+                          <td className={`${td} text-right`}>
+                            <div className={`${line} justify-end px-2 tabular-nums`}>{r.completedTickets}</div>
+                            {condition4Note(r)}
+                          </td>
+                          <td className={td}>{combined ? null : <div className={line}>{tierBadge(r.tier, r.label)}</div>}</td>
                         </>
                       ) : (
                         <>
-                          <td colSpan={2} className="px-4 py-2.5 text-xs text-muted-foreground/70">
-                            {(branchResult.get(key)?.counted ?? 0) === 0 ? "No counted technicians at this branch" : "Waiting for numbers"}
+                          <td colSpan={2} className={td}>
+                            <div className={`${line} justify-end text-right text-xs text-muted-foreground/70`}>
+                              {(branchResult.get(key)?.counted ?? 0) === 0 ? "No counted technicians at this branch" : "Waiting for numbers"}
+                            </div>
                           </td>
-                          <td className="px-4 py-2.5" />
-                          <td className="px-4 py-2.5" />
+                          <td className={td} />
+                          <td className={td} />
                         </>
                       )}
-                      <td className="px-4 py-2.5 text-right whitespace-nowrap" title="No BM / SBM has this branch, so this commission is not paid to anyone and is left out of the totals. Shown so you can see what the branch would have earned.">
+                      <td className={`${td} text-right`} title="No BM / SBM has this branch, so this commission is not paid to anyone and is left out of the totals. Shown so you can see what the branch would have earned.">
                         {hasNumbers(r) && r ? (
                           <>
-                            <div className="font-mono tabular-nums text-emerald-300/50">{money(r.earned)}</div>
-                            <div className="text-[10px] text-amber-300/80">would earn · no BM, not paid</div>
+                            <div className={`${line} justify-end font-mono tabular-nums text-emerald-300 opacity-60`}>{money(r.earned)}</div>
+                            <div className="-mt-1 text-[10px] leading-3 text-amber-300/80">would earn · no BM, not paid</div>
                           </>
                         ) : (
-                          <span className="text-[11px] text-muted-foreground/70" title="No Completion % / LTP % / tickets entered for this branch yet (it has no Branch Manager, so it would not be paid anyway)">No data entered</span>
+                          <div className={`${line} justify-end text-[11px] text-muted-foreground/70`} title="No Completion % / LTP % / tickets entered for this branch yet (it has no Branch Manager, so it would not be paid anyway)">No data entered</div>
                         )}
                       </td>
-                      <td className="px-4 py-2.5">{cb ? combinedYesNo(key, "flashTech", cb.flashTech) : yesNoSelect(key, "flashTech", bp?.flashTech)}</td>
-                      <td className="px-4 py-2.5">{cb ? combinedYesNo(key, "damages", cb.damages) : yesNoSelect(key, "damages", bp?.damages)}</td>
-                      <td className="px-4 py-2.5 text-right tabular-nums">
-                        {cb
-                          ? cb.damageCount ?? (autoOf(key, "damageCount") ? <span title={autoOf(key, "damageCount")!.title}>{autoOf(key, "damageCount")!.count}{autoTag(autoOf(key, "damageCount")!.title)}</span> : "—")
-                          : branchNumberInput(key, "damageCount", bp?.damageCount, "—")}
-                      </td>
-                      <td className="px-4 py-2.5 text-xs text-muted-foreground/60">—</td>
+                      <td className={td}>{cb ? combinedYesNo(key, "flashTech", cb.flashTech) : yesNoSelect(key, "flashTech", bp?.flashTech)}</td>
+                      <td className={td}>{cb ? combinedYesNo(key, "damages", cb.damages) : yesNoSelect(key, "damages", bp?.damages)}</td>
+                      <td className={`${td} text-right`}>{cb ? combinedDamage(key, cb.damageCount) : branchNumberInput(key, "damageCount", bp?.damageCount, "—")}</td>
+                      <td className={`${td} pr-5`}><div className={`${line} text-xs text-muted-foreground/60`}>—</div></td>
                     </tr>
                   );
 };
@@ -1512,8 +1578,8 @@ export function BranchManagerCommissionTab() {
         <div>
           <h2 className="font-semibold text-base">Branch Commission</h2>
           <p className="text-xs text-muted-foreground mt-1 max-w-xl">
-            Per-ticket commission for each branch a manager runs. Enter technicians' numbers below — trainees don't count — and
-            each branch's Condition and total update as you go.
+            Per-ticket commission for each branch a manager runs. Enter technicians' numbers below — trainees and Condition 4
+            technicians don't count — and each branch's Condition and total update as you go.
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap justify-end shrink-0">
@@ -1683,7 +1749,7 @@ export function BranchManagerCommissionTab() {
       {/* Period at a glance */}
       <div className="px-5 py-4 grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] px-4 py-3">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/80">Total commission</div>
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">Total commission</div>
           <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-300">{money(grandTotal)}</div>
           <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
             Paid <span className="text-emerald-300 font-semibold">{money(paidTotal)}</span> · Unpaid <span className="text-amber-300 font-semibold">{money(grandTotal - paidTotal)}</span>
@@ -1710,6 +1776,7 @@ export function BranchManagerCommissionTab() {
           <div className="mt-1 text-2xl font-bold tabular-nums">
             {stats.counted}
             {stats.trainees > 0 && <span className="text-sm font-medium text-amber-300"> · {stats.trainees} trainee{stats.trainees === 1 ? "" : "s"} excluded</span>}
+            {stats.condition4 > 0 && <span className="text-sm font-medium text-red-300"> · {stats.condition4} Condition 4 left out</span>}
           </div>
         </div>
       </div>
@@ -1742,11 +1809,19 @@ export function BranchManagerCommissionTab() {
       </div>
 
       {/* Summary — one line per manager per branch */}
-      <div className="overflow-x-auto border-t border-white/10">
-        <table className="w-full text-sm">
+      <div className="@container border-t border-white/10">
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[1180px] table-fixed text-sm">
+          <colgroup>
+            {sharedCols}
+            <col style={{ width: "max(84px, 6.6cqw)" }} />
+            <col style={{ width: "max(84px, 6.6cqw)" }} />
+            <col style={{ width: "max(108px, 8.4cqw)" }} />
+            <col />
+          </colgroup>
           <thead className="sticky top-0 z-10">
             <tr className="border-b border-white/10 bg-slate-900">
-              <th className={`${th} text-left`}>BM Name</th>
+              <th className={`${th} pl-5 text-left`}>BM Name</th>
               <th className={`${th} text-left`}>Branch</th>
               <th className={`${th} text-right`}>Completion</th>
               <th className={`${th} text-right`}>LTP</th>
@@ -1756,7 +1831,7 @@ export function BranchManagerCommissionTab() {
               <th className={`${th} text-left`}>Flash tech</th>
               <th className={`${th} text-left`}>Damages</th>
               <th className={`${th} text-right`}>Total damage</th>
-              <th className={`${th} text-left`}>Status</th>
+              <th className={`${th} pr-5 text-left`}>Status</th>
             </tr>
           </thead>
           <tbody>
@@ -1778,61 +1853,57 @@ export function BranchManagerCommissionTab() {
                       return (
                         <tr key={key ?? "none"} className={`${band} border-b ${last ? "border-white/10" : "border-white/5"}`}>
                           {i === 0 && (
-                            <td className="px-4 py-2.5 align-top whitespace-nowrap" rowSpan={lines.length}>
-                              <div className="font-semibold">{nameOf(m)}</div>
-                              <div className="text-[10px] text-muted-foreground mt-0.5 flex items-center gap-1.5">{roleOf(m)}{deactivatedNote(m)}</div>
+                            <td className={`${td} pl-5`} rowSpan={lines.length}>
+                              <div className={`${line} py-1 font-semibold leading-tight`}>{nameOf(m)}</div>
+                              <div className="-mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">{roleOf(m)}{deactivatedNote(m)}</div>
                             </td>
                           )}
-                          <td className="px-4 py-2.5 text-xs whitespace-nowrap">
-                            {key ? labelOf(key) : <span className="text-muted-foreground italic">No branch assigned</span>}
+                          <td className={`${td} text-xs`}>
+                            <div className={line}>{key ? labelOf(key) : <span className="text-muted-foreground italic">No branch assigned</span>}</div>
                             {key && changeBmLink(key)}
-                            {key && bp?.note && <div className="text-[10px] text-amber-200/80 mt-0.5 max-w-[14rem] whitespace-normal">{bp.note}</div>}
+                            {key && bp?.note && <div className="mt-0.5 break-words text-[10px] text-amber-300">{bp.note}</div>}
                           </td>
                           {key && hasNumbers(r) && r ? (
                             <>
-                              <td className="px-4 py-2.5 text-right tabular-nums">{r.completionPct}%</td>
-                              <td className="px-4 py-2.5 text-right tabular-nums">{r.ltpPct}%</td>
-                              <td className="px-4 py-2.5 text-right">
-                                <div className="inline-flex flex-col items-end gap-0.5">
+                              <td className={td}><div className={`${line} justify-end tabular-nums`}>{pctText(r.completionPct)}</div></td>
+                              <td className={td}><div className={`${line} justify-end tabular-nums`}>{pctText(r.ltpPct)}</div></td>
+                              <td className={`${td} text-right`}>
+                                <div className="flex flex-col items-end gap-0.5">
                                   {combined ? (
-                                    <span className="tabular-nums">{r.completedTickets}</span>
+                                    <div className={`${line} px-2 tabular-nums`}>{r.completedTickets}</div>
                                   ) : (
                                     branchNumberInput(key, "ticketsOverride", bp?.ticketsOverride, String(r.ticketsFromBranch ? "" : r.completedTickets))
                                   )}
                                   <span className="text-[9px] text-muted-foreground">{combined ? `${r.weeks ?? 0} weeks added up` : r.ticketsFromBranch ? "branch total" : "techs added up"}</span>
+                                  {condition4Note(r)}
                                 </div>
                               </td>
-                              <td className="px-4 py-2.5">
-                                {combined ? (
-                                  <span className="inline-flex items-center gap-1 flex-wrap" title="Each week's own Condition">
-                                    {(r.weekTiers ?? []).map((t, wi) => (
-                                      <span key={wi} className={`inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${TIER_BADGE_CLASSES[t]}`}>C{t}</span>
-                                    ))}
-                                  </span>
-                                ) : (
-                                  tierBadge(r.tier, r.label)
-                                )}
+                              <td className={td}>
+                                <div className={line}>
+                                {combined ? weekBadges(r.weekTiers ?? []) : tierBadge(r.tier, r.label)}
+                                </div>
                               </td>
-                              <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap text-emerald-300">{money(r.earned)}</td>
+                              <td className={td}><div className={`${line} justify-end font-mono font-semibold tabular-nums text-emerald-300`}>{money(r.earned)}</div></td>
                             </>
                           ) : (
                             <>
-                              <td colSpan={2} className="px-4 py-2.5 text-xs text-muted-foreground/70">
-                                {!key ? "" : (r?.counted ?? 0) === 0 ? "No counted technicians at this branch" : "Waiting for numbers"}
+                              <td colSpan={2} className={td}>
+                                <div className={`${line} justify-end text-right text-xs text-muted-foreground/70`}>
+                                  {!key ? "" : (r?.counted ?? 0) === 0 ? "No counted technicians at this branch" : "Waiting for numbers"}
+                                </div>
                               </td>
-                              <td className="px-4 py-2.5 text-right">{key && !combined ? branchNumberInput(key, "ticketsOverride", bp?.ticketsOverride, "0") : null}</td>
-                              <td className="px-4 py-2.5" />
-                              <td className="px-4 py-2.5 text-right font-mono text-muted-foreground/60">—</td>
+                              <td className={`${td} text-right`}>{key && !combined ? branchNumberInput(key, "ticketsOverride", bp?.ticketsOverride, "0") : null}</td>
+                              <td className={td} />
+                              <td className={td}><div className={`${line} justify-end font-mono text-muted-foreground/60`}>—</div></td>
                             </>
                           )}
-                          <td className="px-4 py-2.5">{cb && key ? combinedYesNo(key, "flashTech", cb.flashTech) : key ? yesNoSelect(key, "flashTech", bp?.flashTech) : null}</td>
-                          <td className="px-4 py-2.5">{cb && key ? combinedYesNo(key, "damages", cb.damages) : key ? yesNoSelect(key, "damages", bp?.damages) : null}</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums">
-                            {cb && key
-                              ? cb.damageCount ?? (autoOf(key, "damageCount") ? <span title={autoOf(key, "damageCount")!.title}>{autoOf(key, "damageCount")!.count}{autoTag(autoOf(key, "damageCount")!.title)}</span> : "—")
-                              : key ? branchNumberInput(key, "damageCount", bp?.damageCount, "—") : null}
+                          <td className={td}>{cb && key ? combinedYesNo(key, "flashTech", cb.flashTech) : key ? yesNoSelect(key, "flashTech", bp?.flashTech) : null}</td>
+                          <td className={td}>{cb && key ? combinedYesNo(key, "damages", cb.damages) : key ? yesNoSelect(key, "damages", bp?.damages) : null}</td>
+                          <td className={`${td} text-right`}>
+                            {!key ? null : cb ? combinedDamage(key, cb.damageCount) : branchNumberInput(key, "damageCount", bp?.damageCount, "—")}
                           </td>
-                          <td className="px-4 py-2.5 whitespace-nowrap">
+                          <td className={`${td} pr-5`}>
+                            <div className={line}>
                             {!key ? null : combined ? (
                               <span
                                 className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
@@ -1871,14 +1942,15 @@ export function BranchManagerCommissionTab() {
                                 {savingBranch === `${key}:paid` ? <Loader2 className="h-3 w-3 animate-spin" /> : null} Mark as Paid
                               </button>
                             )}
+                            </div>
                           </td>
                         </tr>
                       );
                     })}
                     {lines.length > 1 && (
                       <tr className={`${band} border-b border-white/10`}>
-                        <td colSpan={6} className="px-4 py-1.5 text-right text-[11px] text-muted-foreground">{nameOf(m)} · {lines.length} branches</td>
-                        <td className="px-4 py-1.5 text-right font-mono font-bold tabular-nums whitespace-nowrap">{money(managerTotal(m))}</td>
+                        <td colSpan={6} className="px-3 py-1.5 text-right text-[11px] text-muted-foreground">{nameOf(m)} · {lines.length} branches</td>
+                        <td className="px-3 py-1.5 text-right font-mono font-bold tabular-nums whitespace-nowrap">{money(managerTotal(m))}</td>
                         <td colSpan={4} />
                       </tr>
                     )}
@@ -1888,7 +1960,7 @@ export function BranchManagerCommissionTab() {
             )}
             {idleManagers.length > 0 && (
               <tr className="border-b border-white/10">
-                <td colSpan={11} className="px-4 py-2 text-[11px] text-muted-foreground">
+                <td colSpan={11} className="px-5 py-2 text-[11px] text-muted-foreground">
                   No branch this week (not listed): {idleManagers.map((m) => `${nameOf(m)}${m.is_active ? "" : " (deactivated)"}`).join(", ")}
                 </td>
               </tr>
@@ -1897,105 +1969,126 @@ export function BranchManagerCommissionTab() {
           {(managers.length > 0 || unmanagedKeys.length > 0) && (
             <tfoot className="sticky bottom-0">
               <tr className="border-t border-white/10 bg-slate-900">
-                <td className="px-4 py-3 font-semibold" colSpan={6}>{combined ? `Total commission for ${tickedWeeks.length} weeks` : "Total commission for period"}</td>
-                <td className="px-4 py-3 text-right font-mono font-bold tabular-nums text-emerald-300 whitespace-nowrap">{money(grandTotal)}</td>
-                <td colSpan={4} className="px-4 py-3 text-[11px] text-muted-foreground tabular-nums">
+                <td className="px-3 py-3 pl-5 font-semibold" colSpan={6}>{combined ? `Total commission for ${tickedWeeks.length} weeks` : "Total commission for period"}</td>
+                <td className="px-3 py-3 text-right font-mono font-bold tabular-nums text-emerald-300 whitespace-nowrap">{money(grandTotal)}</td>
+                <td colSpan={4} className="px-3 py-3 text-[11px] text-muted-foreground tabular-nums">
                   Paid {money(paidTotal)} · Unpaid {money(grandTotal - paidTotal)}
                 </td>
               </tr>
               {noBmTotal > 0 && (
                 <tr className="bg-slate-900">
-                  <td className="px-4 pb-3 text-xs text-muted-foreground" colSpan={6}>Not paid: branches with no Branch Manager (would have earned)</td>
-                  <td className="px-4 pb-3 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">{money(noBmTotal)}</td>
-                  <td colSpan={4} className="px-4 pb-3 text-[11px] text-muted-foreground">Not in the total above</td>
+                  <td className="px-3 pb-3 pl-5 text-xs text-muted-foreground" colSpan={6}>Not paid: branches with no Branch Manager (would have earned)</td>
+                  <td className="px-3 pb-3 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">{money(noBmTotal)}</td>
+                  <td colSpan={4} className="px-3 pb-3 text-[11px] text-muted-foreground">Not in the total above</td>
                 </tr>
               )}
             </tfoot>
           )}
         </table>
       </div>
+      </div>
     </div>
 
     {/* Technicians — grouped by branch, under its manager */}
     <div className="panel p-0 overflow-hidden mt-4">
-      <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5">
-        <span className="text-xs text-muted-foreground">
-          {notListed.filter((x) => x.main === null).length} people with a technician or manager role aren't on the list
-        </span>
+      <div className="flex items-center justify-between gap-3 border-b border-white/10 px-5 py-2.5">
+        <div className="text-xs text-muted-foreground">
+          <p>Each technician's Condition and Total use their own numbers. The manager is paid on the branch's Condition, so the technicians' totals can add up to a different amount.</p>
+          <p className="mt-0.5 text-[11px]">{notListed.filter((x) => x.main === null).length} people with a technician or manager role aren't on the list</p>
+        </div>
         <button
           type="button"
           disabled={combined}
           onClick={() => setPersonModal({ mode: "add", branchKey: "" })}
-          className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
         >
           <Plus className="h-3.5 w-3.5" /> Add technician
         </button>
       </div>
+      <div className="@container">
       <div className="overflow-x-auto max-h-[75vh] overflow-y-auto">
-        <table className="w-full text-sm">
+        <table className="w-full min-w-[980px] table-fixed text-sm">
+          <colgroup>
+            {sharedCols}
+            <col />
+            <col style={{ width: 56 }} />
+          </colgroup>
           <thead className="sticky top-0 z-10">
             <tr className="border-b border-white/10 bg-slate-900">
-              <th className={`${th} text-left`}>Tech</th>
+              <th className={`${th} pl-5 text-left`}>Tech</th>
               <th className={`${th} text-left`}>Counts as</th>
-              <th className={`${th} text-right`}>Completion Ratio</th>
-              <th className={`${th} text-right`}>LTP %</th>
+              <th className={`${th} text-right`}>Completion</th>
+              <th className={`${th} text-right`}>LTP</th>
               <th className={`${th} text-right`}>Tickets</th>
-              <th className={`${th} text-center w-12`} />
+              <th className={`${th} text-left`} title="Each technician's own numbers. Condition 4 is left out of the branch. The commission is paid on the branch's Condition.">Condition</th>
+              <th className={`${th} text-right`} title="The technician's own Condition rate × their tickets. The commission is paid on the branch's Condition.">Total</th>
+              <th className={`${th} text-left`}>Note</th>
+              <th className={th} />
             </tr>
           </thead>
           <tbody>
             {techGroups.length === 0 ? (
-              <tr><td colSpan={6} className="px-4 py-10 text-center text-muted-foreground text-sm">No one currently holds a Technician-tier role.</td></tr>
+              <tr><td colSpan={9} className="px-4 py-10 text-center text-muted-foreground text-sm">No one currently holds a Technician-tier role.</td></tr>
             ) : (
               techGroups.map((g) => {
                 const techs = techsByBranch.get(g.key) ?? [];
                 const r = branchResult.get(g.key);
                 const unmanaged = g.managerNames.length === 0;
+                const shown = !unmanaged && hasNumbers(r) && r ? r : null;
+                const ownTotals = techs.reduce((sum, e) => sum + (techEarned(e.t, e.slot, g.key) ?? 0), 0);
                 return (
                   <Fragment key={g.key || "none"}>
                     <tr className="border-b border-white/10 bg-white/[0.04]">
-                      <td colSpan={6} className="px-4 py-2">
-                        <div className="flex items-center gap-x-3 gap-y-1 flex-wrap">
+                      <td colSpan={2} className={`${td} pl-5`}>
+                        <div className={`${line} gap-3`}>
                           <span className="font-semibold">{labelOf(g.key)}</span>
-                          <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                            BM:
-                            <select
-                              value={(() => { const v = bmPickAt(g.key, lastViewStart)?.v; return v && managers.some((m) => m.id === v) ? v : ""; })()}
-                              onChange={(e) => (bmWeeksMissing ? void saveManagerPick(g.key, e.target.value) : openBmModal(g.key, e.target.value))}
-                              disabled={!g.key || assignmentsMissing || savingAssign !== null || isPaid(g.key) || (combined && !bmWeeksMissing)}
-                              title={g.key ? "Whose commission this branch counts toward (Branch Commission only — profiles and Approval Chain don't change)" : "Technicians with no branch can't be given a manager"}
-                              className={`glass-input !w-auto text-[11px] py-0.5 px-1.5 rounded-md disabled:opacity-50 ${unmanaged ? "text-amber-300 border-amber-500/40" : "text-slate-200"}`}
-                            >
-                              <option value="">
-                                {autoManagerNamesOf(g.key).length > 0 ? `${autoManagerNamesOf(g.key).join(", ")} (from profiles / Approval Chain)` : "No manager — not counted in any commission"}
-                              </option>
-                              {(bmWeeksMissing ? managers : bmCandidates).map((m) => (
-                                <option key={m.id} value={m.id}>{nameOf(m)} — {roleOf(m)}{m.is_active ? "" : " (deactivated)"}</option>
-                              ))}
-                            </select>
-                            {savingAssign === `branch:${g.key}` && <Loader2 className="h-3 w-3 animate-spin text-slate-400" />}
-                          </span>
-                          <span className="text-[11px] text-muted-foreground">
-                            {r?.counted ?? 0} counted{r && r.trainees > 0 ? <span className="text-amber-300"> · {r.trainees} trainee{r.trainees === 1 ? "" : "s"}</span> : null}
-                          </span>
                           {g.key && !combined && (
                             <button type="button" onClick={() => setPersonModal({ mode: "add", branchKey: g.key })} className="inline-flex items-center gap-0.5 text-[11px] text-sky-300 hover:text-sky-200">
                               <Plus className="h-3 w-3" /> Add
                             </button>
                           )}
-                          {!unmanaged && hasNumbers(r) && r && (
-                            <span className="ml-auto flex items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
-                              <span>Completion <span className="text-slate-200 font-semibold">{r.completionPct}%</span></span>
-                              <span>LTP <span className="text-slate-200 font-semibold">{r.ltpPct}%</span></span>
-                              {tierBadge(r.tier, r.label)}
-                            </span>
-                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                          BM:
+                        <select
+                          value={(() => { const v = bmPickAt(g.key, lastViewStart)?.v; return v && managers.some((m) => m.id === v) ? v : ""; })()}
+                          onChange={(e) => (bmWeeksMissing ? void saveManagerPick(g.key, e.target.value) : openBmModal(g.key, e.target.value))}
+                          disabled={!g.key || assignmentsMissing || savingAssign !== null || isPaid(g.key) || (combined && !bmWeeksMissing)}
+                          title={g.key ? "Whose commission this branch counts toward (Branch Commission only — profiles and Approval Chain don't change)" : "Technicians with no branch can't be given a manager"}
+                          className={`glass-input !w-auto min-w-0 truncate text-[11px] py-0.5 pl-2 pr-7 rounded-md disabled:opacity-50 ${unmanaged ? "text-amber-300 border-amber-500/40" : "text-slate-200"}`}
+                        >
+                          <option value="">
+                            {autoManagerNamesOf(g.key).length > 0 ? `${autoManagerNamesOf(g.key).join(", ")} (from profiles / Approval Chain)` : "No manager — not counted in any commission"}
+                          </option>
+                          {(bmWeeksMissing ? managers : bmCandidates).map((m) => (
+                            <option key={m.id} value={m.id}>{nameOf(m)} — {roleOf(m)}{m.is_active ? "" : " (deactivated)"}</option>
+                          ))}
+                        </select>
+                          {savingAssign === `branch:${g.key}` && <Loader2 className="h-3 w-3 animate-spin text-slate-400" />}
+                        </div>
+                      </td>
+                      <td className={td}>{shown && <div className={`${line} justify-end font-semibold tabular-nums`}>{pctText(shown.completionPct)}</div>}</td>
+                      <td className={td}>{shown && <div className={`${line} justify-end font-semibold tabular-nums`}>{pctText(shown.ltpPct)}</div>}</td>
+                      <td className={td}>{shown && <div className={`${line} justify-end px-2 font-semibold tabular-nums`}>{shown.completedTickets}</div>}</td>
+                      <td className={td}>{shown && <div className={line}>{combined ? weekBadges(shown.weekTiers ?? []) : tierBadge(shown.tier, shown.label)}</div>}</td>
+                      <td className={`${td} text-right`}>
+                        {shown && <div className={`${line} justify-end font-mono font-semibold tabular-nums text-emerald-300`} title="The branch's commission: its Condition rate × its tickets">{money(shown.earned)}</div>}
+                        {shown && ownTotals !== shown.earned && (
+                          <div className="-mt-1 text-[10px] tabular-nums text-muted-foreground" title="The technicians' own totals below, added up. For comparison only — the manager is paid the branch's amount above.">techs: {money(ownTotals)}</div>
+                        )}
+                      </td>
+                      <td colSpan={2} className={`${td} pr-5`}>
+                        <div className={`${line} text-[11px] text-muted-foreground`}>
+                          <span>
+                            {r?.counted ?? 0} counted{r && r.trainees > 0 ? <span className="text-amber-300"> · {r.trainees} trainee{r.trainees === 1 ? "" : "s"}</span> : null}
+                            {r && r.condition4 > 0 ? <span className="text-red-300"> · {r.condition4} Condition 4 left out</span> : null}
+                          </span>
                         </div>
                       </td>
                     </tr>
                     {techs.length === 0 && (
                       <tr className="border-b border-white/5">
-                        <td colSpan={6} className="px-4 py-2 pl-7 text-xs text-muted-foreground">No technicians this week</td>
+                        <td colSpan={9} className="px-3 py-2 pl-8 text-xs text-muted-foreground">No technicians this week</td>
                       </tr>
                     )}
                     {techs.map((e) => {
@@ -2005,14 +2098,14 @@ export function BranchManagerCommissionTab() {
                       const savingTrainee = savingKey === `${t.id}|${e.slot}:isTrainee`;
                       return (
                         <tr key={`${t.id}|${e.slot}`} className={`border-b border-white/5 hover:bg-white/[0.03] ${v.isTrainee ? "bg-amber-500/[0.03]" : ""}`}>
-                          <td className="px-4 py-2 pl-7 whitespace-nowrap">
+                          <td className={`${td} pl-8`}>
                             {(() => {
                               const own = branchKeyAt(t, periodStart);
                               const moved = e.slot === "" && isTechRole(t) && !!own && own !== normBranch(t.assigned_branch);
                               const added = (e.slot === "" && !isTechRole(t)) || (e.slot !== "" && !e.flash);
                               return (
                                 <>
-                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                  <div className={`${line} flex-wrap gap-x-1.5 gap-y-0.5 py-1 leading-tight`}>
                                     <span className={v.isTrainee || !t.is_active ? "text-muted-foreground" : "font-medium"}>{nameOf(t)}</span>
                                     {deactivatedNote(t)}
                                     {e.flash && tag(e.slot !== "" && own ? `${e.flash} · from ${labelOf(own)}` : e.flash, "purple", "Flash Tech Calendar trip")}
@@ -2020,11 +2113,11 @@ export function BranchManagerCommissionTab() {
                                     {moved && tag("Moved", "blue", `Assigned Branch: ${t.assigned_branch || "none"}`)}
                                   </div>
                                   {e.days && (
-                                    <div className="text-[10px] text-slate-400" title={e.slot === "" ? "Days here this week — the rest are on the Flash Tech trip" : "Days at this branch this week (Flash Tech trip)"}>
+                                    <div className="-mt-1 text-[10px] text-slate-400" title={e.slot === "" ? "Days here this week — the rest are on the Flash Tech trip" : "Days at this branch this week (Flash Tech trip)"}>
                                       {e.slot === "" ? "Here " : "Flash "}{e.days}
                                     </div>
                                   )}
-                                  <div className="mt-0.5 flex items-center gap-2 text-[10px] text-muted-foreground">
+                                  <div className={`${e.days ? "mt-0.5" : "-mt-1"} flex items-center gap-2 text-[10px] text-muted-foreground`}>
                                     <span>{roleOf(t)}</span>
                                     {!combined && e.slot === "" && !isPaid(g.key) && (
                                       <button type="button" onClick={() => setPersonModal({ mode: "move", person: t })} disabled={savingAssign !== null} className="text-sky-300 hover:text-sky-200 disabled:opacity-40">
@@ -2042,13 +2135,13 @@ export function BranchManagerCommissionTab() {
                               );
                             })()}
                           </td>
-                          <td className="px-4 py-2">
-                            <div className="flex items-center gap-1.5">
+                          <td className={td}>
+                            <div className={`${line} gap-1.5`}>
                               <select
                                 value={v.isTrainee ? "trainee" : "regular"}
                                 onChange={(ev) => void saveTechField(t, "isTrainee", ev.target.value === "trainee", e.slot)}
                                 disabled={savingTrainee || migrationMissing || isPaid(g.key) || combined}
-                                className={`glass-input text-xs py-1 px-2 rounded-md disabled:opacity-50 ${v.isTrainee ? "text-amber-300 border-amber-500/40" : ""}`}
+                                className={`glass-input text-xs py-1 pl-2 pr-7 rounded-md disabled:opacity-50 ${v.isTrainee ? "text-amber-300 border-amber-500/40" : ""}`}
                               >
                                 <option value="regular">Regular</option>
                                 <option value="trainee">Trainee</option>
@@ -2056,19 +2149,58 @@ export function BranchManagerCommissionTab() {
                               {savingTrainee && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />}
                             </div>
                           </td>
-                          <td className="px-4 py-2 text-right">{numberInput(t, "completionPct", v.completionPct, v.isTrainee, e.slot, g.key)}</td>
-                          <td className="px-4 py-2 text-right">{numberInput(t, "ltpPct", v.ltpPct, v.isTrainee, e.slot, g.key)}</td>
-                          <td className="px-4 py-2 text-right">{numberInput(t, "completedTickets", v.completedTickets, v.isTrainee, e.slot, g.key)}</td>
-                          <td className="px-2 py-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => void openRowHistory(t, e.slot)}
-                              disabled={!row || combined}
-                              title={row ? "View change history" : "Nothing saved yet for this period"}
-                              className="inline-flex items-center justify-center rounded-md p-1.5 text-slate-500 hover:text-white hover:bg-white/10 disabled:opacity-20 disabled:cursor-not-allowed"
-                            >
-                              <HistoryIcon className="h-3.5 w-3.5" />
-                            </button>
+                          <td className={td}>{numberInput(t, "completionPct", v.completionPct, v.isTrainee, e.slot, g.key)}</td>
+                          <td className={td}>{numberInput(t, "ltpPct", v.ltpPct, v.isTrainee, e.slot, g.key)}</td>
+                          <td className={td}>{numberInput(t, "completedTickets", v.completedTickets, v.isTrainee, e.slot, g.key)}</td>
+                          {(() => {
+                            const own = v.isTrainee ? [] : techConditions(t, e.slot, g.key);
+                            const total = techEarned(t, e.slot, g.key);
+                            const first = combined ? undefined : own[0];
+                            const rule = first && TIER_RULES.find((x) => x.tier === first.tier);
+                            // Not on a branch paid before the rule: it was still counted there.
+                            const leftOut = first?.tier === 4 && (r?.condition4 ?? 0) > 0;
+                            return (
+                              <>
+                                <td className={td}>
+                                  <div className={line}>
+                                    {own.length === 0 ? (
+                                      <span className="text-xs text-muted-foreground/60" title={v.isTrainee ? "Trainees don't count in the commission" : "Waiting for a Completion %"}>—</span>
+                                    ) : first && rule ? (
+                                      tierBadge(first.tier, `${rule.rule}: ${rule.rate}. This technician's own numbers — ${leftOut ? "left out of the branch (% and tickets)" : "the commission is paid on the branch's Condition"}.`)
+                                    ) : (
+                                      weekBadges(own.map((c) => c.tier))
+                                    )}
+                                  </div>
+                                </td>
+                                <td className={td}>
+                                  <div
+                                    className={`${line} justify-end tabular-nums ${total === null ? "" : "font-mono"} ${total ? "" : "text-muted-foreground/60"}`}
+                                    title={total === null ? undefined : combined ? "Each week's own Condition rate × that week's tickets, added up" : `Own Condition: ${rule?.rate} × ${v.completedTickets} tickets`}
+                                  >
+                                    {total === null ? "—" : money(total)}
+                                  </div>
+                                </td>
+                                <td className={td}>
+                                  <div className={`${line} flex-wrap gap-x-3 text-[11px]`}>
+                                    {leftOut && <span className="text-red-300">Not counted in the branch</span>}
+                                    {first?.noLtp && <span className="text-amber-300">LTP % is blank (counted as 0%)</span>}
+                                  </div>
+                                </td>
+                              </>
+                            );
+                          })()}
+                          <td className={`${td} pr-5`}>
+                            <div className={`${line} justify-end`}>
+                              <button
+                                type="button"
+                                onClick={() => void openRowHistory(t, e.slot)}
+                                disabled={!row || combined}
+                                title={row ? "View change history" : "Nothing saved yet for this period"}
+                                className="inline-flex items-center justify-center rounded-md p-1.5 text-slate-500 hover:text-white hover:bg-white/10 disabled:opacity-20 disabled:cursor-not-allowed"
+                              >
+                                <HistoryIcon className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2079,6 +2211,7 @@ export function BranchManagerCommissionTab() {
             )}
           </tbody>
         </table>
+      </div>
       </div>
     </div>
 
@@ -2101,7 +2234,7 @@ export function BranchManagerCommissionTab() {
             <p className="text-[11px] text-muted-foreground">Week of {periodStart}. Branch Commission only — profiles and Approval Chain don't change.</p>
             <label className="block text-xs text-slate-300">
               Branch manager
-              <select value={bmModal.to} onChange={(ev) => setBmModal({ ...bmModal, to: ev.target.value })} className="glass-input mt-1 w-full rounded-md px-2 py-1.5 text-sm">
+              <select value={bmModal.to} onChange={(ev) => setBmModal({ ...bmModal, to: ev.target.value })} className="glass-input mt-1 w-full rounded-md py-1.5 pl-2 pr-8 text-sm">
                 <option value="">{auto.length > 0 ? `Auto — ${auto.join(", ")} (from profiles / Approval Chain)` : "Auto — no manager (not counted)"}</option>
                 {bmCandidates.map((m) => (
                   <option key={m.id} value={m.id}>{nameOf(m)} — {roleOf(m)}{m.is_active ? "" : " (deactivated)"}</option>
@@ -2191,7 +2324,7 @@ export function BranchManagerCommissionTab() {
 
             <label className="block text-xs text-slate-300">
               {isMove ? "Move to" : "Branch"}
-              <select value={branch} onChange={(ev) => setPmBranch(ev.target.value)} className="glass-input mt-1 w-full rounded-md px-2 py-1.5 text-sm">
+              <select value={branch} onChange={(ev) => setPmBranch(ev.target.value)} className="glass-input mt-1 w-full rounded-md py-1.5 pl-2 pr-8 text-sm">
                 {isMove ? (
                   <option value="">{isTechRole(person!) ? `Assigned Branch (${person!.assigned_branch || "none"})` : "Take off the list"}</option>
                 ) : (
@@ -2236,7 +2369,7 @@ export function BranchManagerCommissionTab() {
         </div>
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
           {trendLoading && <Loader2 className="h-4 w-4 animate-spin text-slate-400" />}
-          <select value={trendBranch} onChange={(e) => setTrendBranch(e.target.value)} className="glass-input !w-auto text-sm py-1.5 px-2 rounded-md">
+          <select value={trendBranch} onChange={(e) => setTrendBranch(e.target.value)} className="glass-input !w-auto text-sm py-1.5 pl-2 pr-8 rounded-md">
             {trendBranchOptions.length === 0 && <option value="">No branches yet</option>}
             {trendBranchOptions.map((k) => (
               <option key={k} value={k}>{labelOf(k)}</option>
@@ -2255,7 +2388,7 @@ export function BranchManagerCommissionTab() {
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
               <XAxis dataKey="periodLabel" tick={{ fontSize: 10, fill: "#94a3b8" }} />
               <YAxis tick={{ fontSize: 10, fill: "#94a3b8" }} domain={[0, 100]} unit="%" />
-              <Tooltip contentStyle={{ background: "#ffffff", border: "1px solid #cbd5e1", borderRadius: 6, color: "#0f172a", fontSize: 12, fontWeight: 600 }} />
+              <Tooltip formatter={(v) => pctText(Number(v))} contentStyle={{ background: "#ffffff", border: "1px solid #cbd5e1", borderRadius: 6, color: "#0f172a", fontSize: 12, fontWeight: 600 }} />
               <Legend wrapperStyle={{ fontSize: 9, color: "#94a3b8" }} />
               <Line type="monotone" dataKey="Completion %" stroke="#34d399" strokeWidth={1.5} dot={{ r: 2 }} />
               <Line type="monotone" dataKey="LTP %" stroke="#fb7185" strokeWidth={1.5} dot={{ r: 2 }} />

@@ -361,8 +361,8 @@ export function BranchCommissionImportModal(props: {
                     <td className="py-1.5 pr-3 whitespace-nowrap">{l.week} <span className="text-muted-foreground">{l.periodStart ? `${shortDate(l.periodStart)}–${shortDate(l.periodEnd)}` : ""}</span></td>
                     <td className="py-1.5 pr-3 whitespace-nowrap">{l.branchLabel}</td>
                     <td className="py-1.5 pr-3 whitespace-nowrap">{l.bmName}</td>
-                    <td className="py-1.5 pr-3">{l.techs.map((t) => <div key={t.profileId} className="whitespace-nowrap">{t.profileName} · {t.completionPct}%</div>)}</td>
-                    <td className="py-1.5 pr-3 text-right tabular-nums">{l.ltpPct === null ? "—" : `${l.ltpPct}%`}</td>
+                    <td className="py-1.5 pr-3">{l.techs.map((t) => <div key={t.profileId} className="whitespace-nowrap">{t.profileName} · {t.completionPct.toFixed(2)}%</div>)}</td>
+                    <td className="py-1.5 pr-3 text-right tabular-nums">{l.ltpPct === null ? "—" : `${l.ltpPct.toFixed(2)}%`}</td>
                     <td className="py-1.5 pr-3 text-right tabular-nums">{l.tickets ?? "—"}</td>
                     <td className="py-1.5 pr-3 text-right tabular-nums">{money(l.sheetAmount)}</td>
                     <td className={`py-1.5 pr-3 text-right tabular-nums ${l.appAmount !== null && l.sheetAmount !== null && Math.abs(l.appAmount - l.sheetAmount) > 0.009 ? "text-amber-300 font-semibold" : ""}`}>{money(l.appAmount)}</td>
