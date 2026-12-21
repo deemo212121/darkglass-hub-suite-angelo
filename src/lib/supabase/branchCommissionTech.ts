@@ -2,8 +2,9 @@
  * Branch Commission, per technician (migration 0417). Finance types each
  * technician's Completion % / LTP % / completed tickets for a pay period and
  * can mark them as a trainee for it. A branch's numbers come from its
- * technicians — trainees and Condition 4 left out (rollUpBranch) — and feed the same Condition policy
- * (branchManagerCommission.ts resolveCommissionTier) for whoever manages it.
+ * technicians (rollUpBranch: no trainees, and no tickets of Condition 4
+ * technicians) and feed the same Condition policy (branchManagerCommission.ts
+ * resolveCommissionTier) for whoever manages it.
  */
 import { supabase } from "./client";
 import { resolveCommissionTier, type CommissionTierResult } from "./branchManagerCommission";
@@ -136,9 +137,9 @@ export const roundPct = (n: number) => Math.round(n * 100) / 100;
 export const pctText = (n: number) => `${n.toFixed(2)}%`;
 
 /**
- * The Condition one technician's own numbers fall into. Condition 4 leaves
- * them out of the branch (rollUpBranch); otherwise it's shown for reference —
- * the commission is paid on the branch's Condition. Null for a trainee, or
+ * The Condition one technician's own numbers fall into. Condition 4 takes
+ * their tickets out of the branch (rollUpBranch); otherwise it's shown for
+ * reference — the commission is paid on the branch's Condition. Null for a trainee, or
  * until a Completion % is typed in (blank would otherwise read as 0% = Condition 4).
  */
 export function techCondition(t: { completionPct: number; ltpPct: number; isTrainee: boolean }): CommissionTierResult | null {
@@ -146,12 +147,12 @@ export function techCondition(t: { completionPct: number; ltpPct: number; isTrai
 }
 
 /**
- * Since then a Condition 4 technician is left out of their branch and % are
- * kept to 2 decimals. The amount isn't stored when a branch is marked Paid,
+ * Since then a Condition 4 technician's tickets are left out of their branch
+ * and % are kept to 2 decimals. The amount isn't stored when a branch is marked Paid,
  * so branches paid before it are still worked out the old way — what was
  * paid doesn't change on screen.
  */
-export const CONDITION4_LEFT_OUT_SINCE = "2026-12-21T17:21:00Z";
+export const CONDITION4_LEFT_OUT_SINCE = "2026-12-21T19:15:00Z";
 const paidTheOldWay = (paidAt: string | null | undefined) => !!paidAt && Date.parse(paidAt) < Date.parse(CONDITION4_LEFT_OUT_SINCE);
 
 type TechNumbers = { completionPct: number; ltpPct: number; completedTickets: number; isTrainee: boolean };
@@ -170,13 +171,13 @@ export interface BranchRollUp {
   completionPct: number;
   ltpPct: number;
   completedTickets: number;
-  /** Technicians counted (no trainees, no Condition 4). */
+  /** Technicians whose tickets count (no trainees, no Condition 4). */
   counted: number;
   trainees: number;
-  /** Condition 4 technicians left out, and the tickets typed in for them. */
+  /** Condition 4 technicians, and their tickets that were left out. */
   condition4: number;
   condition4Tickets: number;
-  /** Everyone with numbers is Condition 4: the % are theirs, the branch earns nothing. */
+  /** Everyone with numbers is Condition 4: the branch earns nothing. */
   allCondition4: boolean;
 }
 
@@ -194,7 +195,12 @@ function averages(techs: TechNumbers[], round: (n: number) => number) {
   return { completionPct: avg((t) => t.completionPct), ltpPct: avg((t) => t.ltpPct), completedTickets };
 }
 
-/** A branch's numbers from its technicians: trainees and Condition 4 technicians are left out completely (% and tickets). */
+/**
+ * A branch's numbers from its technicians. Trainees are left out completely.
+ * A Condition 4 technician's tickets aren't paid, but their % stay in the
+ * branch's: taking those out too would lift the branch to a better Condition
+ * and pay more because of a bad week (Atlanta 12/6: $400 instead of $200).
+ */
 export function rollUpBranch(techs: TechNumbers[], oldWay = false): BranchRollUp {
   const regular = techs.filter((t) => !t.isTrainee);
   const isOut = (t: TechNumbers) => !oldWay && techCondition(t)?.tier === 4;
@@ -202,8 +208,8 @@ export function rollUpBranch(techs: TechNumbers[], oldWay = false): BranchRollUp
   const counted = regular.filter((t) => !isOut(t));
   const allCondition4 = left.length > 0 && !counted.some((t) => t.completionPct > 0 || t.ltpPct > 0 || t.completedTickets > 0);
   return {
-    ...averages(allCondition4 ? left : counted, oldWay ? (n) => Math.round(n * 10) / 10 : roundPct),
-    ...(allCondition4 ? { completedTickets: 0 } : {}),
+    ...averages(regular, oldWay ? (n) => Math.round(n * 10) / 10 : roundPct),
+    completedTickets: counted.reduce((sum, t) => sum + t.completedTickets, 0),
     counted: counted.length,
     trainees: techs.length - regular.length,
     condition4: left.length,

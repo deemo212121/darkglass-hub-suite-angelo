@@ -7,26 +7,28 @@ const t = (completionPct: number, completedTickets: number, isTrainee = false, l
 const branch = [t(36, 8), t(61.1, 19), t(47.1, 13), t(21.3, 21), t(90, 50, true)];
 
 describe("rollUpBranch", () => {
-  it("leaves out trainees and Condition 4 completely, keeps 2 decimals", () => {
+  it("leaves out trainees, and Condition 4 tickets but not their %; keeps 2 decimals", () => {
     const r = rollUpBranch(branch);
-    expect([r.completionPct, r.ltpPct, r.completedTickets]).toEqual([51.53, 41.08, 40]);
+    expect([r.completionPct, r.ltpPct, r.completedTickets]).toEqual([41.12, 41.08, 40]);
     expect([r.counted, r.trainees, r.condition4, r.condition4Tickets, r.allCondition4]).toEqual([3, 1, 1, 21, false]);
-    expect([pctText(r.completionPct), pctText(63), pctText(0)]).toEqual(["51.53%", "63.00%", "0.00%"]);
+    expect([pctText(r.completionPct), pctText(63), pctText(0)]).toEqual(["41.12%", "63.00%", "0.00%"]);
   });
 });
 
 describe("branchCommission", () => {
   const pay = (...a: Parameters<typeof branchCommission>) => { const r = branchCommission(...a); return [r.tier, r.completedTickets, r.earned]; };
 
-  it("pays on the technicians that are left", () => {
-    expect(pay(branch)).toEqual([1, 40, 400]);
+  it("Condition 4 tickets aren't paid, and leaving them out doesn't raise the branch's Condition", () => {
+    expect(pay(branch)).toEqual([2, 40, 200]);
+    // Atlanta 12/6–12/12, as typed in the app.
+    expect(pay([t(36.8, 8), t(61.1, 19), t(0, 0, false, 0), t(47.1, 13), t(21.03, 21)])).toEqual([2, 40, 200]);
   });
 
   it("a branch paid before the rule keeps the amount it was paid", () => {
     const before = new Date(Date.parse(CONDITION4_LEFT_OUT_SINCE) - 1000).toISOString();
     const after = new Date(Date.parse(CONDITION4_LEFT_OUT_SINCE) + 1000).toISOString();
     expect(pay(branch, null, before)).toEqual([2, 61, 305]);
-    expect(pay(branch, null, after)).toEqual([1, 40, 400]);
+    expect(pay(branch, null, after)).toEqual([2, 40, 200]);
   });
 
   it("only Condition 4 technicians: Condition 4, nothing paid, even if their average or a typed-in total would pay", () => {
@@ -36,7 +38,7 @@ describe("branchCommission", () => {
   });
 
   it("a typed-in branch total is used as is; no numbers earns nothing", () => {
-    expect(pay(branch, 55)).toEqual([1, 55, 550]);
+    expect(pay(branch, 55)).toEqual([2, 55, 275]);
     expect([pay([])[2], pay([t(0, 0, false, 0)])[2]]).toEqual([0, 0]);
   });
 });
