@@ -5447,32 +5447,37 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
             </div>}
 
             {/* Summary cards — scoped to the active nation (US or PH), not
-                the combined US total. */}
+                the combined US total, and to the table's filters (Department,
+                Role, Reg. Hours, Rate, Not reviewed, search): the same rows
+                as the table and its Total row. */}
             {(() => {
-              const displayTotal = techScoped
+              const allTotal = techScoped
                 ? displayRows.reduce((s, r) => s + r.grossPayUSD, 0)
                 : effectiveCurrency === "USD" ? totalUSOfficePayroll : totalPHPayroll;
+              const filtered = visibleRows.length !== displayRows.length;
+              const displayTotal = visibleTotalUSD;
               return (
                 <div className="grid gap-2 grid-cols-2 lg:grid-cols-4">
                   <div className="bg-slate-900/50 border border-white/10 rounded-lg p-3">
                     <p className="text-xs text-slate-400 mb-1">Total Payroll (Period)</p>
                     <p className="text-xl font-bold text-green-300">{fmt(displayTotal)}</p>
+                    {filtered && <p className="text-xs text-slate-500 mt-1">Filtered · all: {fmt(allTotal)}</p>}
                   </div>
                   <div className="bg-slate-900/50 border border-white/10 rounded-lg p-3">
                     <p className="text-xs text-slate-400 mb-1">Employees</p>
-                    <p className="text-xl font-bold text-blue-300">{displayRows.length}</p>
-                    <p className="text-xs text-slate-500 mt-1">Active in {effectiveCurrency === "USD" ? "US" : "PH"}</p>
+                    <p className="text-xl font-bold text-blue-300">{visibleRows.length}</p>
+                    <p className="text-xs text-slate-500 mt-1">{filtered ? `Filtered · ${displayRows.length} in ` : "Active in "}{effectiveCurrency === "USD" ? "US" : "PH"}</p>
                   </div>
                   <div className="bg-slate-900/50 border border-white/10 rounded-lg p-3">
                     <p className="text-xs text-slate-400 mb-1">Overtime Pay</p>
                     <p className="text-xl font-bold text-orange-300">
-                      {fmt(displayRows.reduce((s, r) => s + r.overtimeHours * r.hourlyRateUSD * 1.5, 0))}
+                      {fmt(visibleRows.reduce((s, r) => s + r.overtimeHours * r.hourlyRateUSD * 1.5, 0))}
                     </p>
                   </div>
                   <div className="bg-slate-900/50 border border-white/10 rounded-lg p-3">
                     <p className="text-xs text-slate-400 mb-1">Avg per Employee</p>
                     <p className="text-xl font-bold text-purple-300">
-                      {fmt(displayRows.length > 0 ? displayTotal / displayRows.length : 0)}
+                      {fmt(visibleRows.length > 0 ? displayTotal / visibleRows.length : 0)}
                     </p>
                   </div>
                 </div>
