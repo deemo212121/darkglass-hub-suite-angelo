@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveCommissionTier } from "./branchManagerCommission";
-import { CONDITION4_LEFT_OUT_SINCE, branchCommission, pctText, rollUpBranch, techCondition, techTotal } from "./branchCommissionTech";
+import { CONDITION3_BOTH_MISSED_SINCE, CONDITION4_LEFT_OUT_SINCE, branchCommission, pctText, rollUpBranch, techCondition, techTotal } from "./branchCommissionTech";
 
 const tierOf = (completionPct: number, ltpPct: number, isTrainee = false) => techCondition({ completionPct, ltpPct, isTrainee })?.tier ?? null;
 
@@ -57,6 +57,26 @@ describe("branchCommission", () => {
   it("a typed-in branch total is used as is; no numbers earns nothing", () => {
     expect(pay(branch, 55)).toEqual([2, 55, 275]);
     expect([pay([])[2], pay([t(0, 0, false, 0)])[2]]).toEqual([0, 0]);
+  });
+});
+
+describe("resolveCommissionTier (Dec 22 policy)", () => {
+  const tierAt = (c: number, l: number) => resolveCommissionTier(c, l).tier;
+  const pay = (...a: Parameters<typeof branchCommission>) => { const r = branchCommission(...a); return [r.tier, r.completedTickets, r.earned]; };
+
+  it("both met 1, one missed 2, both missed 3, under 35% / over 70% 4", () => {
+    expect([tierAt(60, 40), tierAt(45, 40), tierAt(60, 55), tierAt(45, 55), tierAt(30, 40), tierAt(60, 75)]).toEqual([1, 2, 2, 3, 4, 4]);
+  });
+
+  it("exactly 50% LTP or 35% Completion is a missed target; 70% LTP isn't Condition 4 yet", () => {
+    expect([tierAt(45, 50), tierAt(35, 60), tierAt(35, 40), tierAt(50, 50), tierAt(45, 49.99), tierAt(45, 70), tierAt(45, 70.01), tierAt(34.99, 40)]).toEqual([3, 3, 2, 2, 2, 3, 4, 4]);
+  });
+
+  it("a branch paid before the change keeps the Condition it was paid with", () => {
+    const at = (ms: number) => new Date(Date.parse(CONDITION3_BOTH_MISSED_SINCE) + ms).toISOString();
+    expect(pay([t(45, 10, false, 50)], null, at(-1000))).toEqual([2, 10, 50]);
+    expect(pay([t(45, 10, false, 50)], null, at(1000))).toEqual([3, 10, 25]);
+    expect(pay([t(45, 10, false, 50)])).toEqual([3, 10, 25]);
   });
 });
 

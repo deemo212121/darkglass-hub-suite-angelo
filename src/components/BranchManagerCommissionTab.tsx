@@ -109,9 +109,9 @@ const TIER_DOT_CLASSES: Record<CommissionTier, string> = {
   4: "bg-red-400",
 };
 const TIER_RULES: { tier: CommissionTier; rule: string; rate: string }[] = [
-  { tier: 1, rule: "Completion ≥ 50% & LTP < 50%", rate: "$10 / ticket" },
-  { tier: 2, rule: "Completion < 50% or LTP ≥ 50%", rate: "$5 / ticket" },
-  { tier: 3, rule: "Completion 35–50% & LTP 50–75%", rate: "$2.50 / ticket" },
+  { tier: 1, rule: "Both met: Completion ≥ 50% & LTP < 50%", rate: "$10 / ticket" },
+  { tier: 2, rule: "One missed: Completion < 50% or LTP ≥ 50%", rate: "$5 / ticket" },
+  { tier: 3, rule: "Both missed: Completion < 50% & LTP ≥ 50%", rate: "$2.50 / ticket" },
   { tier: 4, rule: "Completion < 35% or LTP > 70%", rate: "No commission" },
 ];
 
@@ -1792,6 +1792,9 @@ export function BranchManagerCommissionTab() {
             <span className="font-semibold text-foreground">{r.rate}</span>
           </div>
         ))}
+        <span className="text-[11px] text-muted-foreground" title="Example: Completion 30% and LTP 60% fits Condition 3 and 4, so it's Condition 4. LTP over 70% is always Condition 4.">
+          If more than one fits, the lower-paying one applies.
+        </span>
         <div className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
           Sort
           <div className="inline-flex rounded-md border border-white/10 bg-white/5 p-0.5">

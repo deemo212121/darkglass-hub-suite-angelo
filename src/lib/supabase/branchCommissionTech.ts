@@ -6,7 +6,7 @@
  * resolveCommissionTier) for whoever manages it.
  */
 import { supabase } from "./client";
-import { resolveCommissionTier, type CommissionTierResult } from "./branchManagerCommission";
+import { resolveCommissionTier, type CommissionRules, type CommissionTierResult } from "./branchManagerCommission";
 
 export interface TechCommissionRow {
   id: string;
@@ -152,7 +152,13 @@ export function techCondition(t: { completionPct: number; ltpPct: number; isTrai
  * paid doesn't change on screen.
  */
 export const CONDITION4_LEFT_OUT_SINCE = "2026-12-21T20:30:00Z";
-const paidTheOldWay = (paidAt: string | null | undefined) => !!paidAt && Date.parse(paidAt) < Date.parse(CONDITION4_LEFT_OUT_SINCE);
+/** Since then Condition 3 is "both targets missed" (Dec 22 policy): exactly 50% LTP or 35% Completion count too. */
+export const CONDITION3_BOTH_MISSED_SINCE = "2026-12-22T14:00:00Z";
+const rulesPaidWith = (paidAt: string | null | undefined): CommissionRules => {
+  const at = paidAt ? Date.parse(paidAt) : NaN;
+  if (Number.isNaN(at)) return 2;
+  return at < Date.parse(CONDITION4_LEFT_OUT_SINCE) ? 0 : at < Date.parse(CONDITION3_BOTH_MISSED_SINCE) ? 1 : 2;
+};
 
 type TechNumbers = { completionPct: number; ltpPct: number; completedTickets: number; isTrainee: boolean };
 
@@ -223,9 +229,9 @@ export function rollUpBranch(techs: TechNumbers[], oldWay = false): BranchRollUp
 
 /** One branch, one week: its numbers, Condition and commission. A branch ticket total typed in replaces the technicians' tickets. */
 export function branchCommission(techs: TechNumbers[], ticketsOverride: number | null = null, paidAt: string | null = null) {
-  const oldWay = paidTheOldWay(paidAt);
-  const rolled = rollUpBranch(techs, oldWay);
+  const rules = rulesPaidWith(paidAt);
+  const rolled = rollUpBranch(techs, rules === 0);
   const roll = ticketsOverride === null ? rolled : { ...rolled, completedTickets: ticketsOverride };
-  const tier = roll.allCondition4 ? resolveCommissionTier(0, 0) : resolveCommissionTier(roll.completionPct, roll.ltpPct, oldWay);
+  const tier = roll.allCondition4 ? resolveCommissionTier(0, 0) : resolveCommissionTier(roll.completionPct, roll.ltpPct, rules);
   return { ...roll, ...tier, ticketsFromBranch: ticketsOverride !== null, earned: roll.counted === 0 ? 0 : tier.ratePerTicket * roll.completedTickets };
 }
