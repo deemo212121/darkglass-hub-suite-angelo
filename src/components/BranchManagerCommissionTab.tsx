@@ -24,7 +24,7 @@
  */
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Loader2, History as HistoryIcon, X, ChevronDown, Upload, CheckCircle2, Undo2, Plus } from "lucide-react";
+import { Loader2, History as HistoryIcon, X, ChevronDown, Upload, CheckCircle2, Undo2, Plus, Minus } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { getMyProfileId } from "@/lib/supabase/users";
 import { isAdminOrAboveHolder } from "@/lib/roleLabels";
@@ -58,6 +58,7 @@ import {
   techTotal,
   type TechCommissionRow,
 } from "@/lib/supabase/branchCommissionTech";
+import { branchBreakdown } from "@/lib/branchCommissionBreakdown";
 import { getSeniorBranchManagerAssignments, type SbmBranchAssignment } from "@/lib/supabase/seniorBranchManagerAssignments";
 import { normBranch } from "@/lib/approvalDirectory";
 import {
@@ -109,11 +110,22 @@ const TIER_DOT_CLASSES: Record<CommissionTier, string> = {
   4: "bg-red-400",
 };
 const TIER_RULES: { tier: CommissionTier; rule: string; rate: string }[] = [
-  { tier: 1, rule: "Both met: Completion ≥ 50% & LTP < 50%", rate: "$10 / ticket" },
-  { tier: 2, rule: "One missed: Completion < 50% or LTP ≥ 50%", rate: "$5 / ticket" },
-  { tier: 3, rule: "Both missed: Completion < 50% & LTP ≥ 50%", rate: "$2.50 / ticket" },
-  { tier: 4, rule: "Completion < 35% or LTP > 70%", rate: "No commission" },
+  { tier: 1, rule: "Both targets met", rate: "$10 / ticket" },
+  { tier: 2, rule: "One target missed", rate: "$5 / ticket" },
+  { tier: 3, rule: "Both targets missed", rate: "$2.50 / ticket" },
+  { tier: 4, rule: "Either one: Completion under 35% · LTP over 70%", rate: "No commission" },
 ];
+// The policy as a table: each target in its own column, so no "or" / "and" to read.
+const LEGEND_ROWS: { tier: CommissionTier; completion: string; ltp: string }[] = [
+  { tier: 1, completion: "Met", ltp: "Met" },
+  { tier: 2, completion: "Missed", ltp: "Met" },
+  { tier: 2, completion: "Met", ltp: "Missed" },
+  { tier: 3, completion: "Missed", ltp: "Missed" },
+  { tier: 4, completion: "Under 35%", ltp: "Any" },
+  { tier: 4, completion: "Any", ltp: "Over 70%" },
+];
+const legendCellClass = (v: string) =>
+  v === "Met" ? "text-emerald-300" : v === "Missed" ? "text-amber-300" : v === "Any" ? "text-muted-foreground" : "font-semibold text-red-300";
 
 // Finance pays by week, Sunday–Saturday (their sheet's W1 = 9/27–10/3).
 const isoOf = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -211,7 +223,7 @@ export function BranchManagerCommissionTab() {
   const [weekPicks, setWeekPicks] = useState<Map<string, TechBranchWeek[]>>(new Map());
   const [weekPicksMissing, setWeekPicksMissing] = useState(false);
   // The Add / Move pop-up.
-  const [personModal, setPersonModal] = useState<{ mode: "add"; branchKey: string } | { mode: "move"; person: ProfileRow } | null>(null);
+  const [personModal, setPersonModal] = useState<{ mode: "add"; branchKey: string } | { mode: "move"; person: ProfileRow } | { mode: "remove" } | null>(null);
   const [pmSearch, setPmSearch] = useState("");
   const [pmPersonId, setPmPersonId] = useState("");
   const [pmBranch, setPmBranch] = useState("");
@@ -382,6 +394,8 @@ export function BranchManagerCommissionTab() {
   const [rowHistoryTarget, setRowHistoryTarget] = useState<{ tallyId: string; personName: string } | null>(null);
   const [rowHistoryEntries, setRowHistoryEntries] = useState<HrActivityLogEntry[]>([]);
   const [rowHistoryLoading, setRowHistoryLoading] = useState(false);
+  // The branch whose "how it got its Condition" breakdown is open.
+  const [breakdownKey, setBreakdownKey] = useState<string | null>(null);
 
   // Trend chart — one branch's rolled-up Completion % / LTP % across every saved cut-off.
   const [trendBranch, setTrendBranch] = useState<string>("");
@@ -1129,10 +1143,17 @@ export function BranchManagerCommissionTab() {
 
   // From the week on screen on: a move made on a past week also pins the week after it to the
   // old branch (unless that week has its own pick), so only that week changes.
-  const saveTechBranch = async (tech: ProfileRow, key: string, opts: { onlyThisWeek?: boolean } = {}) => {
-    if (weekPicksMissing) return saveTechBranchAllWeeks(tech, key);
+  // remove: off the list ("") — for technicians too, whose "" otherwise means back to their Assigned Branch.
+  const saveTechBranch = async (tech: ProfileRow, key: string, opts: { onlyThisWeek?: boolean; remove?: boolean } = {}) => {
+    if (weekPicksMissing) {
+      if (opts.remove) {
+        setError("Run migration 0489_branch_commission_tech_branch_weeks.sql in Supabase so someone can be taken off the list.");
+        return;
+      }
+      return saveTechBranchAllWeeks(tech, key);
+    }
     const start = periodStart;
-    const target: string | null = key ? key : isTechRole(tech) ? null : "";
+    const target: string | null = opts.remove ? "" : key ? key : isTechRole(tech) ? null : "";
     const prevRaw = rawPickAt(tech.id, start);
     const prev: string | null = prevRaw ? prevRaw.v : isTechRole(tech) ? null : "";
     const norm = (v: string | null) => (v === null ? normBranch(tech.assigned_branch) : v);
@@ -1478,6 +1499,18 @@ export function BranchManagerCommissionTab() {
       <span className="block text-[9px] text-red-300" title="Tickets of Condition 4 technicians — left out of the branch">{r.condition4Tickets} not counted</span>
     ) : null;
 
+  // A branch's name: click to see how it got its Condition.
+  const branchLink = (key: string, className = "") => (
+    <button
+      type="button"
+      onClick={() => setBreakdownKey(key)}
+      title="See how this branch got its Condition"
+      className={`rounded-sm text-left underline decoration-dotted decoration-1 underline-offset-[3px] hover:text-sky-200 focus-visible:outline focus-visible:outline-1 focus-visible:outline-sky-300 ${className}`}
+    >
+      {labelOf(key)}
+    </button>
+  );
+
   // "Change BM" under a branch in the BM table (one week at a time).
   const changeBmLink = (key: string) =>
     !combined && !bmWeeksMissing && !assignmentsMissing && !isPaid(key) ? (
@@ -1493,7 +1526,7 @@ export function BranchManagerCommissionTab() {
                         <div className={`${line} text-xs italic text-amber-300/80`}>No branch manager</div>
                       </td>
                       <td className={`${td} text-xs`}>
-                        <div className={line}>{labelOf(key)}</div>
+                        <div className={line}>{branchLink(key)}</div>
                         {changeBmLink(key)}
                         {bp?.note && <div className="mt-0.5 break-words text-[10px] text-amber-300">{bp.note}</div>}
                       </td>
@@ -1783,18 +1816,47 @@ export function BranchManagerCommissionTab() {
       </div>
 
       {/* Condition legend */}
-      <div className="px-5 pb-4 flex flex-wrap items-center gap-2">
-        {TIER_RULES.map((r) => (
-          <div key={r.tier} className="inline-flex items-center gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11px]">
-            <span className={`h-2 w-2 rounded-full ${TIER_DOT_CLASSES[r.tier]}`} />
-            <span className="font-semibold">Condition {r.tier}</span>
-            <span className="text-muted-foreground">{r.rule}</span>
-            <span className="font-semibold text-foreground">{r.rate}</span>
+      <div className="px-5 pb-4 flex flex-wrap items-end gap-3">
+        <div>
+          <div className="overflow-x-auto rounded-md border border-white/10 bg-white/[0.03]">
+            <table className="text-[11px]">
+              <thead>
+                <tr className="border-b border-white/10 text-left text-muted-foreground">
+                  <th className="px-3 py-1.5 font-medium" />
+                  <th className="px-3 py-1.5 font-medium"><span className="font-semibold text-foreground">Completion</span> · target at least 50%</th>
+                  <th className="px-3 py-1.5 font-medium"><span className="font-semibold text-foreground">LTP</span> · target under 50%</th>
+                  <th className="px-3 py-1.5 font-medium">Pay</th>
+                </tr>
+              </thead>
+              <tbody>
+                {LEGEND_ROWS.map((r, i) => {
+                  const first = i === 0 || LEGEND_ROWS[i - 1].tier !== r.tier;
+                  const span = LEGEND_ROWS.filter((x) => x.tier === r.tier).length;
+                  const rule = TIER_RULES.find((x) => x.tier === r.tier)!;
+                  const lastOfTier = i === LEGEND_ROWS.length - 1 || LEGEND_ROWS[i + 1].tier !== r.tier;
+                  return (
+                    <tr key={i} className={lastOfTier && i < LEGEND_ROWS.length - 1 ? "border-b border-white/10" : ""}>
+                      {first && (
+                        <td rowSpan={span} className="px-3 py-1 align-middle">
+                          <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-semibold">
+                            <span className={`h-2 w-2 rounded-full ${TIER_DOT_CLASSES[r.tier]}`} />
+                            Condition {r.tier}
+                          </span>
+                        </td>
+                      )}
+                      <td className={`px-3 py-1 ${legendCellClass(r.completion)}`}>{r.completion}</td>
+                      <td className={`px-3 py-1 ${legendCellClass(r.ltp)}`}>{r.ltp}</td>
+                      {first && <td rowSpan={span} className="whitespace-nowrap px-3 py-1 align-middle font-semibold">{rule.rate}</td>}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
-        ))}
-        <span className="text-[11px] text-muted-foreground" title="Example: Completion 30% and LTP 60% fits Condition 3 and 4, so it's Condition 4. LTP over 70% is always Condition 4.">
-          If more than one fits, the lower-paying one applies.
-        </span>
+          <p className="mt-1 text-[11px] text-muted-foreground" title="Example: Completion 30% and LTP 60% fits Condition 3 and 4, so it's Condition 4.">
+            If more than one fits, the lower-paying one applies.
+          </p>
+        </div>
         <div className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
           Sort
           <div className="inline-flex rounded-md border border-white/10 bg-white/5 p-0.5">
@@ -1863,7 +1925,7 @@ export function BranchManagerCommissionTab() {
                             </td>
                           )}
                           <td className={`${td} text-xs`}>
-                            <div className={line}>{key ? labelOf(key) : <span className="text-muted-foreground italic">No branch assigned</span>}</div>
+                            <div className={line}>{key ? branchLink(key) : <span className="text-muted-foreground italic">No branch assigned</span>}</div>
                             {key && changeBmLink(key)}
                             {key && bp?.note && <div className="mt-0.5 break-words text-[10px] text-amber-300">{bp.note}</div>}
                           </td>
@@ -2000,14 +2062,25 @@ export function BranchManagerCommissionTab() {
           <p>Each technician's Condition and Total use their own numbers. The manager is paid on the branch's Condition, so the technicians' totals can add up to a different amount.</p>
           <p className="mt-0.5 text-[11px]">{notListed.filter((x) => x.main === null).length} people with a technician or manager role aren't on the list</p>
         </div>
-        <button
-          type="button"
-          disabled={combined}
-          onClick={() => setPersonModal({ mode: "add", branchKey: "" })}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
-        >
-          <Plus className="h-3.5 w-3.5" /> Add technician
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            disabled={combined}
+            onClick={() => setPersonModal({ mode: "remove" })}
+            title="Take someone off Branch Commission"
+            className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+          >
+            <Minus className="h-3.5 w-3.5" /> Remove technician
+          </button>
+          <button
+            type="button"
+            disabled={combined}
+            onClick={() => setPersonModal({ mode: "add", branchKey: "" })}
+            className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+          >
+            <Plus className="h-3.5 w-3.5" /> Add technician
+          </button>
+        </div>
       </div>
       <div className="@container">
       <div className="overflow-x-auto max-h-[75vh] overflow-y-auto">
@@ -2045,7 +2118,7 @@ export function BranchManagerCommissionTab() {
                     <tr className="border-b border-white/10 bg-white/[0.04]">
                       <td colSpan={2} className={`${td} pl-5`}>
                         <div className={`${line} gap-3`}>
-                          <span className="font-semibold">{labelOf(g.key)}</span>
+                          {g.key ? branchLink(g.key, "font-semibold") : <span className="font-semibold">{labelOf(g.key)}</span>}
                           {g.key && !combined && (
                             <button type="button" onClick={() => setPersonModal({ mode: "add", branchKey: g.key })} className="inline-flex items-center gap-0.5 text-[11px] text-sky-300 hover:text-sky-200">
                               <Plus className="h-3 w-3" /> Add
@@ -2275,7 +2348,88 @@ export function BranchManagerCommissionTab() {
       );
     })()}
 
-    {personModal && (() => {
+    {personModal?.mode === "remove" && (() => {
+      const close = () => { setPersonModal(null); setPmSearch(""); setPmPersonId(""); setPmScope("on"); };
+      const q = pmSearch.trim().toLowerCase();
+      // Everyone on the list this week, by branch.
+      const onList = people
+        .flatMap((p) => { const key = branchKeyAt(p, periodStart); return key === null ? [] : [{ p, key }]; })
+        .sort((a, b) => byBranchLabel(a.key, b.key) || byName(a.p, b.p));
+      const shown = onList.filter(({ p, key }) => !q || `${nameOf(p)} ${roleOf(p)} ${labelOf(key)}`.toLowerCase().includes(q));
+      const picked = onList.find((x) => x.p.id === pmPersonId) ?? null;
+      const own = picked ? rowsByProfileId.get(tallyKey(picked.p.id, "")) : undefined;
+      const hasNumbers = !!own && (own.completionPct > 0 || own.ltpPct > 0 || own.completedTickets > 0);
+      const canSave = !!picked && !isPaid(picked.key) && savingAssign === null;
+      const save = async () => {
+        if (!picked) return;
+        await saveTechBranch(picked.p, "", { onlyThisWeek: pmScope === "week", remove: true });
+        close();
+      };
+      return createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={close}>
+          <div className="w-full max-w-md space-y-3 rounded-xl border border-white/10 bg-slate-900 p-4 shadow-2xl" onClick={(ev) => ev.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">Remove technician</h3>
+              <button type="button" onClick={close} aria-label="Close" className="text-slate-400 hover:text-white"><X className="h-4 w-4" /></button>
+            </div>
+            <p className="text-[11px] text-muted-foreground">Takes them off Branch Commission only. Their profile, pay and Approval Chain don't change, and Add technician puts them back.</p>
+            <div className="space-y-1.5">
+              <input autoFocus value={pmSearch} onChange={(ev) => setPmSearch(ev.target.value)} placeholder="Search name or branch" className="glass-input w-full rounded-md px-2 py-1.5 text-sm" />
+              <div className="max-h-56 overflow-y-auto rounded-md border border-white/10">
+                {shown.length === 0 ? (
+                  <p className="px-3 py-3 text-center text-xs text-muted-foreground">No one found.</p>
+                ) : (
+                  shown.map(({ p: x, key }) => {
+                    const locked = isPaid(key);
+                    return (
+                      <button
+                        key={x.id}
+                        type="button"
+                        disabled={locked}
+                        onClick={() => setPmPersonId(x.id)}
+                        title={locked ? `${labelOf(key)} is marked Paid for this week. Undo Paid first.` : undefined}
+                        className={`flex w-full items-center justify-between gap-2 border-b border-white/5 px-3 py-1.5 text-left text-xs hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-50 ${pmPersonId === x.id ? "bg-rose-500/15" : ""}`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <span className="font-medium text-white">{nameOf(x)}</span>
+                          {deactivatedNote(x)}
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">{labelOf(key)}{locked ? " · Paid" : ""}</span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+            <div className="space-y-1.5 text-xs">
+              <label className="flex items-start gap-2">
+                <input type="radio" checked={pmScope === "on"} onChange={() => setPmScope("on")} className="mt-0.5" />
+                <span><span className="font-semibold text-white">From this week on</span></span>
+              </label>
+              <label className="flex items-start gap-2">
+                <input type="radio" checked={pmScope === "week"} onChange={() => setPmScope("week")} className="mt-0.5" />
+                <span>
+                  <span className="font-semibold text-white">Only this week</span>
+                  <span className="text-muted-foreground"> — back on the list next week</span>
+                </span>
+              </label>
+            </div>
+            {picked && hasNumbers && (
+              <p className="text-[11px] text-amber-300">{nameOf(picked.p)} has numbers this week. They stay saved, but stop counting in {labelOf(picked.key)}.</p>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={close} className="btn text-sm px-3 py-1.5">Cancel</button>
+              <button type="button" disabled={!canSave} onClick={() => void save()} className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-rose-500 disabled:opacity-40">
+                {savingAssign !== null && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Remove{picked ? ` ${nameOf(picked.p)}` : ""}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      );
+    })()}
+
+    {personModal && personModal.mode !== "remove" && (() => {
       const isMove = personModal.mode === "move";
       const person = isMove ? personModal.person : people.find((x) => x.id === pmPersonId) ?? null;
       const main = person ? branchKeyAt(person, periodStart) : null;
@@ -2401,6 +2555,145 @@ export function BranchManagerCommissionTab() {
         )}
       </div>
     </div>
+
+    {breakdownKey !== null && (() => {
+      const key = breakdownKey;
+      const close = () => setBreakdownKey(null);
+      const weeks = combined
+        ? weekData.map((w) => ({ start: w.start, end: w.end, rows: w.rows, bp: w.bp.get(key) }))
+        : [{ start: periodStart, end: periodEnd, rows: rowsByProfileId, bp: branchPeriods.get(key) }];
+      // Same technicians and numbers as the branch's row (resultsFor).
+      const parts = weeks.map((w) => ({
+        ...w,
+        b: branchBreakdown(
+          entriesAt(w.start, w.rows)
+            .filter((e) => e.key === key)
+            .map((e) => ({ name: `${nameOf(e.t)}${e.days ? ` (${e.days})` : ""}`, ...valuesIn(w.rows, e.t, e.slot) })),
+          w.bp?.ticketsOverride ?? null,
+          w.bp?.paidAt ?? null
+        ),
+      }));
+      const managed = managedKeys.has(key);
+      const step = "mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground";
+      return createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={close}>
+          <div
+            role="dialog"
+            aria-label={`How ${labelOf(key)} got its Condition`}
+            className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-xl border border-white/10 bg-slate-900 shadow-2xl"
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  How {labelOf(key)} got {parts.length === 1 ? `Condition ${parts[0].b.result.tier}` : "its Conditions"}
+                </h3>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  {parts.length === 1 ? `Week of ${usDate(parts[0].start)} – ${usDate(parts[0].end)}` : `${parts.length} weeks combined. Each week gets its own Condition, then the amounts are added up.`}
+                  {managed ? "" : " · No branch manager, so this isn't paid to anyone."}
+                </p>
+              </div>
+              <button type="button" onClick={close} aria-label="Close" className="text-slate-400 hover:text-white"><X className="h-4 w-4" /></button>
+            </div>
+            <div className="space-y-6 overflow-y-auto p-4">
+              {parts.map((p) => {
+                const b = p.b;
+                // Counted first (same order as the working below), then the ones left out.
+                const rank = { average: 0, noTickets: 1, condition4: 2, trainee: 3, blank: 4 } as const;
+                const listed = b.techs.filter((x) => x.counted !== "blank").sort((x, y) => rank[x.counted] - rank[y.counted]);
+                const blanks = b.techs.filter((x) => x.counted === "blank");
+                return (
+                  <section key={p.start} className="space-y-4">
+                    {parts.length > 1 && <h4 className="border-b border-white/10 pb-1 text-xs font-semibold text-slate-200">Week of {usDate(p.start)} – {usDate(p.end)}</h4>}
+                    <div>
+                      <div className={step}>1 · Technicians</div>
+                      {listed.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">No technician has numbers this week.</p>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-xs">
+                            <thead>
+                              <tr className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                                <th className="py-1 pr-2 text-left font-medium">Technician</th>
+                                <th className="py-1 text-right font-medium">Completion</th>
+                                <th className="py-1 text-right font-medium">LTP</th>
+                                <th className="py-1 text-right font-medium">Tickets</th>
+                                <th className="py-1 pl-4 text-left font-medium">In the branch?</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {listed.map((x, i) => (
+                                <tr key={i} className={`border-t border-white/5 ${x.counted === "average" ? "" : "text-muted-foreground"}`}>
+                                  <td className="py-1.5 pr-2">{x.name}</td>
+                                  <td className="py-1.5 text-right tabular-nums">{pctText(x.completionPct)}</td>
+                                  <td className="py-1.5 text-right tabular-nums">{pctText(x.ltpPct)}</td>
+                                  <td className="py-1.5 text-right tabular-nums">{x.completedTickets}</td>
+                                  <td className={`py-1.5 pl-4 ${x.counted === "average" ? "text-emerald-300" : x.counted === "condition4" ? "text-red-300" : x.counted === "trainee" ? "text-amber-300" : ""}`}>{x.why}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                      {blanks.length > 0 && <p className="mt-1 text-[11px] text-muted-foreground">No numbers: {blanks.map((x) => x.name).join(", ")}</p>}
+                    </div>
+                    <div>
+                      <div className={step}>2 · Branch numbers</div>
+                      <dl className="grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs">
+                        <dt className="text-muted-foreground">Completion</dt><dd className="tabular-nums">{b.completion}</dd>
+                        <dt className="text-muted-foreground">LTP</dt><dd className="tabular-nums">{b.ltp}</dd>
+                        <dt className="text-muted-foreground">Tickets</dt><dd className="tabular-nums">{b.tickets}</dd>
+                      </dl>
+                      <p className="mt-1 text-[11px] text-muted-foreground">{b.averageNote}</p>
+                    </div>
+                    <div>
+                      <div className={step}>3 · Condition check, worst first</div>
+                      {b.checks.length > 0 && (
+                        <ul className="mb-2 text-xs">
+                          {b.checks.map((c) => (
+                            <li key={c.label} className="flex items-center justify-between gap-3 border-b border-white/5 py-1">
+                              <span className="text-slate-300">{c.label}</span>
+                              <span className="tabular-nums">
+                                {c.value}
+                                <span className={`ml-2 inline-block w-14 text-right font-semibold ${c.pass ? "text-emerald-300" : "text-red-300"}`}>
+                                  {c.kind === "critical" ? (c.pass ? "No" : "Yes") : c.pass ? "Met" : "Missed"}
+                                </span>
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        {tierBadge(b.result.tier, b.result.label)}
+                        <span className="font-medium text-slate-200">{b.verdict}</span>
+                      </div>
+                    </div>
+                    <div>
+                      <div className={step}>4 · Pay</div>
+                      <p className="font-mono text-sm tabular-nums text-emerald-300">{b.pay}</p>
+                      {p.bp?.paidAt && (
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          Marked Paid {new Date(p.bp.paidAt).toLocaleDateString()}{b.paidEarlier ? ", so it's worked out the way it was then." : "."}
+                        </p>
+                      )}
+                    </div>
+                  </section>
+                );
+              })}
+              {parts.length > 1 && (
+                <div className="flex items-center justify-between rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs">
+                  <span className="text-muted-foreground">Weeks added up</span>
+                  <span className="font-mono tabular-nums text-emerald-300">
+                    {parts.map((p) => money(p.b.result.earned)).join(" + ")} = {money(parts.reduce((sum, p) => sum + p.b.result.earned, 0))}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>,
+        document.body
+      );
+    })()}
 
     {rowHistoryTarget && (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setRowHistoryTarget(null)}>

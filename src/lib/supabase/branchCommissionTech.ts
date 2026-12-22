@@ -154,13 +154,13 @@ export function techCondition(t: { completionPct: number; ltpPct: number; isTrai
 export const CONDITION4_LEFT_OUT_SINCE = "2026-12-21T20:30:00Z";
 /** Since then Condition 3 is "both targets missed" (Dec 22 policy): exactly 50% LTP or 35% Completion count too. */
 export const CONDITION3_BOTH_MISSED_SINCE = "2026-12-22T14:00:00Z";
-const rulesPaidWith = (paidAt: string | null | undefined): CommissionRules => {
+export const rulesPaidWith = (paidAt: string | null | undefined): CommissionRules => {
   const at = paidAt ? Date.parse(paidAt) : NaN;
   if (Number.isNaN(at)) return 2;
   return at < Date.parse(CONDITION4_LEFT_OUT_SINCE) ? 0 : at < Date.parse(CONDITION3_BOTH_MISSED_SINCE) ? 1 : 2;
 };
 
-type TechNumbers = { completionPct: number; ltpPct: number; completedTickets: number; isTrainee: boolean };
+export type TechNumbers = { completionPct: number; ltpPct: number; completedTickets: number; isTrainee: boolean };
 
 /**
  * One technician's tickets at the rate of their own Condition. For reference —
@@ -190,18 +190,37 @@ export interface BranchRollUp {
  * Tickets summed; % averaged with every tech counting the same (`oldWay`: by
  * their tickets). Techs without tickets don't count in the % unless nobody has any.
  */
+function averagePool<T extends TechNumbers>(techs: T[]): T[] {
+  // Nobody has tickets (e.g. the branch's tickets are kept per branch): only
+  // techs with a % typed in, so a listed-but-blank tech doesn't drag it down.
+  return techs.some((t) => t.completedTickets > 0)
+    ? techs.filter((t) => t.completedTickets > 0)
+    : techs.filter((t) => t.completionPct > 0 || t.ltpPct > 0);
+}
+
 function averages(techs: TechNumbers[], oldWay: boolean) {
   const round = oldWay ? (n: number) => Math.round(n * 10) / 10 : roundPct;
   const completedTickets = techs.reduce((sum, t) => sum + t.completedTickets, 0);
-  // Plain average (nobody has tickets — e.g. the branch's tickets are kept per
-  // branch): only techs with a % typed in, so a listed-but-blank tech doesn't drag it down.
-  const entered = techs.filter((t) => t.completionPct > 0 || t.ltpPct > 0);
-  const pool = completedTickets > 0 ? techs.filter((t) => t.completedTickets > 0) : entered;
+  const pool = averagePool(techs);
   const weight = (t: TechNumbers) => (oldWay && completedTickets > 0 ? t.completedTickets : 1);
   const totalWeight = pool.reduce((sum, t) => sum + weight(t), 0);
   const avg = (pick: (t: TechNumbers) => number) =>
     totalWeight === 0 ? 0 : round(pool.reduce((sum, t) => sum + pick(t) * weight(t), 0) / totalWeight);
   return { completionPct: avg((t) => t.completionPct), ltpPct: avg((t) => t.ltpPct), completedTickets };
+}
+
+/**
+ * Who counts in a branch: trainees out, Condition 4 out (not for a branch paid
+ * the old way); `source` gives the % and tickets, `pool` is who the % are averaged over.
+ */
+export function splitBranch<T extends TechNumbers>(techs: T[], oldWay = false) {
+  const regular = techs.filter((t) => !t.isTrainee);
+  const isOut = (t: T) => !oldWay && techCondition(t)?.tier === 4;
+  const left = regular.filter(isOut);
+  const counted = regular.filter((t) => !isOut(t));
+  const allCondition4 = left.length > 0 && !counted.some((t) => t.completionPct > 0 || t.ltpPct > 0 || t.completedTickets > 0);
+  const source = allCondition4 ? left : counted;
+  return { regular, left, counted, allCondition4, source, pool: averagePool(source) };
 }
 
 /**
@@ -211,13 +230,9 @@ function averages(techs: TechNumbers[], oldWay: boolean) {
  * better Condition on their own (Atlanta 12/6: 48.33%, not 51.69%).
  */
 export function rollUpBranch(techs: TechNumbers[], oldWay = false): BranchRollUp {
-  const regular = techs.filter((t) => !t.isTrainee);
-  const isOut = (t: TechNumbers) => !oldWay && techCondition(t)?.tier === 4;
-  const left = regular.filter(isOut);
-  const counted = regular.filter((t) => !isOut(t));
-  const allCondition4 = left.length > 0 && !counted.some((t) => t.completionPct > 0 || t.ltpPct > 0 || t.completedTickets > 0);
+  const { regular, left, counted, allCondition4, source } = splitBranch(techs, oldWay);
   return {
-    ...averages(allCondition4 ? left : counted, oldWay),
+    ...averages(source, oldWay),
     ...(allCondition4 ? { completedTickets: 0 } : {}),
     counted: counted.length,
     trainees: techs.length - regular.length,
