@@ -22,7 +22,8 @@ describe("buildPayrollFill", () => {
       ["2026-10-26", "2026-11-08", 1000, 1],
       ["2026-11-09", "2026-11-22", 1500.5, 2],
     ]);
-    expect(out.us_office_payroll.map((x) => x.total)).toEqual([2000]);
+    // US office staff, and Mexico staff under US Office Payroll too: 2000 + 1000.
+    expect(out.us_office_payroll.map((x) => x.total)).toEqual([3000]);
     expect(out.ph_office_payroll.map((x) => x.total)).toEqual([300]);
     // Oct 26 – Nov 8 is November's only — October doesn't get it too.
     expect(buildPayrollFill(pays, "Memphis", "2026-10", new Set()).tech_payroll.map((x) => x.end)).toEqual(["2026-10-25"]);
@@ -84,6 +85,10 @@ describe("finalPay", () => {
     const old = { id: "old", branch: "Norfolk", category: "tech_payroll", vendor: "AHS Payroll", amount: 90, expenseDate: "2026-12-01", ...P, receipts: [], lineItems: [] };
     expect(planPayrollSync([p("c", -10, "Norfolk")], [old]).remove).toEqual(["old"]);
     expect(buildPayrollFill([p("a", 1850.73), p("b", -44.99)], "Jackson, MS", "2026-12", new Set()).tech_payroll.map((x) => x.total)).toEqual([1805.74]);
+  });
+  it("Mexico staff go under US Office Payroll, in a Mexico branch bill", () => {
+    const plan = planPayrollSync([{ id: "li-mx", ...P, profileId: "mx1", name: "MX1", branch: "Mexico", group: "MX", amount: 900 }], []);
+    expect(plan.create.map((g) => [g.branch, g.category, g.total])).toEqual([["Mexico", "us_office_payroll", 900]]);
   });
   it("one bill per branch, and generating payroll later doesn't add a second one", () => {
     const pays = (id: string): PayrollPay[] => [{ id, ...P, profileId: "t1", name: "T1", branch: "Memphis", group: "TECH", amount: 1500 }];

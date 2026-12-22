@@ -5,7 +5,8 @@
  * Grand Total for a pay period (gross pay + Extra, not net), under their branch:
  *
  *   Technicians → Tech Payroll · US office staff → US Office Payroll ·
- *   Philippines staff → PH Office Payroll (Mexico has no line).
+ *   Philippines staff → PH Office Payroll · Mexico staff → US Office Payroll,
+ *   under their Mexico branch.
  *
  * A pay period counts in the month it ENDS in (it's paid after it ends), so a
  * period that crosses months (Oct 26 – Nov 8) lands once, in November —
@@ -25,8 +26,8 @@ export type PayrollGroup = "TECH" | "US" | "PH" | "MX";
 export type PayrollCategory = Extract<BranchExpenseCategory, "tech_payroll" | "us_office_payroll" | "ph_office_payroll">;
 export const PAYROLL_FILL_CATEGORIES: PayrollCategory[] = ["tech_payroll", "us_office_payroll", "ph_office_payroll"];
 
-export const payrollCategoryOf = (g: PayrollGroup): PayrollCategory | null =>
-  g === "TECH" ? "tech_payroll" : g === "US" ? "us_office_payroll" : g === "PH" ? "ph_office_payroll" : null;
+export const payrollCategoryOf = (g: PayrollGroup): PayrollCategory =>
+  g === "TECH" ? "tech_payroll" : g === "PH" ? "ph_office_payroll" : "us_office_payroll";
 
 export interface PayrollPay {
   /** payroll_line_items.id */
