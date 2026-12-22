@@ -1024,7 +1024,8 @@ export function OtherExpensesPage({ onEditRecord, onOpenSource, shown = true }: 
             title={`Expense Records (Hotel, Food, Car Rental, Gas, Supplies), Daily Mileage (approved trips → CarIQ / NON CarIQ Mileage) and payroll (Tech / US Office / PH Office Payroll: generated runs and technicians' reviewed reports, one bill per branch per cut-off) sync into Branch Bills automatically — see what was added${payrollResult?.manual.length ? `
 
 Payroll: ${payrollResult.manual.length} cut-off(s) already entered by hand — left as they are` : ""}${payrollResult?.noBranch.length ? `
-Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have no branch on their profile — their pay isn't in any bill` : ""}`}
+Payroll: ${new Set(payrollResult.noBranch.map((p) => p.name)).size} people have no branch on their profile — their pay isn't in any bill` : ""}${payrollResult?.belowZero?.length ? `
+Payroll: ${payrollResult.belowZero.map((g) => `${g.branch} ${g.start} – ${g.end}`).join(", ")} comes to less than $0 (deductions over the pay) — no bill, as a bill can't be below $0` : ""}`}
             className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-600 disabled:opacity-50"
           >
             {autoSyncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}

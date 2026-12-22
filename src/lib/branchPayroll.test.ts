@@ -69,6 +69,22 @@ describe("finalPay", () => {
     expect(run([], [report("t1", 1500, { reimbursement: 70 }), report("t2", 1000, { reimbursement: 60 }), report("t3", 500, { reimbursement: 45 })], inBills))
       .toEqual([["review:t1", 1449.75, 50.25], ["review:t2", 940, 60], ["review:t3", 500, 0]]);
   });
+  it("pay below $0 (deductions over the pay) counts, like Payroll History", () => {
+    // Jackson, MS Nov 22 – Dec 5: the report came to -$44.99; no mileage is taken off a negative pay.
+    expect(run([], [report("t1", -44.99, { reimbursement: 15 })], () => 15)).toEqual([["review:t1", -44.99, 0]]);
+    // A saved technician whose report is below $0 uses the report, as Payroll History does.
+    expect(run([line("t1", 400)], [report("t1", -44.99)])).toEqual([["li-t1", -44.99, 0]]);
+  });
+  it("a branch's bill takes the below-$0 pay off; a branch below $0 has no bill and is listed", () => {
+    const p = (id: string, amount: number, branch = "Jackson, MS"): PayrollPay => ({ id, ...P, profileId: id, name: id, branch, group: "TECH", amount });
+    const plan = planPayrollSync([p("a", 1850.73), p("b", -44.99), p("c", -10, "Norfolk"), p("d", 0, "Norfolk")], []);
+    expect(plan.create.map((g) => [g.branch, g.total, g.pays.length])).toEqual([["Jackson, MS", 1805.74, 2]]);
+    expect(plan.belowZero.map((g) => [g.branch, g.total])).toEqual([["Norfolk", -10]]);
+    // Its old bill goes instead of keeping an amount Payroll History no longer has.
+    const old = { id: "old", branch: "Norfolk", category: "tech_payroll", vendor: "AHS Payroll", amount: 90, expenseDate: "2026-12-01", ...P, receipts: [], lineItems: [] };
+    expect(planPayrollSync([p("c", -10, "Norfolk")], [old]).remove).toEqual(["old"]);
+    expect(buildPayrollFill([p("a", 1850.73), p("b", -44.99)], "Jackson, MS", "2026-12", new Set()).tech_payroll.map((x) => x.total)).toEqual([1805.74]);
+  });
   it("one bill per branch, and generating payroll later doesn't add a second one", () => {
     const pays = (id: string): PayrollPay[] => [{ id, ...P, profileId: "t1", name: "T1", branch: "Memphis", group: "TECH", amount: 1500 }];
     const first = planPayrollSync(pays("review:t1"), []);

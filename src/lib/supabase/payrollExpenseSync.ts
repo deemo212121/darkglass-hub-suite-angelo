@@ -16,6 +16,7 @@ export interface PayrollSyncResult {
   saved: number;
   manual: PayrollSyncPlan["manual"];
   noBranch: PayrollSyncPlan["noBranch"];
+  belowZero: PayrollSyncPlan["belowZero"];
 }
 
 export async function autoSyncPayroll(): Promise<PayrollSyncResult> {
@@ -39,5 +40,5 @@ export async function autoSyncPayroll(): Promise<PayrollSyncResult> {
     await deleteBranchExpense(id);
     saved++;
   }
-  return { saved, manual: plan.manual, noBranch: plan.noBranch };
+  return { saved, manual: plan.manual, noBranch: plan.noBranch, belowZero: plan.belowZero };
 }

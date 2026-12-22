@@ -114,7 +114,8 @@ export function finalPay(
   const reviewed = new Set<string>();
   for (const r of reviews) {
     const own = saved.get(keyOf(r)) ?? [];
-    if (!(r.total > 0) || (own.length && !isTech(r.profileId))) continue;
+    // $0 = no pay worked out yet. Below $0 (deductions over the pay) is still their pay, taken off like Payroll History does.
+    if (Math.abs(r.total) < 0.005 || (own.length && !isTech(r.profileId))) continue;
     if (!own.length) {
       // A report saved for odd dates isn't a payslip, and days already paid in another run aren't paid again.
       if (!isPayPeriod(r.periodStart, r.periodEnd) && !runs.has(`${r.periodStart}|${r.periodEnd}`)) continue;
@@ -165,7 +166,7 @@ export function buildPayrollFill(
   const want = branch.trim().toLowerCase();
   for (const p of pays) {
     const cat = payrollCategoryOf(p.group);
-    if (!cat || !(p.amount > 0) || p.periodEnd.slice(0, 7) !== month) continue;
+    if (!cat || Math.abs(p.amount) < 0.005 || p.periodEnd.slice(0, 7) !== month) continue;
     if (p.branch.trim().toLowerCase() !== want || usedIds.has(payrollSourceId(p))) continue;
     let period = out[cat].find((x) => x.start === p.periodStart && x.end === p.periodEnd);
     if (!period) { period = { start: p.periodStart, end: p.periodEnd, total: 0, pays: [] }; out[cat].push(period); }
@@ -225,6 +226,8 @@ export interface PayrollSyncPlan {
   manual: PayrollSyncGroup[];
   /** Pays with no branch on the person — can't be placed. */
   noBranch: PayrollPay[];
+  /** A branch's pay for a period that comes to less than $0 (deductions over the pay) — a bill can't be below $0. */
+  belowZero: PayrollSyncGroup[];
 }
 
 interface SyncBill {
@@ -249,7 +252,8 @@ export function planPayrollSync(pays: PayrollPay[], existing: SyncBill[]): Payro
   const noBranch: PayrollPay[] = [];
   for (const p of pays) {
     const cat = payrollCategoryOf(p.group);
-    if (!cat || !(p.amount > 0)) continue;
+    // Below $0 counts too (it lowers the branch's bill), so the bills add up to Payroll History.
+    if (!cat || Math.abs(p.amount) < 0.005) continue;
     if (!p.branch.trim()) { noBranch.push(p); continue; }
     const k = `${lc(p.branch)}|${cat}|${p.periodStart}|${p.periodEnd}`;
     let g = groups.get(k);
@@ -260,7 +264,7 @@ export function planPayrollSync(pays: PayrollPay[], existing: SyncBill[]): Payro
   const payroll = existing.filter((e) => (PAYROLL_FILL_CATEGORIES as string[]).includes(e.category));
   const own = payroll.filter((e) => e.vendor === AHS_PAYROLL_VENDOR);
   const others = payroll.filter((e) => e.vendor !== AHS_PAYROLL_VENDOR);
-  const plan: PayrollSyncPlan = { create: [], update: [], remove: [], manual: [], noBranch };
+  const plan: PayrollSyncPlan = { create: [], update: [], remove: [], manual: [], noBranch, belowZero: [] };
   const kept = new Set<string>();
   for (const g of groups.values()) {
     g.pays.sort((a, b) => a.name.localeCompare(b.name));
@@ -273,6 +277,8 @@ export function planPayrollSync(pays: PayrollPay[], existing: SyncBill[]): Payro
       e.lineItems.some((l) => l.sourceId && ids.has(l.sourceId))
     ));
     if (handled) { plan.manual.push(g); continue; }
+    // No bill for $0, and none can be below $0: an old one for it goes (below).
+    if (g.total < 0.005) { if (g.total <= -0.005) plan.belowZero.push(g); continue; }
     const mine = own.find((e) => sameLine(e) && e.periodStart === g.start && e.periodEnd === g.end && !kept.has(e.id));
     if (!mine) { plan.create.push(g); continue; }
     kept.add(mine.id);
